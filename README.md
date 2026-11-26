@@ -68,6 +68,8 @@ left; the phone is on the right, and you click and drag on it to use it.
   searches for the hand-written part of its path, which is usually what a Retrofit annotation holds.
   **Export…** copies the decompiled sources and resources into a folder, to open in an editor or IDE.
   The result is kept per app version, so it opens instantly next time.
+  For a Flutter app, jadx only has the Android wrapper. Sideglass also reads `libapp.so` for URLs and API paths,
+  copies bundled `.env` files and `shorebird.yaml` into `flutter/`, and lists credential-shaped strings in `flutter/secrets.txt`.
 - **Storage:** databases and shared preferences of the launched app, on a rooted phone or a
   debuggable app.
 - **Launch hooks** (the **Hooks** switch on the virtual phone, on by default): Sideglass watches
