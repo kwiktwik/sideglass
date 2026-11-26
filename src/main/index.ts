@@ -503,7 +503,29 @@ app.whenReady().then(() => {
     }, 3000)
   }
 })
-app.on('window-all-closed', async () => {
-  await session?.stop().catch(() => undefined)
-  app.quit()
+// Stop the session (hook host, frida-server, proxy routing) before the process exits, however
+// the app is quit. Cmd+Q and app.quit() skip 'window-all-closed', so 'before-quit' holds the
+// quit until the session is down, then lets it through.
+let stopped = false
+let stopping: Promise<void> | null = null
+function stopSessionThenQuit(): Promise<void> {
+  stopping ??= (async () => {
+    const current = session
+    session = null
+    // Never hang the quit on a phone that stopped answering.
+    await Promise.race([current?.stop().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 8_000))])
+    stopped = true
+    app.quit()
+  })()
+  return stopping
+}
+app.on('window-all-closed', () => {
+  void stopSessionThenQuit()
 })
+app.on('before-quit', (event) => {
+  if (stopped) return
+  event.preventDefault()
+  void stopSessionThenQuit()
+})
+// Ctrl+C on `pnpm dev`, or a plain `kill`: quit the normal way so the session cleans up.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => app.quit())
