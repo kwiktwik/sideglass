@@ -154,6 +154,89 @@ test('recoverText reads a bundled env URL without treating it as a path list', (
   assert.deepEqual(recovered.paths, [])
 })
 
+test('recoverText drops paths of filtered hosts and keeps .json/.xml endpoints', () => {
+  const recovered = recoverText([
+    'https://example.com/api/v1/foo',
+    'http://localhost:8080/api/v1/bar',
+    '/api/v1/config.json',
+    '/api/v1/report.xml',
+    'api/v1/bare/path',
+  ].join('\n'))
+  assert.deepEqual(recovered.urls, [])
+  assert.deepEqual(recovered.paths, ['/api/v1/bare/path', '/api/v1/config.json', '/api/v1/report.xml'])
+  // A bare "api/" inside a word is not a path start.
+  assert.deepEqual(recoverText('googleapis/v1/xyz my-api/v1/yyy').paths, ['/v1/xyz', '/v1/yyy'])
+})
+
+test('findSecrets matches encrypted keys and unsigned JWTs', () => {
+  const unsigned = 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.'
+  const text = ['-----BEGIN ENCRYPTED PRIVATE KEY-----', `token ${unsigned} end`].join('\n')
+  const hits = findSecrets(text, 'x')
+  assert.deepEqual(hits.map((hit) => hit.kind).sort(), ['jwt', 'private-key'])
+  assert.equal(hits.find((hit) => hit.kind === 'jwt')?.value, unsigned)
+  assert.equal(findSecrets(JWT, 'x')[0]?.value, JWT)
+})
+
+test('findSecrets skips env values that are routes or header names', () => {
+  const text = [
+    'API_KEY_HEADER=X-Goog-Api-Key',
+    'PASSWORD_RESET_PATH=/account/password/reset',
+    'TOKEN_ENDPOINT=/api/v1/token',
+    'AUTH_TOKEN_HEADER_NAME=X-Auth-Token-Value',
+    `REAL_API_KEY=${AMPLITUDE}`,
+  ].join('\n')
+  assert.deepEqual(findSecrets(text, 'x').map((hit) => hit.name), ['REAL_API_KEY'])
+  assert.deepEqual(findSecrets(`REAL_API_KEY=${AMPLITUDE}`, 'lib/x.so', { env: false }), [])
+})
+
+test('extractFlutter skips hostile asset names and prefers the exact .env.production', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sideglass-flutter-'))
+  const out = join(root, 'out')
+  mkdirSync(out, { recursive: true })
+  try {
+    const apk = join(root, 'base.apk')
+    writeFileSync(apk, packZip([
+      { name: 'lib/arm64-v8a/libapp.so', data: snap(['/api/v1/auth/login']) },
+      { name: 'lib/arm64-v8a/libflutter.so', data: snap(['engine']) },
+      { name: 'assets/flutter_assets/.env.production\0', data: `SLACK_BOT_TOKEN=${LEAK}` },
+      { name: 'assets/flutter_assets/.env.', data: `SLACK_BOT_TOKEN=${LEAK}` },
+      { name: 'assets/flutter_assets/bad:name/.env', data: `SLACK_BOT_TOKEN=${LEAK}` },
+      { name: 'assets/flutter_assets/.env.production.bak', data: `SLACK_BOT_TOKEN=${SLACK}` },
+      { name: 'assets/flutter_assets/.env.production', data: `SLACK_BOT_TOKEN=${SLACK}` },
+    ]))
+    const summary = await extractFlutter([apk], out)
+    assert.equal(summary.flutter, true)
+    assert.equal(summary.apiPaths, 1)
+    const secrets = readFileSync(join(out, 'flutter/secrets.txt'), 'utf8')
+    assert.match(secrets, new RegExp(`slack\tflutter/assets/.env.production\tSLACK_BOT_TOKEN\t${SLACK}\n`))
+    assert.doesNotMatch(secrets, /should-not-leak/)
+    assert.equal(existsSync(join(out, 'flutter/assets/.env.production.bak')), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('extractFlutter returns instead of throwing when it cannot write its folder', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sideglass-flutter-'))
+  const out = join(root, 'out')
+  mkdirSync(out, { recursive: true })
+  // A file where the flutter/ folder should go makes every write fail.
+  writeFileSync(join(out, 'flutter'), 'blocked')
+  try {
+    const apk = join(root, 'base.apk')
+    writeFileSync(apk, packZip([
+      { name: 'lib/arm64-v8a/libapp.so', data: snap(['/api/v1/auth/login']) },
+      { name: 'lib/arm64-v8a/libflutter.so', data: snap(['engine']) },
+      { name: 'assets/flutter_assets/.env', data: `SLACK_BOT_TOKEN=${SLACK}` },
+    ]))
+    const summary = await extractFlutter([apk], out)
+    assert.deepEqual(summary, { flutter: true, abi: 'arm64-v8a', urls: 0, apiPaths: 0, secrets: 0 })
+    assert.equal(readFileSync(join(out, 'flutter'), 'utf8'), 'blocked')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 function snap(parts: string[]): Buffer {
   return Buffer.concat(parts.flatMap((part) => [Buffer.from([0xa4]), Buffer.from(part), Buffer.from([0xa6])]))
 }
