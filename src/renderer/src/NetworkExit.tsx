@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Upstream, UpstreamState } from '../../shared'
+import { upstreamProblem } from '../../main/upstream-parse'
 
 type Kind = Upstream['kind']
 
@@ -7,8 +8,22 @@ type Kind = Upstream['kind']
 export function useUpstreamState(): UpstreamState | null {
   const [state, setState] = useState<UpstreamState | null>(null)
   useEffect(() => {
-    void window.api.upstreamState().then(setState)
-    return window.api.on('upstream-state', setState)
+    let stale = false
+    let sawEvent = false
+    const stop = window.api.on('upstream-state', (next) => {
+      sawEvent = true
+      if (!stale) setState(next)
+    })
+    void window.api.upstreamState().then(
+      (next) => {
+        if (!stale && !sawEvent) setState(next)
+      },
+      () => undefined,
+    )
+    return () => {
+      stale = true
+      stop()
+    }
   }, [])
   return state
 }
@@ -21,29 +36,42 @@ function flag(country: string): string {
 export function exitLabel(state: UpstreamState): string {
   const exit = state.exit
   if (!exit) return ''
-  const place = [exit.city, exit.country].filter(Boolean).join(', ')
-  return `${flag(exit.country)} ${exit.ip}${place ? ` · ${place}` : ''}`.trim()
+  return `${flag(exit.country)} ${exit.ip}${exit.city ? ` · ${exit.city}` : ''}`.trim()
+}
+
+/** Top-bar text. An open exit with no IP lookup yet is not "down". */
+export function badgeText(state: UpstreamState): string | null {
+  if (state.state === 'off') return null
+  if (state.state === 'up' && state.exit) return `Exit ${flag(state.exit.country)} ${state.exit.country}`
+  if (state.state === 'up') return 'Exit (IP unknown)'
+  if (state.state === 'connecting') return 'Exit connecting…'
+  return 'Exit down'
 }
 
 /** Top-bar badge: shown only while traffic goes through another machine or proxy. */
 export function UpstreamBadge({ onOpen }: { onOpen: () => void }) {
   const state = useUpstreamState()
-  if (!state || state.state === 'off') return null
-  const text =
+  if (!state) return null
+  const text = badgeText(state)
+  if (!text) return null
+  const title =
     state.state === 'up' && state.exit
-      ? `Exit ${flag(state.exit.country)} ${state.exit.country}`
-      : state.state === 'connecting'
-        ? 'Exit connecting…'
-        : 'Exit down'
+      ? `Phone traffic leaves from ${exitLabel(state)}`
+      : (state.message ?? text)
   return (
-    <button
-      className={`upstream-badge ${state.state}`}
-      title={state.state === 'up' ? `Phone traffic leaves from ${exitLabel(state)}` : (state.message ?? '')}
-      onClick={onOpen}
-    >
+    <button className={`upstream-badge ${state.state}`} title={title} onClick={onOpen}>
       {text}
     </button>
   )
+}
+
+function proxyCredentials(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return Boolean(parsed.username || parsed.password)
+  } catch {
+    return /:\/\/[^/\s@]+@/.test(url)
+  }
 }
 
 /** Settings section: send the phone's traffic out directly, through an SSH machine, or a proxy. */
@@ -53,27 +81,40 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
   const [target, setTarget] = useState(initial?.kind === 'ssh' ? initial.target : '')
   const [url, setUrl] = useState(initial?.kind === 'proxy' ? initial.url : '')
   const [busy, setBusy] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
   /** What is saved now; the dialog's `initial` goes stale once Apply saves without a restart. */
   const [saved, setSaved] = useState<Upstream>(initial ?? { kind: 'direct' })
   useEffect(() => {
-    void window.api.settings().then((s) => {
-      const u = s.upstream ?? { kind: 'direct' as const }
-      setSaved(u)
-      setKind(u.kind)
-      if (u.kind === 'ssh') setTarget(u.target)
-      if (u.kind === 'proxy') setUrl(u.url)
-    })
+    void window.api.settings().then(
+      (s) => {
+        const u = s.upstream ?? { kind: 'direct' as const }
+        setSaved(u)
+        setKind(u.kind)
+        if (u.kind === 'ssh') setTarget(u.target)
+        if (u.kind === 'proxy') setUrl(u.url)
+      },
+      () => undefined,
+    )
   }, [])
 
   const next: Upstream =
     kind === 'ssh' ? { kind, target: target.trim() } : kind === 'proxy' ? { kind, url: url.trim() } : { kind: 'direct' }
   const changed = JSON.stringify(next) !== JSON.stringify(saved)
+  const problem = upstreamProblem(next)
+  const showProblem = Boolean(problem && ((kind === 'ssh' && target.trim()) || (kind === 'proxy' && url.trim())))
 
   const apply = async () => {
     setBusy(true)
+    setFormError(null)
     try {
-      await window.api.setUpstream(next)
+      const result = await window.api.setUpstream(next)
+      if (!result.saved) {
+        setFormError(result.state.message ?? 'Could not save the network exit.')
+        return
+      }
       setSaved(next)
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Could not save the network exit.')
     } finally {
       setBusy(false)
     }
@@ -87,14 +128,16 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
       </p>
       <div className="exit-kinds">
         <label className="check">
-          <input type="radio" checked={kind === 'direct'} onChange={() => setKind('direct')} /> Directly from this computer
+          <input type="radio" name="network-exit" checked={kind === 'direct'} onChange={() => setKind('direct')} />{' '}
+          Directly from this computer
         </label>
         <label className="check">
-          <input type="radio" checked={kind === 'ssh'} onChange={() => setKind('ssh')} /> Through another computer over
-          SSH
+          <input type="radio" name="network-exit" checked={kind === 'ssh'} onChange={() => setKind('ssh')} /> Through
+          another computer over SSH
         </label>
         <label className="check">
-          <input type="radio" checked={kind === 'proxy'} onChange={() => setKind('proxy')} /> Through a proxy
+          <input type="radio" name="network-exit" checked={kind === 'proxy'} onChange={() => setKind('proxy')} /> Through
+          a proxy
         </label>
       </div>
       {kind === 'ssh' && (
@@ -107,8 +150,8 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
             onChange={(e) => setTarget(e.target.value)}
           />
           <span className="muted">
-            Needs key-based login (no password prompt). A ~/.ssh/config Host works too, including Cloudflare Tunnel
-            hosts with <code>ProxyCommand cloudflared access ssh --hostname %h</code>.
+            Needs key-based login (no password prompt). A ~/.ssh/config Host works too, including names with underscores
+            and Cloudflare Tunnel hosts with <code>ProxyCommand cloudflared access ssh --hostname %h</code>.
           </span>
         </label>
       )}
@@ -121,17 +164,28 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
             spellCheck={false}
             onChange={(e) => setUrl(e.target.value)}
           />
+          <span className="muted">
+            socks5h resolves names at the exit. socks5 and socks4 resolve them on this computer.
+            {proxyCredentials(url) ? ' A username or password in this URL is saved as plain text in the settings file.' : ''}
+          </span>
         </label>
       )}
       <div className="exit-actions">
-        <button className="primary" disabled={busy || !changed} onClick={() => void apply()}>
+        <button className="primary" disabled={busy || !changed || problem !== null} onClick={() => void apply()}>
           Apply
         </button>
         {state && state.state !== 'off' && (
-          <button disabled={busy || state.state === 'connecting'} onClick={() => void window.api.checkUpstream()}>
+          <button
+            disabled={busy || state.state === 'connecting'}
+            onClick={() => {
+              void window.api.checkUpstream().catch(() => undefined)
+            }}
+          >
             Check again
           </button>
         )}
+        {showProblem && <span className="exit-status error">{problem}</span>}
+        {formError && <span className="exit-status error">{formError}</span>}
         {state && <ExitStatus state={state} />}
       </div>
     </div>
@@ -140,7 +194,17 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
 
 function ExitStatus({ state }: { state: UpstreamState }) {
   if (state.state === 'off') return <span className="muted">Direct.</span>
-  if (state.state === 'up') return <span className="exit-status up">Exits from {exitLabel(state)}{state.exit?.org ? ` (${state.exit.org})` : ''}</span>
+  if (state.state === 'up' && state.exit) {
+    return (
+      <span className="exit-status up">
+        Exits from {exitLabel(state)}
+        {state.exit.org ? ` (${state.exit.org})` : ''}
+      </span>
+    )
+  }
+  if (state.state === 'up') {
+    return <span className="exit-status connecting">{state.message ?? 'Exit (IP unknown). Traffic still uses the exit.'}</span>
+  }
   if (state.state === 'connecting') return <span className="exit-status connecting">{state.message ?? 'Connecting…'}</span>
   return (
     <span className="exit-status error">

@@ -14,7 +14,7 @@ import { Batcher } from './batch'
 import { recordingName } from './recorder'
 import { Session } from './session'
 import { loadSettings, saveSettings } from './settings'
-import { UpstreamRoute } from './upstream'
+import { settingsWithUpstream, UpstreamRoute } from './upstream'
 import { findSdk, sdkAt } from './sdk'
 import { usbPhones } from './store/usb'
 import {
@@ -124,9 +124,12 @@ ipcMain.handle('settings:save', async (_, settings: Settings) => {
 ipcMain.handle('upstream:state', () => upstream.state)
 ipcMain.handle('upstream:set', async (_, next: Upstream) => {
   const saved = loadSettings(settingsFile())
-  saveSettings(settingsFile(), { ...saved, upstream: next.kind === 'direct' ? undefined : next })
+  const update = settingsWithUpstream(saved, next)
+  // Keep the previous exit when the form cannot be used. Saving it would fail closed after restart.
+  if ('error' in update) return { saved: false, state: { state: 'error' as const, message: update.error } }
+  saveSettings(settingsFile(), update.settings)
   await upstream.apply(next)
-  return upstream.state
+  return { saved: true, state: upstream.state }
 })
 ipcMain.handle('upstream:check', async () => {
   await upstream.check()
