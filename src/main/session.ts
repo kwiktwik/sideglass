@@ -717,7 +717,7 @@ export class Session extends EventEmitter {
     return pkg
   }
 
-  /** Decompile an installed app with jadx. A copy of the same version is reused unless [force]. */
+  /** Decompile an installed app. A copy of the same version is reused unless [force]. */
   decompile(pkg: string, force?: boolean): Promise<CodeIndex> {
     return this.decompiler.decompile(this.requireAdb(), this.requirePackage(pkg), Boolean(force))
   }
