@@ -512,8 +512,9 @@ function stopSessionThenQuit(): Promise<void> {
   stopping ??= (async () => {
     const current = session
     session = null
-    // Never hang the quit on a phone that stopped answering.
-    await Promise.race([current?.stop().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 8_000))])
+    // 8s bounds recording teardown and the emulator. stop() releases the hook
+    // host and the proxy route before that clock starts.
+    await current?.stop(8_000).catch(() => undefined)
     stopped = true
     app.quit()
   })()
