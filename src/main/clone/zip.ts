@@ -1,3 +1,4 @@
+import { open } from 'node:fs/promises'
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib'
 
 /**
@@ -141,4 +142,92 @@ export function repack(zip: Buffer, replace: Map<string, Buffer>): Buffer {
   end.writeUInt32LE(directory.length, 12)
   end.writeUInt32LE(offset, 16)
   return Buffer.concat([...locals, directory, end])
+}
+
+/** A ZIP on disk read through a file handle. Only the central directory and the entries asked for are loaded. */
+export interface ZipFile {
+  names: string[]
+  /** Uncompressed size from the central directory, or null if the entry is not there. */
+  size(name: string): number | null
+  read(name: string): Promise<Buffer | null>
+  close(): Promise<void>
+}
+
+interface FileEntry {
+  method: number
+  compressedSize: number
+  size: number
+  local: number
+}
+
+export async function openZipFile(path: string): Promise<ZipFile> {
+  const handle = await open(path, 'r')
+  const readAt = async (length: number, position: number): Promise<Buffer> => {
+    const buf = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buf, 0, length, position)
+    if (bytesRead !== length) throw new Error('Truncated ZIP file')
+    return buf
+  }
+  try {
+    const { size: fileSize } = await handle.stat()
+    if (fileSize < 22) throw new Error('Not a ZIP file')
+    const tailStart = Math.max(0, fileSize - 65_557)
+    const tail = await readAt(fileSize - tailStart, tailStart)
+    let eocd = -1
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        eocd = i
+        break
+      }
+    }
+    if (eocd < 0) throw new Error('Not a ZIP file')
+    const count = tail.readUInt16LE(eocd + 10)
+    const dirSize = tail.readUInt32LE(eocd + 12)
+    const dirOffset = tail.readUInt32LE(eocd + 16)
+    if (dirOffset === 0xffffffff) throw new Error('ZIP64 APKs are not supported')
+    if (dirOffset + dirSize > fileSize) throw new Error('Broken ZIP central directory')
+    const dir = await readAt(dirSize, dirOffset)
+    const names: string[] = []
+    const byName = new Map<string, FileEntry>()
+    let at = 0
+    for (let i = 0; i < count; i++) {
+      if (at + 46 > dir.length || dir.readUInt32LE(at) !== 0x02014b50) throw new Error('Broken ZIP central directory')
+      const nameLength = dir.readUInt16LE(at + 28)
+      const extraLength = dir.readUInt16LE(at + 30)
+      const commentLength = dir.readUInt16LE(at + 32)
+      if (at + 46 + nameLength > dir.length) throw new Error('Broken ZIP central directory')
+      const name = dir.toString('utf8', at + 46, at + 46 + nameLength)
+      names.push(name)
+      if (!byName.has(name)) {
+        byName.set(name, {
+          method: dir.readUInt16LE(at + 10),
+          compressedSize: dir.readUInt32LE(at + 20),
+          size: dir.readUInt32LE(at + 24),
+          local: dir.readUInt32LE(at + 42),
+        })
+      }
+      at += 46 + nameLength + extraLength + commentLength
+    }
+    return {
+      names,
+      size: (name) => byName.get(name)?.size ?? null,
+      read: async (name) => {
+        const entry = byName.get(name)
+        if (!entry) return null
+        if (entry.local + 30 > fileSize) throw new Error(`${name}: broken local header`)
+        const header = await readAt(30, entry.local)
+        if (header.readUInt32LE(0) !== 0x04034b50) throw new Error(`${name}: broken local header`)
+        const dataStart = entry.local + 30 + header.readUInt16LE(26) + header.readUInt16LE(28)
+        if (dataStart + entry.compressedSize > fileSize) throw new Error(`${name}: truncated entry`)
+        const data = await readAt(entry.compressedSize, dataStart)
+        if (entry.method === 0) return data
+        if (entry.method === 8) return inflateRawSync(data)
+        throw new Error(`${name}: unsupported compression method ${entry.method}`)
+      },
+      close: () => handle.close(),
+    }
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
 }
