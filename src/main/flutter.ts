@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { relative, resolve, sep } from 'node:path'
-import { entryNames, readEntry } from './clone/zip'
+import { openZipFile, type ZipFile } from './clone/zip'
 
 /**
  * Flutter apps ship their logic as a Dart AOT snapshot in lib/<abi>/libapp.so.
@@ -21,8 +21,10 @@ const MAX_URLS = 2000
 const MAX_PATHS = 4000
 const MAX_SECRETS = 200
 
-const ASSET_EXT = /\.(png|jpe?g|webp|gif|svg|mp3|wav|m4a|mp4|html|dart|kt|java|xml|js|css|json|dtd|pdf|woff2?|ttf|otf|bin)$/i
-const PATH_SRC = String.raw`\/(?:api|graphql|v\d+)(?:\/[A-Za-z0-9._~{}-]{1,80})+`
+// .json and .xml stay: plenty of real endpoints end in them.
+const ASSET_EXT = /\.(png|jpe?g|webp|gif|svg|mp3|wav|m4a|mp4|html|dart|kt|java|js|css|dtd|pdf|woff2?|ttf|otf|bin)$/i
+/** "/api/…", "/graphql/…", "/v1/…", or a bare "api/…" that starts a string. */
+const PATH_SRC = String.raw`(?:\/(?:api|graphql|v\d+)|(?<![A-Za-z0-9_.\/-])api)(?:\/[A-Za-z0-9._~{}-]{1,80})+`
 const URL_SRC = String.raw`https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]{4,300}`
 /** Schema, docs, and captive-portal hosts that show up in every engine binary. */
 const NOISE_HOST = new Set([
@@ -73,11 +75,16 @@ const SECRET_PATTERNS: { kind: SecretKind; re: RegExp }[] = [
   { kind: 'google-api', re: /\bAIza[0-9A-Za-z\-_]{35}\b/g },
   { kind: 'figma', re: /\bfigd_[A-Za-z0-9_-]{20,80}(?![A-Za-z0-9_-])/g },
   { kind: 'pub', re: /(?<![0-9a-fA-F])pub[0-9a-f]{32}(?![0-9a-fA-F])/g },
-  { kind: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,200}\.[A-Za-z0-9_-]{10,200}\.[A-Za-z0-9_-]{8,200}\b/g },
-  { kind: 'private-key', re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/g },
+  // An unsigned (alg "none") token ends at the second dot.
+  { kind: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,200}\.[A-Za-z0-9_-]{10,200}\.(?:[A-Za-z0-9_-]{8,200})?(?![A-Za-z0-9_-])/g },
+  { kind: 'private-key', re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g },
 ]
 
 const SECRET_ENV_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CLIENT_SECRET)/i
+/** Names like TOKEN_ENDPOINT or API_KEY_HEADER hold a route or header name, not the secret. */
+const NOT_SECRET_ENV_NAME = /_(PATH|ENDPOINT|HEADER|URL|URI|ROUTE)$/i
+/** ".env" or ".env.<suffix>[.<suffix>…]". */
+const ENV_FILE = /^\.env(?:\.[A-Za-z0-9_-]+)*$/
 
 /** True when [names] include both libapp.so and libflutter.so for one ABI. */
 export function detectFlutter(names: string[]): { flutter: boolean; abi: string | null } {
@@ -108,21 +115,27 @@ export function recoverText(text: string): { urls: string[]; paths: string[] } {
     const path = cleanPath(raw)
     if (path && paths.size < MAX_PATHS) paths.add(path)
   }
-  for (const match of text.matchAll(new RegExp(URL_SRC, 'g'))) {
-    const url = cleanUrl(match[0])
-    if (!url) continue
-    if (urls.size < MAX_URLS) urls.add(url)
-    addPath(new URL(url).pathname)
-  }
-  for (const match of text.matchAll(new RegExp(PATH_SRC, 'g'))) addPath(match[0])
+  // URL spans are cut out first, so a noise host's path (example.com/api/v1/…) does not come back as a bare path.
+  const rest = text.replace(new RegExp(URL_SRC, 'g'), (raw) => {
+    const url = cleanUrl(raw)
+    if (url) {
+      if (urls.size < MAX_URLS) urls.add(url)
+      addPath(new URL(url).pathname)
+    }
+    return '\n'
+  })
+  for (const match of rest.matchAll(new RegExp(PATH_SRC, 'g'))) addPath(match[0])
   return { urls: [...urls].sort(), paths: [...paths].sort() }
 }
 
-/** Credential-shaped strings in [text]. Specific kinds win over a generic .env name. */
-export function findSecrets(text: string, file: string): SecretFinding[] {
+/**
+ * Credential-shaped strings in [text]. Specific kinds win over a generic .env name.
+ * Pass env: false for native libraries, where KEY=value lines do not occur.
+ */
+export function findSecrets(text: string, file: string, options: { env?: boolean } = {}): SecretFinding[] {
   const found: SecretFinding[] = []
   const seen = new Set<string>()
-  const assignments = envAssignments(text)
+  const assignments = options.env === false ? [] : envAssignments(text)
   const nameFor = (value: string) => assignments.find((hit) => hit.value === value || hit.value.includes(value))?.name ?? ''
   const add = (kind: SecretKind, value: string, name = '') => {
     const clean = value.replace(/[\r\n\t]/g, '').slice(0, 500)
@@ -140,23 +153,36 @@ export function findSecrets(text: string, file: string): SecretFinding[] {
 /**
  * When the pulled APKs are a Flutter app, write recovered strings and bundled
  * .env / shorebird.yaml under [outDir]/flutter. Other apps write nothing.
- * Throws only when [signal] is already aborted.
+ * Splits are read through a file handle: only the central directory and the
+ * entries scanned are loaded. Throws only when [signal] is aborted; any other
+ * failure leaves the jadx tree as it is and returns what was found.
  */
 export async function extractFlutter(apkPaths: string[], outDir: string, signal?: AbortSignal): Promise<FlutterSummary> {
   if (signal?.aborted) throw new Error('Cancelled')
-  const apks: { zip: Buffer; names: string[] }[] = []
-  for (const path of apkPaths) {
-    if (signal?.aborted) throw new Error('Cancelled')
-    try {
-      const zip = await readFile(path)
-      apks.push({ zip, names: entryNames(zip) })
-    } catch {
-      // A split that is not a zip still leaves the jadx tree usable.
+  const zips: ZipFile[] = []
+  try {
+    for (const path of apkPaths) {
+      if (signal?.aborted) throw new Error('Cancelled')
+      try {
+        zips.push(await openZipFile(path))
+      } catch {
+        // A split that is not a zip still leaves the jadx tree usable.
+      }
     }
+    const detected = detectFlutter(zips.flatMap((zip) => zip.names))
+    if (!detected.flutter || !detected.abi) return EMPTY
+    try {
+      return await scanFlutter(zips, detected.abi, outDir, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return { ...EMPTY, flutter: true, abi: detected.abi }
+    }
+  } finally {
+    await Promise.all(zips.map((zip) => zip.close().catch(() => undefined)))
   }
-  const detected = detectFlutter(apks.flatMap((apk) => apk.names))
-  if (!detected.flutter || !detected.abi) return EMPTY
+}
 
+async function scanFlutter(zips: ZipFile[], abi: string, outDir: string, signal?: AbortSignal): Promise<FlutterSummary> {
   const urls = new Set<string>()
   const assetUrls = new Set<string>()
   const paths = new Set<string>()
@@ -183,64 +209,71 @@ export async function extractFlutter(apkPaths: string[], outDir: string, signal?
     }
     for (const path of recovered.paths) if (paths.size < MAX_PATHS) paths.add(path)
   }
+  const checkCancelled = () => {
+    if (signal?.aborted) throw new Error('Cancelled')
+  }
 
   let snapshotNote = ''
-  const snapshot = readLib(apks, `lib/${detected.abi}/libapp.so`)
-  if (!snapshot) snapshotNote = `lib/${detected.abi}/libapp.so could not be read.`
-  else if (snapshot.length > MAX_BINARY) snapshotNote = `lib/${detected.abi}/libapp.so is too large to scan.`
-  else addRecovered(recoverSnapshot(snapshot), urls)
+  const snapshotName = `lib/${abi}/libapp.so`
+  const snapshotZip = zips.find((zip) => zip.size(snapshotName) !== null)
+  if ((snapshotZip?.size(snapshotName) ?? 0) > MAX_BINARY) snapshotNote = `${snapshotName} is too large to scan.`
+  else {
+    const snapshot = snapshotZip ? await readQuietly(snapshotZip, snapshotName) : null
+    if (!snapshot) snapshotNote = `${snapshotName} could not be read.`
+    else addRecovered(recoverSnapshot(snapshot), urls)
+  }
+  checkCancelled()
 
   const copied = new Set<string>()
-  for (const apk of apks) {
-    for (const name of apk.names) {
+  for (const zip of zips) {
+    for (const name of zip.names) {
       const rel = assetRel(name)
-      if (!rel) continue
-      let bytes: Buffer | null
-      try {
-        bytes = readEntry(apk.zip, name)
-      } catch {
-        continue
-      }
+      if (!rel || (zip.size(name) ?? 0) > MAX_TEXT) continue
+      const bytes = await readQuietly(zip, name)
       if (!bytes || bytes.length > MAX_TEXT || bytes.includes(0)) continue
       const text = bytes.toString('utf8')
       const dest = `flutter/assets/${rel}`
-      await writeText(outDir, dest, text.endsWith('\n') ? text : `${text}\n`)
+      try {
+        await writeText(outDir, dest, text.endsWith('\n') ? text : `${text}\n`)
+      } catch {
+        // A name the filesystem refuses is skipped. The rest of the folder is still useful.
+        continue
+      }
       copied.add(dest)
       addRecovered(recoverText(text), assetUrls)
       addSecrets(findSecrets(text, dest))
     }
   }
+  checkCancelled()
 
   for (const resource of await resourceTexts(outDir)) addSecrets(findSecrets(resource.text, resource.file))
 
-  for (const apk of apks) {
-    for (const name of apk.names) {
+  for (const zip of zips) {
+    for (const name of zip.names) {
       const lib = /^lib\/([^/]+)\/([^/]+\.so)$/.exec(name)
-      if (!lib || lib[1] !== detected.abi || lib[2] === 'libflutter.so') continue
-      let bytes: Buffer | null
-      try {
-        bytes = readEntry(apk.zip, name)
-      } catch {
-        continue
-      }
-      if (!bytes || bytes.length > MAX_BINARY) continue
-      addSecrets(findSecrets(isolateAscii(bytes), name))
+      if (!lib || lib[1] !== abi || lib[2] === 'libflutter.so') continue
+      if ((zip.size(name) ?? 0) > MAX_BINARY) continue
+      checkCancelled()
+      const bytes = await readQuietly(zip, name)
+      if (!bytes) continue
+      addSecrets(findSecrets(isolateAscii(bytes), name, { env: false }))
     }
   }
+  checkCancelled()
 
   const pathList = [...paths].sort()
   const urlList = [...urls].sort()
   const assetUrlList = [...assetUrls].sort()
-  await writeText(outDir, 'flutter/README.txt', readme(detected.abi, snapshotNote, copied.size, secrets.length))
+  await writeText(outDir, 'flutter/README.txt', readme(abi, snapshotNote, copied.size, secrets.length))
   await writeText(outDir, 'flutter/urls.txt', sectionFile(
     [
-      [`From lib/${detected.abi}/libapp.so`, urlList],
+      [`From lib/${abi}/libapp.so`, urlList],
       ['From bundled Flutter assets', assetUrlList],
     ],
     'No web addresses found.',
   ))
   await writeText(outDir, 'flutter/api-paths.txt', listFile(
-    `# API paths from lib/${detected.abi}/libapp.so and bundled assets`,
+    `# API paths from lib/${abi}/libapp.so and bundled assets`,
     pathList,
     'No API paths found.',
   ))
@@ -256,7 +289,7 @@ export async function extractFlutter(apkPaths: string[], outDir: string, signal?
 
   return {
     flutter: true,
-    abi: detected.abi,
+    abi,
     urls: urlList.length + assetUrlList.length,
     apiPaths: pathList.length,
     secrets: secrets.length,
@@ -313,9 +346,10 @@ function safeJoin(root: string, rel: string): string {
 }
 
 function secretRank(file: string): number {
-  if (file.endsWith('.env.production') || file.includes('/.env.production')) return 3
-  if (file.endsWith('/.env') || file.endsWith('.env')) return 2
-  if (file.includes('.env')) return 1
+  const base = file.split('/').pop() ?? ''
+  if (base === '.env.production' || base === '.env.prod') return 3
+  if (base === '.env') return 2
+  if (ENV_FILE.test(base)) return 1
   return 0
 }
 
@@ -323,39 +357,54 @@ function assetRel(name: string): string | null {
   const match = FLUTTER_ASSET.exec(name)
   if (!match) return null
   const rel = match[1]
-  if (!rel || rel.endsWith('/') || rel.split('/').includes('..')) return null
-  const base = rel.split('/').pop() ?? ''
-  if (base === 'shorebird.yaml' || base === '.env' || base.startsWith('.env.')) return rel
+  const parts = rel.split('/')
+  if (!parts.every(safeSegment)) return null
+  const base = parts[parts.length - 1]
+  if (base === 'shorebird.yaml' || ENV_FILE.test(base)) return rel
   return null
 }
 
-function readLib(apks: { zip: Buffer; names: string[] }[], name: string): Buffer | null {
-  for (const apk of apks) {
-    if (!apk.names.includes(name)) continue
-    try {
-      return readEntry(apk.zip, name)
-    } catch {
-      return null
-    }
+/** A path segment every desktop filesystem accepts: no control or reserved characters, no trailing dot or space. */
+function safeSegment(part: string): boolean {
+  if (!part || part === '.' || part === '..' || part.length > 120) return false
+  if (/[\x00-\x1f\x7f<>:"|?*\\]/.test(part)) return false
+  return !/[. ]$/.test(part)
+}
+
+async function readQuietly(zip: ZipFile, name: string): Promise<Buffer | null> {
+  try {
+    return await zip.read(name)
+  } catch {
+    return null
   }
-  return null
 }
 
+/** strings.xml and google-services.json from the jadx tree. Unreadable files and folders are skipped. */
 async function resourceTexts(outDir: string): Promise<{ file: string; text: string }[]> {
   const root = resolve(outDir, 'resources')
   if (!existsSync(root)) return []
   const out: { file: string; text: string }[] = []
   const walk = async (dir: string) => {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
       const full = resolve(dir, entry.name)
       if (entry.isDirectory()) {
         await walk(full)
         continue
       }
       if (!entry.isFile() || (entry.name !== 'strings.xml' && entry.name !== 'google-services.json')) continue
-      const info = await stat(full)
-      if (info.size > MAX_TEXT) continue
-      out.push({ file: relative(outDir, full).split(sep).join('/'), text: await readFile(full, 'utf8') })
+      try {
+        const info = await stat(full)
+        if (info.size > MAX_TEXT) continue
+        out.push({ file: relative(outDir, full).split(sep).join('/'), text: await readFile(full, 'utf8') })
+      } catch {
+        // Skip a file that vanished or cannot be read.
+      }
     }
   }
   await walk(root)
@@ -395,6 +444,7 @@ function cleanPath(raw: string): string | null {
   const match = new RegExp(PATH_SRC).exec(raw)
   if (!match) return null
   let path = match[0].replace(/[),.;\]>'"&($]+$/g, '')
+  if (!path.startsWith('/')) path = `/${path}`
   if (path.endsWith('/') && path.length > 1) path = path.slice(0, -1)
   if (path.length < 6 || path.length > 180 || path.includes('//') || path.includes('..')) return null
   if (ASSET_EXT.test(path)) return null
@@ -411,11 +461,13 @@ function envAssignments(text: string): { name: string; value: string }[] {
     const eq = line.indexOf('=')
     if (eq <= 0) continue
     const name = line.slice(0, eq).trim().replace(/^export\s+/, '')
-    if (!SECRET_ENV_NAME.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
+    if (!SECRET_ENV_NAME.test(name) || NOT_SECRET_ENV_NAME.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
     let value = line.slice(eq + 1).trim()
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1)
     if (value.length < 12 || value.length > 500 || /\s/.test(value)) continue
-    if (/^https?:\/\//i.test(value)) continue
+    if (/^https?:\/\//i.test(value) || value.startsWith('/')) continue
+    // A header name such as X-Goog-Api-Key.
+    if (/^[A-Z][A-Za-z0-9]*(?:-[A-Z][A-Za-z0-9]*)+$/.test(value)) continue
     if (/^(true|false|null|none|changeme)$/i.test(value)) continue
     out.push({ name, value })
   }
