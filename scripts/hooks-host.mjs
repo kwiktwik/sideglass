@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import * as frida from 'frida'
+import { parentGone } from './parent-gone.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const sessions = new Map()
@@ -366,10 +367,9 @@ function shutdown() {
 }
 
 const parentPid = process.ppid
-// Fallback for when stdin does not close (e.g. the pipe leaked into another process):
-// once the parent is gone the host is reparented, so ppid changes.
+// Fallback for when stdin stays open (the pipe leaked into another process).
 setInterval(() => {
-  if (process.ppid !== parentPid) shutdown()
+  if (parentGone(process.platform, parentPid, process.ppid, (pid) => process.kill(pid, 0))) shutdown()
 }, 2_000).unref()
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown)
 process.stdin.on('end', shutdown)

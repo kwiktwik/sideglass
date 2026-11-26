@@ -43,6 +43,9 @@ import type { Sdk } from './sdk'
 import type { Device, LaunchOptions, LaunchResult, PhoneMode, Settings } from '../shared'
 import type { ProxyRule } from './rules'
 
+/** Each adb call while releasing the phone. A wedged phone must not hold quit for the default minute. */
+const RELEASE_ADB_MS = 5_000
+
 /** Wait a few seconds for `svc wifi disable` to stick. True once Wi-Fi reads off. */
 async function wifiOff(adb: Adb): Promise<boolean> {
   for (let i = 0; i < 10; i++) {
@@ -84,6 +87,8 @@ export class Session extends EventEmitter {
   /** USB mode: the phone whose proxy setting we changed, and the port, to undo on stop. */
   private routed: { adb: Adb; port: number } | null = null
   private hooks: Hooks | null = null
+  /** Overlapping stop() calls share one release. */
+  private releasing: Promise<void> | null = null
   private hooksEnabled = true
   /** Apps we launched, so logcat can be watched for them refusing to run. */
   private refusals = new Map<string, { pid: number | null; seen: Set<Refusal['kind']> }>()
@@ -764,7 +769,55 @@ export class Session extends EventEmitter {
     return this.requireRecorder().stop()
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Tear the session down.
+   * `abandonAfterMs` bounds recording teardown and the emulator only. The hook
+   * host and the proxy route are released first, each adb call on a short timeout,
+   * so quit cannot leave frida-server up or the phone pointed at a dead proxy.
+   */
+  async stop(abandonAfterMs?: number): Promise<void> {
+    await this.releasePhone()
+    const rest = this.finishStop()
+    if (abandonAfterMs == null) {
+      await rest
+      return
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, abandonAfterMs)
+      rest.then(
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+      )
+    })
+  }
+
+  /** Hook host, frida-server, and the phone's proxy route. Idempotent. */
+  private releasePhone(): Promise<void> {
+    this.releasing ??= this.doReleasePhone()
+    return this.releasing
+  }
+
+  private async doReleasePhone(): Promise<void> {
+    const hooks = this.hooks
+    this.hooks = null
+    await hooks?.stop().catch(() => undefined)
+    const routed = this.routed
+    this.routed = null
+    if (!routed) return
+    // Give the phone its own internet back; otherwise it keeps pointing at a closed proxy.
+    const { adb, port } = routed
+    await adb.shell('settings put global http_proxy :0', RELEASE_ADB_MS).catch(() => undefined)
+    await adb.shell('settings delete global http_proxy', RELEASE_ADB_MS).catch(() => undefined)
+    await adb.exec(['reverse', '--remove', `tcp:${port}`], RELEASE_ADB_MS).catch(() => undefined)
+  }
+
+  private async finishStop(): Promise<void> {
     // Before the emulator goes: a recording left running would keep its file open.
     await this.recorder?.discard().catch(() => undefined)
     this.recorder = null
@@ -781,15 +834,6 @@ export class Session extends EventEmitter {
     this.runtimeTimer = null
     this.screen?.stop()
     this.logcat?.stop()
-    await this.hooks?.stop().catch(() => undefined)
-    if (this.routed) {
-      // Give the phone its own internet back; otherwise it keeps pointing at a closed proxy.
-      const { adb, port } = this.routed
-      this.routed = null
-      await adb.shell('settings put global http_proxy :0').catch(() => undefined)
-      await adb.shell('settings delete global http_proxy').catch(() => undefined)
-      await adb.exec(['reverse', '--remove', `tcp:${port}`]).catch(() => undefined)
-    }
     if (this.emulator) await stopEmulator(this.emulator)
     await this.proxy.stop()
   }
