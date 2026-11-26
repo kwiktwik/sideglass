@@ -7,6 +7,7 @@ import { join, relative, resolve, sep } from 'node:path'
 import type { Adb } from './adb'
 import { findJava } from './clone/code'
 import { readEntry } from './clone/zip'
+import { extractFlutter, type FlutterSummary } from './flutter'
 import { isPackageName, pullApp } from './store/apk'
 
 /** jadx (Apache-2.0), downloaded on first use. Checked against the digest GitHub publishes for the release. */
@@ -16,7 +17,14 @@ const JADX_SHA256 = '545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230
 const JADX_JAR = `lib/jadx-${JADX_VERSION}-all.jar`
 
 /** Files the search reads. Images, fonts and other binaries in resources/ are skipped. */
-const TEXT_FILE = /\.(java|kt|smali|xml|json|txt|properties|pro|js|html|css|proto|yaml|yml|gradle|kts|MF|SF|version)$/i
+const TEXT_EXT = /\.(java|kt|smali|xml|json|txt|properties|pro|js|html|css|proto|yaml|yml|gradle|kts|dart|MF|SF|version)$/i
+
+/** True for source and text resources, including Flutter `.env` and `.dart` files. */
+export function isTextFile(path: string): boolean {
+  const base = path.split('/').pop() ?? ''
+  if (base === '.env' || base.startsWith('.env.')) return true
+  return TEXT_EXT.test(path)
+}
 const MAX_FILE = 4 * 1024 * 1024
 const MAX_HITS = 500
 
@@ -53,6 +61,14 @@ export interface CodeIndex {
   stale: boolean
   /** Classes jadx could not fully decompile; their bodies are shown as best-effort code. */
   errors: number
+  /** The package contains a Dart snapshot (libapp.so and libflutter.so). */
+  flutter: boolean
+  /** Web addresses recovered from that snapshot and from bundled Flutter assets. */
+  urls: number
+  /** API path strings recovered from the same places. */
+  apiPaths: number
+  /** Credential-shaped strings in assets, string resources, and native libraries. */
+  secrets: number
 }
 
 export interface CodeHit {
@@ -86,6 +102,10 @@ interface Meta {
   version: string
   decompiledAt: number
   errors: number
+  flutter?: boolean
+  urls?: number
+  apiPaths?: number
+  secrets?: number
 }
 
 /** "INFO  - progress: 2861 of 14417 (19%)" → 19 */
@@ -124,6 +144,13 @@ export function packageVersion(dumpsys: string): { key: string; label: string } 
   const name = /versionName=(\S+)/.exec(dumpsys)?.[1] ?? '?'
   const updated = /lastUpdateTime=([^\n]+)/.exec(dumpsys)?.[1]?.trim() ?? ''
   return { key: `${code}|${updated}`, label: `${name} (${code})` }
+}
+
+function doneMessage(errors: number, flutter: FlutterSummary): string {
+  const head = errors ? `Done. ${errors} classes could not be fully decompiled.` : 'Done.'
+  if (!flutter.flutter) return head
+  const secrets = flutter.secrets ? `, ${flutter.secrets} possible secret${flutter.secrets === 1 ? '' : 's'}` : ''
+  return `${head} Flutter snapshot: ${flutter.apiPaths} API paths, ${flutter.urls} URLs${secrets}.`
 }
 
 /** A path inside the output folder, or an error if [rel] tries to leave it. */
@@ -174,7 +201,7 @@ interface ActiveDecompile {
   child: ChildProcess | null
 }
 
-/** Decompiles installed apps with jadx and keeps the result per package, so it opens instantly next time. */
+/** Decompiles installed apps with jadx and keeps the result per package, so it opens instantly next time. Flutter apps also get snapshot strings. */
 export class Decompiler {
   private running = new Map<string, ActiveDecompile>()
   private cancelled = new Set<string>()
@@ -240,7 +267,18 @@ export class Decompiler {
       const dumpsys = await adb.shell(`dumpsys package ${pkg}`).catch(() => '')
       if (dumpsys.includes('versionCode=')) stale = packageVersion(dumpsys).key !== meta.key
     }
-    return { pkg, files: await this.files(pkg), version: meta.version, decompiledAt: meta.decompiledAt, stale, errors: meta.errors }
+    return {
+      pkg,
+      files: await this.files(pkg),
+      version: meta.version,
+      decompiledAt: meta.decompiledAt,
+      stale,
+      errors: meta.errors,
+      flutter: Boolean(meta.flutter),
+      urls: meta.urls ?? 0,
+      apiPaths: meta.apiPaths ?? 0,
+      secrets: meta.secrets ?? 0,
+    }
   }
 
   cancel(pkg: string): void {
@@ -295,20 +333,33 @@ export class Decompiler {
 
       const work = join(dir, 'out.part')
       rmSync(work, { recursive: true, force: true })
-      // Split APKs are mostly resources for one screen density, ABI or language. The code is in base.
+      // jadx reads the base APK. A Flutter snapshot and its .env files often live in other splits.
       const base = apks.find((p) => /-base\.apk$/.test(p)) ?? apks[0]
       const errors = await this.runJadx(pkg, jar, base, work, active)
       this.checkCancelled(pkg)
       if (!existsSync(join(work, 'sources'))) throw new Error('jadx wrote no source files')
+
+      this.progress({ pkg, message: 'Checking for Flutter code…' })
+      const flutter = await extractFlutter(apks, work, signal)
+      this.checkCancelled(pkg)
 
       const out = this.outDir(pkg)
       rmSync(out, { recursive: true, force: true })
       renameSync(work, out)
       published = true
       rmSync(join(dir, 'apk'), { recursive: true, force: true })
-      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ key: version.key, version: version.label, decompiledAt: Date.now(), errors } satisfies Meta))
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({
+        key: version.key,
+        version: version.label,
+        decompiledAt: Date.now(),
+        errors,
+        flutter: flutter.flutter,
+        urls: flutter.urls,
+        apiPaths: flutter.apiPaths,
+        secrets: flutter.secrets,
+      } satisfies Meta))
       this.indexes.delete(pkg)
-      this.progress({ pkg, message: errors ? `Done. ${errors} classes could not be fully decompiled.` : 'Done', percent: 100, done: true })
+      this.progress({ pkg, message: doneMessage(errors, flutter), percent: 100, done: true })
       return (await this.index(pkg, null))!
     } catch (error) {
       if (!published) this.removePartial(pkg)
@@ -462,9 +513,10 @@ export class Decompiler {
     const q = query.trim()
     if (q.length < 2) return { hits: [], truncated: false, scanned: 0 }
     const root = this.outDir(pkg)
-    const wanted = (await this.files(pkg)).filter((f) => TEXT_FILE.test(f) && !(options.skipLibraries && isLibraryPath(f, pkg)))
-    // Code first, then the manifest and other resources.
-    const files = [...wanted.filter((f) => f.startsWith('sources/')), ...wanted.filter((f) => !f.startsWith('sources/'))]
+    const wanted = (await this.files(pkg)).filter((f) => isTextFile(f) && !(options.skipLibraries && isLibraryPath(f, pkg)))
+    // The app's Java first, then recovered Flutter strings, then resources.
+    const rank = (file: string) => (file.startsWith('sources/') ? 0 : file.startsWith('flutter/') ? 1 : 2)
+    const files = wanted.slice().sort((a, b) => rank(a) - rank(b))
     const hits: CodeHit[] = []
     let scanned = 0
     let truncated = false

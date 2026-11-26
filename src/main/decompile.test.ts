@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Adb } from './adb'
-import { Decompiler, insideOutput, isLibraryPath, jadxOutcome, packageVersion, parseJadxErrors, parseJadxProgress, searchText } from './decompile'
+import { Decompiler, insideOutput, isLibraryPath, isTextFile, jadxOutcome, packageVersion, parseJadxErrors, parseJadxProgress, searchText } from './decompile'
 
 test('parseJadxProgress reads the percentage jadx prints', () => {
   assert.equal(parseJadxProgress('INFO  - progress: 2861 of 14417 (19%)'), 19)
@@ -173,6 +173,66 @@ test('dispose cancels a decompile so a stopped session cannot publish', async ()
     assert.equal(decompiler.isRunning(pkg), false)
   } finally {
     await decompiler.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('isTextFile includes Dart and bundled env files', () => {
+  assert.equal(isTextFile('sources/app/Main.dart'), true)
+  assert.equal(isTextFile('flutter/assets/.env.production'), true)
+  assert.equal(isTextFile('flutter/assets/.env'), true)
+  assert.equal(isTextFile('flutter/urls.txt'), true)
+  assert.equal(isTextFile('resources/res/drawable/logo.png'), false)
+  assert.equal(isTextFile('flutter/assets/.environment'), false)
+})
+
+test('index keeps Flutter counts and tolerates an older meta.json', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sideglass-code-'))
+  const pkg = 'com.example.app'
+  const dir = join(root, 'code', pkg)
+  mkdirSync(join(dir, 'out/sources'), { recursive: true })
+  writeFileSync(join(dir, 'out/sources/A.java'), 'class A {}')
+  const decompiler = new Decompiler(root, () => undefined)
+  try {
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ key: '1|t', version: '1.0 (1)', decompiledAt: 5, errors: 2 }))
+    const older = await decompiler.index(pkg, null)
+    assert.equal(older?.flutter, false)
+    assert.equal(older?.urls, 0)
+    assert.equal(older?.apiPaths, 0)
+    assert.equal(older?.secrets, 0)
+    assert.equal(older?.errors, 2)
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ key: '1|t', version: '1.0 (1)', decompiledAt: 5, errors: 0, flutter: true, urls: 4, apiPaths: 3, secrets: 1 }))
+    const next = await decompiler.index(pkg, null)
+    assert.equal(next?.flutter, true)
+    assert.equal(next?.apiPaths, 3)
+    assert.equal(next?.urls, 4)
+    assert.equal(next?.secrets, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('search reads Flutter text and lists it before resources', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sideglass-code-'))
+  const pkg = 'com.example.app'
+  const out = join(root, 'code', pkg, 'out')
+  mkdirSync(join(out, 'sources'), { recursive: true })
+  mkdirSync(join(out, 'flutter/assets'), { recursive: true })
+  mkdirSync(join(out, 'resources/res/values'), { recursive: true })
+  writeFileSync(join(out, 'sources/App.java'), 'class App {}\n')
+  writeFileSync(join(out, 'sources/Route.dart'), 'const marker = "dart marker";\n')
+  writeFileSync(join(out, 'flutter/api-paths.txt'), '/api/v1/auth/login\n')
+  writeFileSync(join(out, 'flutter/assets/.env.production'), 'API_BASE_URL=https://prod-api.example.test\n')
+  writeFileSync(join(out, 'resources/res/values/strings.xml'), '<string>/api/v1/auth/login</string>\n')
+  const decompiler = new Decompiler(root, () => undefined)
+  try {
+    const found = await decompiler.search(pkg, 'auth/login')
+    assert.deepEqual(found.hits.map((hit) => hit.file), ['flutter/api-paths.txt', 'resources/res/values/strings.xml'])
+    const env = await decompiler.search(pkg, 'prod-api.example.test')
+    assert.equal(env.hits[0]?.file, 'flutter/assets/.env.production')
+    const dart = await decompiler.search(pkg, 'dart marker')
+    assert.equal(dart.hits[0]?.file, 'sources/Route.dart')
+  } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
