@@ -84,7 +84,7 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
         (next) => {
           if (pkgRef.current !== name) return
           setIndex(next)
-          if (next) setExpanded(new Set(initialExpanded(name)))
+          if (next) setExpanded(new Set(initialExpanded(name, next.flutter)))
         },
         (reason: Error) => setError(reason.message),
       )
@@ -139,7 +139,7 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
       const next = await window.api.decompile(name, force)
       if (pkgRef.current === name) {
         setIndex(next)
-        setExpanded(new Set(initialExpanded(name)))
+        setExpanded(new Set(initialExpanded(name, next.flutter)))
       }
     } catch (reason) {
       const message = (reason as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
@@ -251,12 +251,21 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
           <span className="muted">
             {index.version} · {index.files.length.toLocaleString()} files
             {index.errors ? ` · ${index.errors} partly decompiled` : ''}
+            {index.flutter ? ` · Flutter · ${index.apiPaths.toLocaleString()} API paths` : ''}
+            {index.secrets ? ` · ${index.secrets} possible secret${index.secrets === 1 ? '' : 's'}` : ''}
             {index.stale ? ' · the phone has a different version' : ''}
           </span>
         )}
       </div>
       {error && <p className="error code-error">{error}</p>}
       {exported && <p className="muted code-error">{exported}</p>}
+      {index?.flutter && (
+        <p className="muted code-error">
+          Flutter app. The Java tree is the Android wrapper. flutter/ has the Dart snapshot's URLs and API paths, plus bundled .env
+          files.
+          {index.secrets ? ` flutter/secrets.txt lists ${index.secrets} possible hardcoded secret${index.secrets === 1 ? '' : 's'}.` : ''}
+        </p>
+      )}
       {!pkg && <p className="empty">Pick an installed app to decompile it.</p>}
       {pkg && !index && !indexLoading && !running && (
         <div className="empty code-intro">
@@ -264,7 +273,10 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
             <b>Decompile</b> copies {pkg} from the phone and turns its code back into Java with jadx (Apache-2.0). The first time
             downloads jadx (about 70 MB). It needs Java, as Clone app does.
           </p>
-          <p className="muted">Big apps take a few minutes. The result is kept, so it opens instantly next time.</p>
+          <p className="muted">
+            Flutter apps also get the Dart snapshot's URLs and API paths, and any .env files bundled in the app. Big apps take a
+            few minutes. The result is kept, so it opens instantly next time.
+          </p>
         </div>
       )}
       {index && (
@@ -345,10 +357,12 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
   )
 }
 
-function initialExpanded(pkg: string): string[] {
+function initialExpanded(pkg: string, flutter = false): string[] {
   // Open sources/ and the folders down to the app's own package.
   const parts = ['sources', ...pkg.split('.')]
-  return parts.map((_, i) => parts.slice(0, i + 1).join('/'))
+  const open = parts.map((_, i) => parts.slice(0, i + 1).join('/'))
+  if (flutter) open.push('flutter', 'flutter/assets')
+  return open
 }
 
 function Tree({
