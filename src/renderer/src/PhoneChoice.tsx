@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
+import { NetworkExitSettings } from './NetworkExit'
 
 const OPTIONS: { id: PhoneMode; title: string; points: string[] }[] = [
   {
@@ -81,7 +82,7 @@ export function PhoneChoice({ initial, saveLabel, onSave }: { initial: Settings;
   )
 }
 
-/** Settings dialog: change the phone choice. Saving restarts the session. */
+/** Settings dialog: the phone choice (saving restarts the session) and the network exit (applies live). */
 export function SettingsDialog({ initial, onClose, onSave }: { initial: Settings; onClose: () => void; onSave: (s: Settings) => void }) {
   return (
     <div className="modal-back" onClick={onClose}>
@@ -95,6 +96,8 @@ export function SettingsDialog({ initial, onClose, onSave }: { initial: Settings
         <div className="modal-body">
           <h3>Phone</h3>
           <PhoneChoice initial={initial} saveLabel="Save and restart" onSave={onSave} />
+          <h3>Network exit</h3>
+          <NetworkExitSettings initial={initial.upstream} />
         </div>
       </div>
     </div>

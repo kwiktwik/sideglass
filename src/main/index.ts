@@ -3,7 +3,7 @@ import { copyFile, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, Notification, safeStorage, shell } from 'electron'
-import type { ExchangeSummary, KeyEvent, Settings } from '../shared'
+import type { ExchangeSummary, KeyEvent, Settings, Upstream } from '../shared'
 import type { ReplayEdit } from './replay'
 import type { ProxyRule } from './rules'
 import { fileNames, parseSaveRequest, renderCalls, saveExtension, saveFilterName, unusedName } from './export-calls'
@@ -14,6 +14,7 @@ import { Batcher } from './batch'
 import { recordingName } from './recorder'
 import { Session } from './session'
 import { loadSettings, saveSettings } from './settings'
+import { UpstreamRoute } from './upstream'
 import { findSdk, sdkAt } from './sdk'
 import { usbPhones } from './store/usb'
 import {
@@ -36,6 +37,8 @@ let session: Session | null = null
 let window: BrowserWindow | null = null
 /** Busy apps make hundreds of requests a second. The window gets them in batches, not one by one. */
 let exchangeBatch: Batcher<ExchangeSummary> | null = null
+/** Where the phone's traffic exits. Outlives sessions, so a phone change keeps the tunnel. */
+const upstream = new UpstreamRoute()
 
 function send(channel: string, ...args: unknown[]): void {
   if (window && !window.isDestroyed()) window.webContents.send(channel, ...args)
@@ -98,6 +101,7 @@ ipcMain.handle('session:start', async () => {
   exchangeBatch = batch
   current.proxy.on('exchange', (e: ExchangeSummary) => batch.push(e))
   current.proxy.on('tls-failure', (f) => send('tls-failure', f))
+  current.proxy.upstream = () => upstream.proxyUrl()
   try {
     await current.start()
   } catch (error) {
@@ -113,7 +117,20 @@ ipcMain.handle('settings:save', async (_, settings: Settings) => {
   const previous = session
   session = null
   await previous?.stop().catch(() => undefined)
-  return saveSettings(settingsFile(), settings)
+  // The phone choice screens do not carry the network exit; keep the saved one.
+  const { upstream: kept } = loadSettings(settingsFile())
+  return saveSettings(settingsFile(), { ...settings, upstream: settings.upstream ?? kept })
+})
+ipcMain.handle('upstream:state', () => upstream.state)
+ipcMain.handle('upstream:set', async (_, next: Upstream) => {
+  const saved = loadSettings(settingsFile())
+  saveSettings(settingsFile(), { ...saved, upstream: next.kind === 'direct' ? undefined : next })
+  await upstream.apply(next)
+  return upstream.state
+})
+ipcMain.handle('upstream:check', async () => {
+  await upstream.check()
+  return upstream.state
 })
 ipcMain.handle('cert:open-settings', () => requireSession().openCertificateSettings())
 ipcMain.handle('exchange:get', (_, id: string) => {
@@ -485,6 +502,9 @@ ipcMain.handle('watcher:watch', async (_, id: unknown, options: unknown) => {
 ipcMain.handle('watcher:open', (_, watchId?: unknown) => openDashboard(typeof watchId === 'string' ? watchId : undefined))
 
 app.whenReady().then(() => {
+  upstream.on('state', (state) => send('upstream-state', state))
+  upstream.on('log', (line) => appendLog(join(app.getPath('userData'), 'sideglass.log'), line))
+  void upstream.apply(loadSettings(settingsFile()).upstream)
   const logFile = join(app.getPath('userData'), 'sideglass.log')
   installQuietLog(logFile)
   appendLog(logFile, `Sideglass ${new Date().toISOString()}`)
@@ -515,6 +535,7 @@ function stopSessionThenQuit(): Promise<void> {
     // 8s bounds recording teardown and the emulator. stop() releases the hook
     // host and the proxy route before that clock starts.
     await current?.stop(8_000).catch(() => undefined)
+    upstream.stop()
     stopped = true
     app.quit()
   })()
