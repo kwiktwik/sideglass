@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
+import { NetworkExitSettings } from './NetworkExit'
 
 const OPTIONS: { id: PhoneMode; title: string; points: string[] }[] = [
   {
@@ -23,7 +24,18 @@ const OPTIONS: { id: PhoneMode; title: string; points: string[] }[] = [
 ]
 
 /** Choose between the virtual phone and a USB phone. Used on first run and in Settings. */
-export function PhoneChoice({ initial, saveLabel, onSave }: { initial: Settings; saveLabel: string; onSave: (s: Settings) => void }) {
+export function PhoneChoice({
+  initial,
+  saveLabel,
+  saveNote,
+  onSave,
+}: {
+  initial: Settings
+  saveLabel: string
+  /** Shown under the save button. Settings uses it so this button is not mistaken for the network exit. */
+  saveNote?: string
+  onSave: (s: Settings) => void
+}) {
   const [mode, setMode] = useState<PhoneMode>(initial.phone ?? 'virtual')
   const [serial, setSerial] = useState(initial.usbSerial ?? '')
   const [phones, setPhones] = useState<UsbPhone[] | null>(null)
@@ -77,11 +89,12 @@ export function PhoneChoice({ initial, saveLabel, onSave }: { initial: Settings;
           {saveLabel}
         </button>
       </div>
+      {saveNote && <p className="muted">{saveNote}</p>}
     </div>
   )
 }
 
-/** Settings dialog: change the phone choice. Saving restarts the session. */
+/** Settings dialog: the phone choice (saving restarts the session) and the network exit (applies live). */
 export function SettingsDialog({ initial, onClose, onSave }: { initial: Settings; onClose: () => void; onSave: (s: Settings) => void }) {
   return (
     <div className="modal-back" onClick={onClose}>
@@ -93,8 +106,15 @@ export function SettingsDialog({ initial, onClose, onSave }: { initial: Settings
           </button>
         </div>
         <div className="modal-body">
+          <h3>Network exit</h3>
+          <NetworkExitSettings initial={initial.upstream} />
           <h3>Phone</h3>
-          <PhoneChoice initial={initial} saveLabel="Save and restart" onSave={onSave} />
+          <PhoneChoice
+            initial={initial}
+            saveLabel="Save and restart"
+            saveNote="Restarts the phone. Does not change the network exit — use Apply above for that."
+            onSave={onSave}
+          />
         </div>
       </div>
     </div>

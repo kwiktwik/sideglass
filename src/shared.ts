@@ -33,6 +33,30 @@ export interface Settings {
   phone?: PhoneMode
   /** For USB mode: the phone to use when more than one is connected. */
   usbSerial?: string
+  /** Where the phone's traffic leaves this computer. Missing means direct. */
+  upstream?: Upstream
+}
+/**
+ * Network exit for captured traffic. `ssh` keeps a SOCKS tunnel open to another machine
+ * (user@host[:port] or a ~/.ssh/config alias, so Cloudflare ProxyCommand setups work too).
+ */
+export type Upstream = { kind: 'direct' } | { kind: 'ssh'; target: string } | { kind: 'proxy'; url: string }
+export interface UpstreamExit {
+  ip: string
+  /** Two-letter country code, as ipinfo.io reports it. */
+  country: string
+  city: string
+  org: string
+}
+export interface UpstreamState {
+  state: 'off' | 'connecting' | 'up' | 'error'
+  message?: string
+  exit?: UpstreamExit
+}
+/** `saved` is false when the form was rejected. The running exit is left as it was. */
+export interface UpstreamSetResult {
+  saved: boolean
+  state: UpstreamState
 }
 export interface LaunchResult {
   device: Device
@@ -82,6 +106,11 @@ export interface Api {
   /** Saves and stops the current session; call start() afterwards. */
   saveSettings(settings: Settings): Promise<Settings>
   openCertificateSettings(): Promise<void>
+  /** Saves and applies the network exit at once, without restarting the session. */
+  setUpstream(upstream: Upstream): Promise<UpstreamSetResult>
+  upstreamState(): Promise<UpstreamState>
+  /** Looks up the exit IP and country again. */
+  checkUpstream(): Promise<UpstreamState>
   getExchange(id: string): Promise<Exchange | null>
   clear(): Promise<void>
   tap(device: Device, x: number, y: number): Promise<string | null>
@@ -156,6 +185,7 @@ export interface Api {
   on(channel: 'setup-log', cb: (line: string) => void): () => void
   on(channel: 'exchanges', cb: (batch: ExchangeSummary[]) => void): () => void
   on(channel: 'tls-failure', cb: (f: TlsFailure) => void): () => void
+  on(channel: 'upstream-state', cb: (state: UpstreamState) => void): () => void
   on(channel: 'frame', cb: (device: Device, png: Uint8Array) => void): () => void
   on(channel: 'video', cb: (device: Device, packet: VideoPacket) => void): () => void
   on(channel: 'screen-mode', cb: (device: Device, mode: ScreenMode) => void): () => void

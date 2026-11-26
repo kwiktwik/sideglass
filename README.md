@@ -53,6 +53,11 @@ left; the phone is on the right, and you click and drag on it to use it.
   Sideglass's own unpinning script.
 - **Requests tools:** copy as cURL, replay, edit and replay, block a URL, or answer it with a
   mock body. Load a `.proto` to decode a protobuf or gRPC body with a schema.
+- **Network exit** (Settings): send the phone’s captured traffic out through another computer
+  over SSH, or through an HTTP or SOCKS proxy, so servers see that machine’s IP and country.
+  It applies immediately and the phone keeps running. SSH needs OpenSSH on `PATH` and key-based
+  login (`BatchMode`). A `~/.ssh/config` Host works, including a Cloudflare Tunnel `ProxyCommand`.
+  Sideglass keeps a remote `cat` running on that session so the tunnel closes if Sideglass exits.
 - **Watch an API:** **Watch…** on a request hands it to an API Watcher service (a small Cloudflare
   Worker you deploy) with an interval, every N seconds, minutes, hours or days. It re-sends the request
   with its captured headers and keeps a diff each time the response changes, also while Sideglass is
@@ -128,6 +133,7 @@ Pushing a `v*` tag builds macOS, Linux and Windows packages in GitHub Actions.
 | Virtual phone | A `google_apis_playstore` API 35 emulator, started with `-writable-system` and a Magisk-patched ramdisk |
 | Root | [Magisk](https://github.com/topjohnwu/Magisk) (GPL-3.0), downloaded from its official release at runtime and never bundled. The ramdisk patch is Sideglass's own code (`src/main/magisk.ts`) |
 | Routing | The emulator's `-http-proxy`, so every app's TCP goes through the proxy, including apps that ignore the system proxy setting. USB phones use `adb reverse` and the global proxy setting |
+| Network exit | Optional SSH SOCKS tunnel (`ssh -D`) or an HTTP/SOCKS proxy. The capture proxy asks for it on each HTTP(S) and WebSocket connection |
 | Trust | A generated CA, mounted over `/system/etc/security/cacerts` and `/apex/com.android.conscrypt/cacerts` on a tmpfs; nothing on the system image changes |
 | App tagging | Each request's socket is matched to its app through `/proc/net` on the phone |
 | Launch hooks and unpinning | [Frida](https://frida.re) 17.26.2 (wxWindows Library Licence). `frida-server` is downloaded on first use and pushed to the phone (non-standard port). The host library runs under system Node (`scripts/hooks-host.mjs`), because Electron's Node ABI is different. The agent (`src/main/agent.ts`), which also does the unpinning, is original; the HTTP Toolkit script is AGPL and is not included |
@@ -145,6 +151,14 @@ Pushing a `v*` tag builds macOS, Linux and Windows packages in GitHub Actions.
 - USB phones have no root: no hooks, no unpinning, no per-app tagging, HTTPS bodies only for
   apps that trust user certificates, and apps that ignore the system proxy are not seen.
 - The capture proxy needs port 8890. If something else holds it, setup stops and says so.
+- **Network exit** applies only to HTTP(S) and WebSocket traffic the capture proxy sees. Other TCP
+  (the emulator's unknown-protocol passthrough) still leaves from this computer. While a configured
+  exit is down, captured requests fail instead of falling back to this computer. The country shown
+  on the badge comes from a lookup of ipinfo.io through the exit; if that lookup fails, traffic
+  still uses the exit and the badge says the IP is unknown. `socks5h` resolves DNS at the exit;
+  `socks5` and `socks4` resolve it on this computer. A proxy URL is stored in the settings file,
+  and one that contains a username or password is plain text — prefer SSH, or a URL without a password.
+  The SSH path needs OpenSSH installed and on `PATH` (Windows has not been run).
 - The downloadable build (`electron-builder.yml`) is unsigned. macOS users run
   `xattr -cr /Applications/Sideglass.app` after copying it out of the disk image. Windows
   SmartScreen warns until the app is signed. Windows itself has not been run.
