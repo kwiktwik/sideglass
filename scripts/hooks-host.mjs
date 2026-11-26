@@ -353,13 +353,30 @@ async function handle(message) {
   return { ok: false, error: `Unknown command ${message.cmd}` }
 }
 
-const lines = readline.createInterface({ input: process.stdin })
-// Sideglass closed (or crashed): detach from zygote and exit instead of lingering.
-lines.on('close', () => {
+// Sideglass closed, crashed or was killed: detach from zygote and exit instead of lingering.
+// An orphaned host keeps frida's device manager alive and spins on a dead adb socket, so every
+// path that means "the parent is gone" lands here.
+let shuttingDown = false
+function shutdown() {
+  if (shuttingDown) return
+  shuttingDown = true
   const exit = () => process.exit(0)
   setTimeout(exit, 3_000).unref()
   stopAll().then(exit, exit)
-})
+}
+
+const parentPid = process.ppid
+// Fallback for when stdin does not close (e.g. the pipe leaked into another process):
+// once the parent is gone the host is reparented, so ppid changes.
+setInterval(() => {
+  if (process.ppid !== parentPid) shutdown()
+}, 2_000).unref()
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown)
+process.stdin.on('end', shutdown)
+process.stdin.on('error', shutdown)
+
+const lines = readline.createInterface({ input: process.stdin })
+lines.on('close', shutdown)
 lines.on('line', (line) => {
   let message
   try {
