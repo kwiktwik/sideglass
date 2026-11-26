@@ -53,6 +53,11 @@ export interface UpstreamState {
   message?: string
   exit?: UpstreamExit
 }
+/** `saved` is false when the form was rejected. The running exit is left as it was. */
+export interface UpstreamSetResult {
+  saved: boolean
+  state: UpstreamState
+}
 export interface LaunchResult {
   device: Device
   pid: number | null
@@ -102,7 +107,7 @@ export interface Api {
   saveSettings(settings: Settings): Promise<Settings>
   openCertificateSettings(): Promise<void>
   /** Saves and applies the network exit at once, without restarting the session. */
-  setUpstream(upstream: Upstream): Promise<UpstreamState>
+  setUpstream(upstream: Upstream): Promise<UpstreamSetResult>
   upstreamState(): Promise<UpstreamState>
   /** Looks up the exit IP and country again. */
   checkUpstream(): Promise<UpstreamState>
