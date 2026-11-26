@@ -10,6 +10,7 @@ import { Storage } from './Storage'
 import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
 import { WatchersButton } from './Watch'
+import { UpstreamBadge } from './NetworkExit'
 
 type Tab = 'requests' | 'timeline' | 'logs' | 'refused' | 'storage' | 'code'
 
@@ -142,6 +143,7 @@ export function App() {
           </button>
           <div className="spacer" />
           <DeviceSwitch current={settings} onSave={(s) => void choose(s)} />
+          <UpstreamBadge onOpen={() => setShowSettings(true)} />
           <WatchersButton />
           <button
             onClick={async () => {

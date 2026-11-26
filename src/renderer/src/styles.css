@@ -285,3 +285,21 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .watch-done span { flex: 1; }
 .watch-setup p, .watch-form p { margin: 0; }
 .detail-actions button.on { border-color: var(--accent); color: var(--accent); }
+
+/* Network exit (Settings) and its top-bar badge */
+.network-exit { display: flex; flex-direction: column; gap: 10px; }
+.network-exit p { margin: 0; }
+.exit-kinds { display: flex; flex-direction: column; gap: 6px; }
+.exit-kinds label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.exit-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.exit-field input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.exit-field code { font-size: 11px; }
+.exit-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.exit-status { font-size: 12px; }
+.exit-status.up { color: var(--ok); }
+.exit-status.connecting { color: var(--muted); }
+.exit-status.error { color: var(--bad); }
+.upstream-badge { white-space: nowrap; }
+.upstream-badge.up { color: var(--ok); border-color: var(--ok); }
+.upstream-badge.connecting { color: var(--muted); }
+.upstream-badge.error { color: var(--bad); border-color: var(--bad); }
