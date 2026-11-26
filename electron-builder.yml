@@ -7,8 +7,11 @@ files:
   - out/**
   - package.json
 extraResources:
+  # hooks-host.mjs imports parent-gone.mjs, so both have to sit in the same folder.
   - from: scripts/hooks-host.mjs
     to: sideglass/hooks-host.mjs
+  - from: scripts/parent-gone.mjs
+    to: sideglass/parent-gone.mjs
 asarUnpack:
   - "**/node_modules/frida/**/*"
   - "**/node_modules/frida-java-bridge/**/*"

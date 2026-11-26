@@ -23,6 +23,8 @@ export interface HooksEvents {
 }
 
 const INJECT_TIMEOUT_MS = 20_000
+/** Killing frida-server on the way out. The default adb minute would hold quit open. */
+const CLEANUP_ADB_MS = 5_000
 
 /**
  * True when the phone pre-forks app processes. Those forks happen before the user
@@ -374,8 +376,8 @@ export class Hooks {
       // Leave nothing behind on the phone: the server runs as root, and the forward holds a port.
       try {
         const adb = this.getAdb()
-        await adb.su('kill $(pidof .sgsys) 2>/dev/null; true').catch(() => undefined)
-        await adb.exec(['forward', '--remove', `tcp:${SERVER_PORT}`]).catch(() => undefined)
+        await adb.su('kill $(pidof .sgsys) 2>/dev/null; true', CLEANUP_ADB_MS).catch(() => undefined)
+        await adb.exec(['forward', '--remove', `tcp:${SERVER_PORT}`], CLEANUP_ADB_MS).catch(() => undefined)
       } catch {
         // No phone any more.
       }

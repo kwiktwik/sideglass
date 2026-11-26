@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import * as frida from 'frida'
+import { parentGone } from './parent-gone.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const sessions = new Map()
@@ -353,13 +354,29 @@ async function handle(message) {
   return { ok: false, error: `Unknown command ${message.cmd}` }
 }
 
-const lines = readline.createInterface({ input: process.stdin })
-// Sideglass closed (or crashed): detach from zygote and exit instead of lingering.
-lines.on('close', () => {
+// Sideglass closed, crashed or was killed: detach from zygote and exit instead of lingering.
+// An orphaned host keeps frida's device manager alive and spins on a dead adb socket, so every
+// path that means "the parent is gone" lands here.
+let shuttingDown = false
+function shutdown() {
+  if (shuttingDown) return
+  shuttingDown = true
   const exit = () => process.exit(0)
   setTimeout(exit, 3_000).unref()
   stopAll().then(exit, exit)
-})
+}
+
+const parentPid = process.ppid
+// Fallback for when stdin stays open (the pipe leaked into another process).
+setInterval(() => {
+  if (parentGone(process.platform, parentPid, process.ppid, (pid) => process.kill(pid, 0))) shutdown()
+}, 2_000).unref()
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown)
+process.stdin.on('end', shutdown)
+process.stdin.on('error', shutdown)
+
+const lines = readline.createInterface({ input: process.stdin })
+lines.on('close', shutdown)
 lines.on('line', (line) => {
   let message
   try {
