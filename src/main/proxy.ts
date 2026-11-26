@@ -119,6 +119,8 @@ export class CaptureProxy extends EventEmitter {
   inputFor?: (at: number) => string | undefined
   /** Called with the full exchange whenever it is recorded or updated. */
   persist?: (exchange: Exchange) => void
+  /** The proxy URL to forward the phone's traffic through, or undefined to go direct. */
+  upstream: () => string | undefined = () => undefined
   private rules: ProxyRule[] = []
 
   get port(): number {
@@ -153,11 +155,17 @@ export class CaptureProxy extends EventEmitter {
         headers: { 'content-type': rule.contentType ?? 'text/plain' },
       }
     })
+    // Asked per connection, so changing the network exit applies without restarting the proxy.
+    const proxyConfig = () => {
+      const proxyUrl = this.upstream()
+      return proxyUrl ? { proxyUrl } : undefined
+    }
     await server.forUnmatchedRequest().thenPassThrough({
       ignoreHostHttpsErrors: false,
       beforeRequest: (req) => ({ headers: forwardHeaders(req.headers) }),
+      proxyConfig,
     })
-    await server.forAnyWebSocket().thenPassThrough()
+    await server.forAnyWebSocket().thenPassThrough({ proxyConfig })
 
     await server.on('request', async (req) => {
       const url = new URL(req.url)

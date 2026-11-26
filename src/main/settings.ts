@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { Settings } from '../shared'
+import type { Settings, Upstream } from '../shared'
 
 /** The user's choices, kept as JSON in the app's data folder. Missing `phone` means "ask". */
 export function loadSettings(file: string): Settings {
@@ -10,6 +10,7 @@ export function loadSettings(file: string): Settings {
     return {
       phone: parsed.phone === 'virtual' || parsed.phone === 'usb' ? parsed.phone : undefined,
       usbSerial: typeof parsed.usbSerial === 'string' && parsed.usbSerial ? parsed.usbSerial : undefined,
+      upstream: readUpstream(parsed.upstream),
     }
   } catch {
     return {}
@@ -20,4 +21,12 @@ export function saveSettings(file: string, settings: Settings): Settings {
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(settings, null, 2))
   return settings
+}
+
+function readUpstream(value: unknown): Upstream | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const v = value as Record<string, unknown>
+  if (v.kind === 'ssh' && typeof v.target === 'string') return { kind: 'ssh', target: v.target }
+  if (v.kind === 'proxy' && typeof v.url === 'string') return { kind: 'proxy', url: v.url }
+  return undefined
 }
