@@ -124,6 +124,33 @@ Electron user-data folder.
 
 Pushing a `v*` tag builds macOS, Linux and Windows packages in GitHub Actions.
 
+## On the phone
+
+Sideglass Audit is the capture app for a phone, with no computer attached. It records the screen
+and the API calls made while you use another app. Cleartext HTTP is decoded on any phone. HTTPS
+bodies are decoded when the app trusts the audit certificate. On a rooted phone it can install
+that certificate as a system CA for the audit and remove it when you stop. Pinned apps and gRPC
+still do not show a body. Captures stay on the phone. Export writes a zip with the video and a
+HAR file.
+
+Download and install the APK:
+
+<https://github.com/kwiktwik/sideglass/releases/download/android-v0.1.0/Sideglass-Audit.apk>
+
+Later builds are on the [releases page](https://github.com/kwiktwik/sideglass/releases). The
+repository is private, so the link works for people who have access to it.
+
+To build it yourself:
+
+```bash
+cd android && ./gradlew :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+A signed release build reads `SIDEGLASS_AUDIT_KEYSTORE`, `SIDEGLASS_AUDIT_STORE_PASSWORD`, and
+`SIDEGLASS_AUDIT_KEY_PASSWORD` from the environment. Use it on apps you build, or apps you are
+allowed to test.
+
 ## How it works
 
 | Part | Piece |
