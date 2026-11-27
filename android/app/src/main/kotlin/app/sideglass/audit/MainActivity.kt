@@ -15,9 +15,8 @@ import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import app.sideglass.audit.ui.AuditAppScreen
 import app.sideglass.audit.ui.AuditTheme
 import android.security.KeyChain
@@ -111,12 +110,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun share(id: String) {
-        if (vm.exporting) return
+        if (vm.zipping) return
         vm.exporting = true
         lifecycleScope.launch {
-            // Zipping a long audit reads every body and the video: keep it off the main thread.
-            val zip = runCatching { withContext(Dispatchers.IO) { vm.store.zip(id) } }
+            val zip = runCatching { vm.zip(id) }
             vm.exporting = false
+            zip.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             zip.onFailure { vm.live.error.value = "Export failed. ${it.message}" }
             val file = zip.getOrNull() ?: return@launch
             val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)

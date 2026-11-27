@@ -77,10 +77,12 @@ class SessionStore(private val root: File) {
 
     fun video(id: String): File? = File(dir(id), "screen.mp4").takeIf { it.exists() && it.length() > 0 }
 
-    fun zip(id: String): File {
+    /** Zips the audit into [name] in its folder. Export and Upload use different names, so one never truncates the other's file. */
+    fun zip(id: String, name: String = "audit.zip"): File {
         val dir = dir(id)
         if (!File(dir, "session.har").exists()) finish(id, System.currentTimeMillis(), video(id) != null)
-        val zip = File(dir, "audit.zip")
+        require(name.matches(Regex("[0-9A-Za-z_-]+\\.zip"))) { "bad zip name" }
+        val zip = File(dir, name)
         ZipOutputStream(FileOutputStream(zip)).use { out ->
             for (name in listOf("session.har", "events.jsonl", "meta.json", "screen.mp4")) {
                 val file = File(dir, name)
