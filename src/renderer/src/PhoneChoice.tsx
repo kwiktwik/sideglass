@@ -2,11 +2,14 @@ import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
 import { NetworkExitSettings } from './NetworkExit'
 
-/** Whether this computer can run the virtual phone. null while asking. Not offered where it cannot run. */
+/**
+ * Whether this computer can run the virtual phone. null while asking. Only offered once the
+ * answer is yes; a failed check counts as no.
+ */
 function useVirtualPhone(): boolean | null {
   const [ok, setOk] = useState<boolean | null>(null)
   useEffect(() => {
-    window.api.virtualPhone().then(setOk, () => setOk(true))
+    window.api.virtualPhone().then(setOk, () => setOk(false))
   }, [])
   return ok
 }
@@ -43,16 +46,27 @@ export function PhoneChoice({
   saveLabel: string
   /** Shown under the save button. Settings uses it so this button is not mistaken for the network exit. */
   saveNote?: string
-  onSave: (s: Settings) => void
+  /** May reject (e.g. the virtual phone cannot run here); the message is shown under the button. */
+  onSave: (s: Settings) => void | Promise<unknown>
 }) {
   const virtualOk = useVirtualPhone()
-  const [mode, setMode] = useState<PhoneMode>(initial.phone ?? 'virtual')
+  const [picked, setMode] = useState<PhoneMode | undefined>(initial.phone)
+  // Nothing picked yet: the virtual phone where it runs, else a phone over adb. Never a virtual phone that is not offered.
+  const mode: PhoneMode = picked === 'virtual' || picked === undefined ? (virtualOk ? 'virtual' : 'usb') : picked
   const [serial, setSerial] = useState(initial.usbSerial ?? '')
   const [phones, setPhones] = useState<UsbPhone[] | null>(null)
-  useEffect(() => {
-    if (virtualOk === false) setMode('usb')
-  }, [virtualOk])
-  const options = OPTIONS.filter((o) => o.id !== 'virtual' || virtualOk !== false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const options = OPTIONS.filter((o) => o.id !== 'virtual' || virtualOk === true)
+  const save = async () => {
+    setSaveError(null)
+    try {
+      await onSave({ phone: mode, usbSerial: mode === 'usb' && serial ? serial : undefined })
+    } catch (e) {
+      // Electron wraps main-process errors as "Error invoking remote method '…': Error: <message>".
+      const message = e instanceof Error ? e.message : String(e)
+      setSaveError(message.replace(/^Error invoking remote method '[^']*': (Error: )?/, ''))
+    }
+  }
 
   const refresh = async () => {
     setPhones(null)
@@ -99,17 +113,26 @@ export function PhoneChoice({
         </div>
       )}
       <div className="choice-actions">
-        <button className="primary" onClick={() => onSave({ phone: mode, usbSerial: mode === 'usb' && serial ? serial : undefined })}>
+        <button className="primary" disabled={virtualOk === null} onClick={() => void save()}>
           {saveLabel}
         </button>
       </div>
+      {saveError && <p className="error">{saveError}</p>}
       {saveNote && <p className="muted">{saveNote}</p>}
     </div>
   )
 }
 
 /** Settings dialog: the phone choice (saving restarts the session) and the network exit (applies live). */
-export function SettingsDialog({ initial, onClose, onSave }: { initial: Settings; onClose: () => void; onSave: (s: Settings) => void }) {
+export function SettingsDialog({
+  initial,
+  onClose,
+  onSave,
+}: {
+  initial: Settings
+  onClose: () => void
+  onSave: (s: Settings) => void | Promise<unknown>
+}) {
   return (
     <div className="modal-back" onClick={onClose}>
       <div className="modal settings" onClick={(e) => e.stopPropagation()}>
@@ -157,7 +180,7 @@ export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (
         onSave(next === 'virtual' ? { phone: 'virtual' } : { phone: 'usb', usbSerial: next.slice(4) || undefined })
       }}
     >
-      {(virtualOk !== false || current.phone === 'virtual') && <option value="virtual">Sideglass virtual phone</option>}
+      {(virtualOk === true || current.phone === 'virtual') && <option value="virtual">Sideglass virtual phone</option>}
       {current.phone === 'usb' && !listed && (
         <option value={value}>{current.usbSerial ? `${current.usbSerial} (not connected)` : 'Any connected device'}</option>
       )}

@@ -22,7 +22,7 @@ import { WebSocketServer } from 'ws'
 import { MAX_SLOTS, virtualPhoneUnsupported } from '../main/emulator'
 import { bearerMatches, handleMcpRequest, loadOrCreateToken } from '../main/mcp'
 import { appendLog, installQuietLog } from '../main/quiet'
-import { loadSettings, saveSettings } from '../main/settings'
+import { saveSettings } from '../main/settings'
 import type { PhoneMode } from '../shared'
 import { decodeMessage } from '../shared-wire'
 import { Audits } from './audits'
@@ -61,11 +61,14 @@ for (let n = 1; n <= slotCount; n++) {
   if (spec) {
     const parsed = parsePhoneSpec(spec)
     if (!parsed) throw new Error(`SIDEGLASS_PHONE_${n} must be virtual or usb[:serial]`)
-    const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
-    if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
-    const saved = loadSettings(slot.controller.settingsFile)
+    // A saved virtual phone this computer cannot run (left by a failed setup) counts as unset.
+    const saved = slot.controller.settings()
     // Only a first-run default: a choice made in the browser since then wins.
-    if (!saved.phone) saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
+    if (!saved.phone) {
+      const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
+      if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
+      saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
+    }
   }
   slot.controller.init()
   slots.set(n, slot)

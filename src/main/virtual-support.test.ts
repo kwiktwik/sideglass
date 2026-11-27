@@ -20,3 +20,10 @@ test('SIDEGLASS_VIRTUAL overrides the check', () => {
   assert.equal(virtualPhoneUnsupported({ SIDEGLASS_VIRTUAL: '1' }, 'linux', 'arm64', noKvm), null)
   assert.match(virtualPhoneUnsupported({ SIDEGLASS_VIRTUAL: '0' }, 'darwin', 'arm64', kvm) ?? '', /turned off/)
 })
+
+test('other Linux CPUs are named, not called ARM', () => {
+  assert.match(virtualPhoneUnsupported({}, 'linux', 'arm', kvm) ?? '', /ARM Linux/)
+  const why = virtualPhoneUnsupported({}, 'linux', 'ppc64', kvm) ?? ''
+  assert.match(why, /ppc64 Linux/)
+  assert.doesNotMatch(why, /ARM/)
+})
