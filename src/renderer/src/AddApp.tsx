@@ -35,7 +35,7 @@ export function AddApp({
               ['file', 'APK file'],
             ] as const
           )
-            // On a real phone, the Play Store is right there, and "from my phone" is the same phone.
+            // On a USB phone, the Play Store is right there, and "from my phone" is the same phone.
             .filter(([id]) => mode === 'virtual' || (id !== 'play' && id !== 'usb'))
             .map(([id, label]) => (
               <button key={id} className={source === id ? 'on' : ''} onClick={() => setSource(id)}>

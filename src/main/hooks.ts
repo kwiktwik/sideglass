@@ -15,6 +15,8 @@ export interface HooksSnapshot {
   /** True only while frida-server is being pushed and started, not merely because it is not ready yet. */
   starting: boolean
   message: string
+  /** The phone has root, so hooks can run at all. Set by the session; absent in the hooks' own events. */
+  rooted?: boolean
 }
 
 export interface HooksEvents {
@@ -191,6 +193,8 @@ export class Hooks {
     private readonly abi: string,
     private readonly cacheDir: string,
     private readonly events: HooksEvents,
+    /** This computer's end of the adb forward. One per phone, so several phones can each run hooks. */
+    private readonly hostPort: number = SERVER_PORT,
   ) {}
 
   snapshot(): HooksSnapshot {
@@ -229,6 +233,7 @@ export class Hooks {
       (line) => this.say(line),
       (pkg, pid) => this.hooked.set(pkg, { pid, at: Date.now() }),
       () => this.gateLost(),
+      this.hostPort,
     )
   }
 
@@ -377,7 +382,7 @@ export class Hooks {
       try {
         const adb = this.getAdb()
         await adb.su('kill $(pidof .sgsys) 2>/dev/null; true', CLEANUP_ADB_MS).catch(() => undefined)
-        await adb.exec(['forward', '--remove', `tcp:${SERVER_PORT}`], CLEANUP_ADB_MS).catch(() => undefined)
+        await adb.exec(['forward', '--remove', `tcp:${this.hostPort}`], CLEANUP_ADB_MS).catch(() => undefined)
       } catch {
         // No phone any more.
       }
@@ -410,7 +415,7 @@ export class Hooks {
         .su(`nohup ${DEVICE_BIN} -l 127.0.0.1:${SERVER_PORT} >/dev/null 2>&1 &`, 15_000)
         .catch(() => undefined)
       if (!(await waitFor(async () => Boolean(await serverPid(adb)), 10_000))) throw new Error('frida-server did not start on the phone')
-      await adb.exec(['forward', `tcp:${SERVER_PORT}`, `tcp:${SERVER_PORT}`])
+      await adb.exec(['forward', `tcp:${this.hostPort}`, `tcp:${SERVER_PORT}`])
       this.host ??= this.newHost()
       // A real round trip: the adb forward accepts connections even with nothing behind it.
       await this.host.ping()
@@ -462,21 +467,22 @@ class HookHost {
     private readonly onHooked: (pkg: string, pid: number) => void,
     /** The host stopped watching zygote by itself (a zygote session ended). */
     private readonly onUngated: () => void,
+    private readonly port: number = SERVER_PORT,
   ) {}
 
   /** Connects to frida-server on the phone and lists its processes. */
   ping(): Promise<void> {
-    return this.request({ cmd: 'ping', port: SERVER_PORT }, 30_000).then(() => undefined)
+    return this.request({ cmd: 'ping', port: this.port }, 30_000).then(() => undefined)
   }
 
   async spawn(pkg: string, source: string): Promise<number> {
-    const reply = await this.request({ cmd: 'spawn', pkg, source, port: SERVER_PORT }, INJECT_TIMEOUT_MS)
+    const reply = await this.request({ cmd: 'spawn', pkg, source, port: this.port }, INJECT_TIMEOUT_MS)
     if (!reply.pid) throw new Error('Frida did not return a process id')
     return reply.pid
   }
 
   gate(source: string): Promise<void> {
-    return this.request({ cmd: 'gate', source, port: SERVER_PORT }, 60_000).then(() => undefined)
+    return this.request({ cmd: 'gate', source, port: this.port }, 60_000).then(() => undefined)
   }
 
   ungate(): Promise<void> {

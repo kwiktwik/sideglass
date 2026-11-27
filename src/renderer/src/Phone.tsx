@@ -39,10 +39,13 @@ export function Phone({
   const [hooksOn, setHooksOn] = useState(true)
   const [hooksStarting, setHooksStarting] = useState(false)
   const [hooksMsg, setHooksMsg] = useState('')
+  /** Root on this phone: the virtual phone always; a USB or network device when it allowed root. */
+  const [rooted, setRooted] = useState(mode === 'virtual')
   const [refusal, setRefusal] = useState<Refusal | null>(null)
   useEffect(() => void window.api.apps().then(setApps), [])
   useEffect(() => {
-    const showHooks = (s: { enabled: boolean; ready: boolean; starting: boolean; message: string }) => {
+    const showHooks = (s: { enabled: boolean; ready: boolean; starting: boolean; message: string; rooted?: boolean }) => {
+      if (s.rooted !== undefined) setRooted(s.rooted)
       setHooksOn(s.enabled)
       setHooksStarting(s.starting)
       // Only an enabled switch that failed to start is "unavailable". Turning it off is not a failure.
@@ -129,7 +132,7 @@ export function Phone({
             <option key={a}>{a}</option>
           ))}
         </select>
-        {mode === 'virtual' && (
+        {rooted && (
           <button
             className={hooksOn ? 'on' : ''}
             title="Hook every app as it opens, including from its icon. Trusts the Sideglass CA, drops certificate pinning, hides root and emulator checks, and rewrites integrity verdicts the app reads locally. Close an already-open app once so it starts fresh."
@@ -208,7 +211,7 @@ export function Phone({
       <DeviceScreen device={activeDevice} />
       <NavKeys device={activeDevice} />
       <TypeBar device={activeDevice} />
-      {mode === 'usb' && (
+      {!rooted && (
         <div className="cert-hint">
           <span className="muted">
             To see HTTPS contents for apps that allow it, install <code>Download/sideglass-ca.crt</code> on the phone as a

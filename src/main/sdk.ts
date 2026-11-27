@@ -124,6 +124,20 @@ export function sdkAt(root: string): Sdk | null {
   }
 }
 
+/**
+ * Just adb, for USB and network devices: the SDK's, Sideglass's own, or one on PATH (a server
+ * with the distro's adb package). No emulator or sdkmanager in it; null when there is no adb.
+ */
+export function findAdbOnly(): Sdk | null {
+  const sdk = findSdk() ?? sdkAt(join(homedir(), '.sideglass', 'android-sdk'))
+  if (sdk) return sdk
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    const adb = join(dir, exe('adb'))
+    if (dir && existsSync(adb)) return { root: '', adb, emulator: '', avdmanager: '', sdkmanager: '' }
+  }
+  return null
+}
+
 export function findSdk(): Sdk | null {
   for (const root of candidateRoots()) {
     const sdk = sdkAt(root)

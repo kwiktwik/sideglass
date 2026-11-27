@@ -27,6 +27,19 @@ export interface PhoneSpec {
  */
 export const CAPTURE_PHONE: PhoneSpec = { avd: 'sideglass_play_api35', tag: 'google_apis_playstore', port: 5590 }
 
+/** How many capture phones one computer can run side by side (a lab server). Emulator ports stop at 5682. */
+export const MAX_SLOTS = 16
+
+/**
+ * The capture phone for one lab slot. Slot 0 is the desktop app's phone; each other slot has its
+ * own AVD and an even console port of its own, so several phones run at once.
+ */
+export function capturePhoneFor(slot: number): PhoneSpec {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_SLOTS) throw new Error(`No such phone slot: ${slot}`)
+  if (slot === 0) return CAPTURE_PHONE
+  return { ...CAPTURE_PHONE, avd: `${CAPTURE_PHONE.avd}_s${slot}`, port: CAPTURE_PHONE.port + slot * 2 }
+}
+
 /** Path of the phone's stock ramdisk inside the SDK system image. */
 export function ramdiskOf(sdk: Sdk, spec: PhoneSpec): string {
   return join(sdk.root, 'system-images', `android-${API_LEVEL}`, spec.tag, IMAGE_ABI, 'ramdisk.img')

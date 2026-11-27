@@ -7,7 +7,7 @@ const COMMON: [string, string][] = [
 ]
 const STEPS: Record<PhoneMode, [string, string][]> = {
   virtual: [...COMMON, ['avd', 'Virtual phone'], ['boot', 'Boot'], ['magisk', 'Magisk root'], ['trust', 'Trust certificate']],
-  usb: [...COMMON, ['device', 'Find your phone'], ['route', 'Route traffic over USB'], ['trust', 'Copy certificate']],
+  usb: [...COMMON, ['device', 'Find your phone'], ['route', 'Route traffic over adb'], ['trust', 'Certificate']],
 }
 
 export function Setup({

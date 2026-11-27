@@ -5,12 +5,12 @@ import { generateSPKIFingerprint } from 'mockttp'
 import { join } from 'node:path'
 import { installSystemCa, loadOrCreateCa, type CaFiles } from './certificate'
 import { CAPTURE_PIN, LockKeeper } from './lock'
-import { CAPTURE_PHONE, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
+import { capturePhoneFor, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
 import { fromHar } from './har'
 import { History } from './history'
 import { sendReplay, type ReplayEdit } from './replay'
 import { ProtoSchema } from './schema'
-import { ensureSdk } from './sdk'
+import { ensureSdk, findAdbOnly } from './sdk'
 import { readAppStorage, type StorageEntry } from './storage'
 import { Decompiler, type CodeIndex, type CodeSearch, type CodeSearchOptions } from './decompile'
 import { installApks, isPackageName, pullApp } from './store/apk'
@@ -29,7 +29,7 @@ import {
 } from './magisk'
 import { FEATURED, installFromFdroid, search as searchFdroid } from './store/fdroid'
 import { packageFromPlayLink, PlayHelper } from './store/play'
-import { usbPhones, userApps } from './store/usb'
+import { hiddenDevices, usbPhones, userApps } from './store/usb'
 import { Adb } from './adb'
 import { Attributor } from './attrib'
 import { ensureDirectAppStarts, Hooks, waitForSettledRuntime, type HooksSnapshot } from './hooks'
@@ -40,6 +40,7 @@ import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './
 import { Mirror } from './mirror'
 import { Recorder, type RecordingState } from './recorder'
 import type { Sdk } from './sdk'
+import type { PhoneSpec } from './emulator'
 import type { Device, LaunchOptions, LaunchResult, PhoneMode, Settings } from '../shared'
 import type { ProxyRule } from './rules'
 
@@ -54,6 +55,12 @@ async function wifiOff(adb: Adb): Promise<boolean> {
     await new Promise((r) => setTimeout(r, 500))
   }
   return false
+}
+
+/** Where one session's phone and ports live. A lab server runs one session per slot. */
+export interface SessionOptions {
+  /** 0 for the desktop app. Each slot gets its own AVD, emulator port, proxy port and hooks port. */
+  slot?: number
 }
 
 export type StepId = 'sdk' | 'ca' | 'proxy' | 'avd' | 'boot' | 'magisk' | 'device' | 'route' | 'trust' | 'ready'
@@ -94,16 +101,40 @@ export class Session extends EventEmitter {
   private refusals = new Map<string, { pid: number | null; seen: Set<Refusal['kind']> }>()
   private recorder: Recorder | null = null
 
+  readonly slot: number
+  private readonly phone: PhoneSpec
+
   constructor(
     private readonly dataDir: string,
     private readonly settings: Settings,
+    options: SessionOptions = {},
   ) {
     super()
+    this.slot = options.slot ?? 0
+    this.phone = capturePhoneFor(this.slot)
+  }
+
+  /** The capture proxy's port for this slot. */
+  get proxyPort(): number {
+    return 8890 + this.slot
   }
 
   get mode(): PhoneMode {
     return this.settings.phone ?? 'virtual'
   }
+
+  /** True once a USB or network device turned out to have root (adb root or su). */
+  private deviceRooted = false
+
+  /** The phone has root: system CA, hooks, unpinning and per-app tagging work. */
+  get rooted(): boolean {
+    return this.mode === 'virtual' || this.deviceRooted
+  }
+
+  /** CPU of the phone, for frida-server. The emulator matches this computer; a rooted phone says. */
+  private deviceAbi = IMAGE_ABI
+  /** Rooted mode: adbd was not root before we started, so it goes back to normal on stop. */
+  private unrootOnStop = false
 
   private progress(step: StepId, state: Progress['state'], message: string): void {
     this.emit('progress', { step, state, message } satisfies Progress)
@@ -126,11 +157,12 @@ export class Session extends EventEmitter {
   }
 
   async start(): Promise<void> {
-    const sdk = await this.step('sdk', 'Finding Android SDK', () => ensureSdk(this.log))
+    // A USB or network device needs only adb, so a server with the distro's adb package works.
+    const sdk = await this.step('sdk', 'Finding Android SDK', async () => (this.mode === 'usb' ? findAdbOnly() : null) ?? ensureSdk(this.log))
     this.sdk = sdk
     const ca = await this.step('ca', 'Preparing local certificate', () => loadOrCreateCa(join(this.dataDir, 'ca')))
     this.ca = ca
-    const port = await this.step('proxy', 'Starting capture proxy', () => this.proxy.start(ca, 8890))
+    const port = await this.step('proxy', 'Starting capture proxy', () => this.proxy.start(ca, this.proxyPort))
     this.proxy.inputFor = (at) => this.timeline.match(at)
     try {
       this.history = new History(join(this.dataDir, 'history.sqlite'))
@@ -148,16 +180,19 @@ export class Session extends EventEmitter {
     this.log(`Proxy listening on 127.0.0.1:${port}`)
     const adb = this.mode === 'usb' ? await this.startUsb(sdk, ca, port) : await this.startVirtual(sdk, ca, port)
     this.device = adb
-    if (this.mode === 'virtual') {
+    if (this.rooted) {
       this.attrib = new Attributor(adb)
       this.proxy.lookupApp = (host, port) => this.attrib!.lookup(host, port)
       this.attrib.start()
       this.log('Requests are tagged with the app that opened the socket.')
-      this.lock = new LockKeeper(adb, CAPTURE_PIN, this.log)
-      await this.lock.start()
+      // Only Sideglass's own emulator gets a screen lock; a rooted phone may be shared.
+      if (this.mode === 'virtual') {
+        this.lock = new LockKeeper(adb, CAPTURE_PIN, this.log)
+        await this.lock.start()
+      }
       this.watchRuntime(adb)
     }
-    if (this.mode === 'virtual' && this.hooksEnabled) await this.armIconHooks(adb)
+    if (this.rooted && this.hooksEnabled) await this.armIconHooks(adb)
     await this.attachScreen(adb)
     this.logcat = new Logcat(adb)
     this.logcat.on('lines', (lines: LogLine[]) => {
@@ -169,8 +204,8 @@ export class Session extends EventEmitter {
   }
 
   private async startVirtual(sdk: Sdk, ca: CaFiles, port: number): Promise<Adb> {
-    await this.step('avd', 'Preparing virtual phone', () => ensureAvd(sdk, CAPTURE_PHONE, this.log))
-    const stock = ramdiskOf(sdk, CAPTURE_PHONE)
+    await this.step('avd', 'Preparing virtual phone', () => ensureAvd(sdk, this.phone, this.log))
+    const stock = ramdiskOf(sdk, this.phone)
     const cachedFile = existsSync(stock) ? cachedRamdiskPath(this.dataDir, stock) : ''
     const cached = cachedFile && ramdiskUsable(cachedFile) ? cachedFile : ''
     let bootedWithRamdisk = false
@@ -178,7 +213,7 @@ export class Session extends EventEmitter {
       // Only adopt a phone this app booted (see emulator.json): one started by hand or left
       // by another tool has no capture proxy, and its traffic would never reach us.
       const recordPath = join(this.dataDir, 'emulator.json')
-      const serial = `emulator-${CAPTURE_PHONE.port}`
+      const serial = `emulator-${this.phone.port}`
       const record = existsSync(recordPath)
         ? (JSON.parse(await readFile(recordPath, 'utf8').catch(() => 'null')) as { proxyPort?: number } | null)
         : null
@@ -189,7 +224,7 @@ export class Session extends EventEmitter {
         await stale.exec(['emu', 'kill']).catch(() => undefined)
         await stale.untilGone().catch(() => undefined)
       }
-      const started = await startEmulator(sdk, CAPTURE_PHONE, this.log, port, cached || undefined)
+      const started = await startEmulator(sdk, this.phone, this.log, port, cached || undefined)
       bootedWithRamdisk = Boolean(cached)
       await writeFile(recordPath, JSON.stringify({ proxyPort: port, ramdisk: bootedWithRamdisk, at: Date.now() })).catch(() => undefined)
       return started
@@ -211,7 +246,7 @@ export class Session extends EventEmitter {
         const patched = await patchedRamdisk(emu.adb, this.dataDir, stock, this.log, IMAGE_ABI)
         this.log('Restarting the phone with the Magisk ramdisk...')
         await stopEmulator(emu)
-        emu = await startEmulator(sdk, CAPTURE_PHONE, this.log, port, patched)
+        emu = await startEmulator(sdk, this.phone, this.log, port, patched)
         this.emulator = emu
       }
       await grantSu(emu.adb, artifacts.apk, this.log)
@@ -241,20 +276,8 @@ export class Session extends EventEmitter {
    * so HTTPS contents show only for apps that trust user CAs (Chrome, debug builds that opt in);
    * the rest appear under Refused TLS with their host names.
    */
-  private async startUsb(sdk: Sdk, ca: CaFiles, port: number): Promise<Adb> {
-    const adb = await this.step('device', 'Finding your phone', async () => {
-      const phones = await usbPhones(sdk.adb)
-      if (!phones.length) {
-        throw new Error(
-          'No phone found. Connect it with a USB cable, turn on USB debugging (Settings → Developer options) and allow this computer on the phone, or start another emulator.',
-        )
-      }
-      const wanted = this.settings.usbSerial
-      const phone = phones.find((p) => p.serial === wanted) ?? phones[0]
-      if (wanted && phone.serial !== wanted) this.log(`${wanted} is not connected; using ${phone.model} instead`)
-      this.log(`Using ${phone.model} (${phone.serial}${phone.emulator ? ', emulator' : ''})`)
-      return new Adb(sdk.adb, phone.serial)
-    })
+  /** Send the phone's traffic to the proxy over adb (adb reverse + the global HTTP proxy). Undone on stop. */
+  private async routeThroughProxy(adb: Adb, port: number): Promise<void> {
     await this.step('route', "Routing the phone's traffic through Sideglass", async () => {
       await adb.exec(['reverse', `tcp:${port}`, `tcp:${port}`])
       // Record the route before the proxy setting, so a failure here is still undone on stop.
@@ -262,6 +285,78 @@ export class Session extends EventEmitter {
       await adb.shell(`settings put global http_proxy 127.0.0.1:${port}`)
       this.log("The phone's internet goes through Sideglass while it runs; quitting Sideglass puts it back.")
     })
+  }
+
+  /**
+   * Get root on a USB or network device if it allows it, so it captures like the virtual phone:
+   * `adb root` on a userdebug build (Redroid), or an su that grants the shell (Magisk). Returns the
+   * device to use (adbd restarts under adb root) and whether it is root.
+   */
+  private async tryRoot(sdk: Sdk, phone: Adb): Promise<{ adb: Adb; root: boolean }> {
+    const serial = phone.serial
+    const uid = async (adb: Adb) => (await adb.shell('id -u', 5_000).catch(() => '')).trim()
+    if ((await uid(phone)) === '0') return { adb: phone, root: true }
+    const props = (await phone.shell('echo "$(getprop ro.debuggable) $(getprop ro.build.type)"', 10_000).catch(() => '')).trim().split(/\s+/)
+    if (props[0] === '1' && props[1] !== 'user') {
+      this.log(`Restarting adbd on ${serial} as root (adb root)...`)
+      await phone.exec(['root'], 30_000).catch(() => '')
+      // adbd restarts: a network device drops and has to be connected again.
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 1_000))
+        if (/:\d+$/.test(serial)) await phone.exec(['connect', serial], 10_000).catch(() => undefined)
+        const fresh = new Adb(sdk.adb, serial)
+        if ((await uid(fresh)) === '0') {
+          this.unrootOnStop = true
+          return { adb: fresh, root: true }
+        }
+      }
+      this.log('adb root did not take effect; continuing without root.')
+      return { adb: new Adb(sdk.adb, serial), root: false }
+    }
+    // Magisk and similar: su may ask on the phone the first time.
+    if ((await phone.su('id -u', 20_000).catch(() => '')).trim() === '0') return { adb: phone, root: true }
+    return { adb: phone, root: false }
+  }
+
+  private async startUsb(sdk: Sdk, ca: CaFiles, port: number): Promise<Adb> {
+    const found = await this.step('device', 'Finding your phone', async () => {
+      const wantedSerial = this.settings.usbSerial
+      // A network device (host:port, such as Redroid or a phone over Tailscale) is connected here,
+      // unless SIDEGLASS_HIDE_DEVICES says never to touch it.
+      if (wantedSerial && /:\d+$/.test(wantedSerial) && !hiddenDevices().has(wantedSerial) && !(await Adb.devices(sdk.adb)).some((d) => d.serial === wantedSerial && d.state === 'device')) {
+        await new Adb(sdk.adb, wantedSerial).exec(['connect', wantedSerial], 20_000).catch(() => undefined)
+      }
+      const phones = await usbPhones(sdk.adb)
+      if (!phones.length) {
+        throw new Error(
+          'No phone found. Connect it with a USB cable, turn on USB debugging (Settings → Developer options) and allow this computer on the phone, or start another emulator.',
+        )
+      }
+      const wanted = this.settings.usbSerial
+      // No choice made: a device with root first, because it captures fully (the list is sorted so).
+      const phone = phones.find((p) => p.serial === wanted) ?? phones[0]
+      if (wanted && phone.serial !== wanted) this.log(`${wanted} is not connected; using ${phone.model} instead`)
+      this.log(`Using ${phone.model} (${phone.serial}${phone.emulator ? ', emulator' : ''})`)
+      const rooted = await this.tryRoot(sdk, new Adb(sdk.adb, phone.serial))
+      if (rooted.root) {
+        this.deviceRooted = true
+        const abi = (await rooted.adb.shell('getprop ro.product.cpu.abi').catch(() => '')).trim()
+        if (abi) this.deviceAbi = abi
+        this.log('It has root: full capture, with the CA as a system CA, unpinning and launch hooks.')
+      } else {
+        this.log('No root on this device: every host is shown, HTTPS contents only for apps that trust user certificates.')
+      }
+      return rooted.adb
+    })
+    const adb = found
+    await this.routeThroughProxy(adb, port)
+    if (this.deviceRooted) {
+      await this.step('trust', 'Installing certificate as a system CA', async () => {
+        await this.trust(adb, ca)
+        this.log(`Android API ${await sdkVersion(adb)}: CA ${ca.androidName} trusted until the phone restarts`)
+      })
+      return adb
+    }
     await this.step('trust', 'Copying the certificate to the phone', async () => {
       const local = join(this.dataDir, 'ca', 'sideglass-ca.crt')
       writeFileSync(local, ca.cert)
@@ -457,8 +552,8 @@ export class Session extends EventEmitter {
     this.refusals.delete(pkg)
     // Hooks need root. A USB phone, and any other emulator treated as one, stays on a normal launch.
     const unpin = Boolean(options?.unpin)
-    if (unpin && this.mode !== 'virtual') throw new Error('Certificate unpinning needs the rooted virtual phone.')
-    if ((this.hooksEnabled || unpin) && this.mode === 'virtual') {
+    if (unpin && !this.rooted) throw new Error('Certificate unpinning needs a rooted phone (the virtual phone, or a rooted phone over adb).')
+    if ((this.hooksEnabled || unpin) && this.rooted) {
       try {
         const hooks = this.getHooks()
         // The same path as the Hooks switch: one arm at a time, and the app pool is cleared first.
@@ -520,10 +615,13 @@ export class Session extends EventEmitter {
 
   private getHooks(): Hooks {
     if (!this.hooks) {
-      this.hooks = new Hooks(() => this.requireAdb(), IMAGE_ABI, join(this.dataDir, 'frida'), {
-        log: (line) => this.emit('hooks-log', line),
-        state: (snapshot) => this.emit('hooks-state', snapshot),
-      })
+      this.hooks = new Hooks(() => this.requireAdb(), this.deviceAbi, join(this.dataDir, 'frida'),
+        {
+          log: (line) => this.emit('hooks-log', line),
+          state: (snapshot) => this.emit('hooks-state', snapshot),
+        },
+        27091 + this.slot,
+      )
     }
     return this.hooks
   }
@@ -531,7 +629,7 @@ export class Session extends EventEmitter {
   setHooksEnabled(on: boolean): HooksSnapshot {
     this.hooksEnabled = on
     // Snapshot reads Hooks.enabled. Update it first, or the switch sticks on the old value.
-    if (this.mode === 'virtual') {
+    if (this.rooted) {
       const hooks = this.getHooks()
       hooks.enabled = on
       if (on && this.device) {
@@ -632,8 +730,8 @@ export class Session extends EventEmitter {
 
   hooksState(): HooksSnapshot {
     const live = this.hooks?.snapshot()
-    if (!live) return { enabled: this.hooksEnabled, ready: false, starting: false, message: '' }
-    return { ...live, enabled: this.hooksEnabled }
+    if (!live) return { enabled: this.hooksEnabled, ready: false, starting: false, message: '', rooted: this.rooted }
+    return { ...live, enabled: this.hooksEnabled, rooted: this.rooted }
   }
 
   async pidOf(pkg: string): Promise<number | null> {
@@ -815,6 +913,8 @@ export class Session extends EventEmitter {
     await adb.shell('settings put global http_proxy :0', RELEASE_ADB_MS).catch(() => undefined)
     await adb.shell('settings delete global http_proxy', RELEASE_ADB_MS).catch(() => undefined)
     await adb.exec(['reverse', '--remove', `tcp:${port}`], RELEASE_ADB_MS).catch(() => undefined)
+    // Leave adbd as we found it. The CA stays trusted until the phone restarts (it is on a tmpfs).
+    if (this.unrootOnStop) await adb.exec(['unroot'], RELEASE_ADB_MS).catch(() => undefined)
   }
 
   private async finishStop(): Promise<void> {
