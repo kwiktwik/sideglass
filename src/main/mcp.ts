@@ -9,6 +9,7 @@ import { z } from 'zod'
 import type { Controller } from './controller'
 import { toHar } from './har'
 import { publicExchange, summarize, type Exchange } from './proxy'
+import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
 import type { Adb } from './adb'
@@ -142,10 +143,11 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     () =>
       guarded(() => {
         const s = controller.session
-        const settings = loadSettings(controller.settingsFile)
+        const settings = controller.settings()
         return text({
           slot: controller.slot,
           phoneChoice: settings.phone ?? null,
+          virtualPhone: virtualPhoneUnsupported() ?? 'available',
           running: Boolean(s?.device),
           starting: controller.starting,
           progress: controller.progress,
@@ -166,14 +168,19 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         'Start (or restart) the capture phone. The first run downloads and roots an emulator and can take 10+ minutes; ' +
         'this returns at once, then poll status until progress says Ready.',
       inputSchema: {
-        phone: z.enum(['virtual', 'usb']).optional().describe('Default: the saved choice, else virtual. usb = any device from list_devices; root is detected'),
+        phone: z
+          .enum(['virtual', 'usb'])
+          .optional()
+          .describe('Default: the saved choice, else virtual where this machine can run it, else usb. usb = any device from list_devices; root is detected'),
         serial: z.string().optional().describe('adb serial for usb, from list_devices (host:port for a network device)'),
       },
     },
     ({ phone, serial }) =>
       guarded(() => {
-        const settings = loadSettings(controller.settingsFile)
-        const choice = phone ?? settings.phone ?? 'virtual'
+        const settings = controller.settings()
+        const noVirtual = virtualPhoneUnsupported()
+        const choice = phone ?? settings.phone ?? (noVirtual ? 'usb' : 'virtual')
+        if (choice === 'virtual' && noVirtual) throw new Error(noVirtual)
         const usbSerial = choice === 'virtual' ? undefined : (serial ?? settings.usbSerial)
         if (settings.phone !== choice || settings.usbSerial !== usbSerial) {
           saveSettings(controller.settingsFile, { ...settings, phone: choice, usbSerial })

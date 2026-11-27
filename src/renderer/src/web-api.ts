@@ -33,6 +33,7 @@ const CHANNELS: Record<string, string> = {
   installFromPlay: 'play:install',
   cancelPlay: 'play:cancel',
   usbPhones: 'usb:phones',
+  virtualPhone: 'phone:virtual',
   usbApps: 'usb:apps',
   installFromUsb: 'usb:install',
   apps: 'apps:list',

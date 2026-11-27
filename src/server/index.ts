@@ -19,10 +19,10 @@ import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { WebSocketServer } from 'ws'
-import { MAX_SLOTS } from '../main/emulator'
+import { MAX_SLOTS, virtualPhoneUnsupported } from '../main/emulator'
 import { bearerMatches, handleMcpRequest, loadOrCreateToken } from '../main/mcp'
 import { appendLog, installQuietLog } from '../main/quiet'
-import { loadSettings, saveSettings } from '../main/settings'
+import { saveSettings } from '../main/settings'
 import type { PhoneMode } from '../shared'
 import { decodeMessage } from '../shared-wire'
 import { Audits } from './audits'
@@ -61,16 +61,21 @@ for (let n = 1; n <= slotCount; n++) {
   if (spec) {
     const parsed = parsePhoneSpec(spec)
     if (!parsed) throw new Error(`SIDEGLASS_PHONE_${n} must be virtual or usb[:serial]`)
-    const saved = loadSettings(slot.controller.settingsFile)
+    // A saved virtual phone this computer cannot run (left by a failed setup) counts as unset.
+    const saved = slot.controller.settings()
     // Only a first-run default: a choice made in the browser since then wins.
-    if (!saved.phone) saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
+    if (!saved.phone) {
+      const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
+      if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
+      saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
+    }
   }
   slot.controller.init()
   slots.set(n, slot)
 }
 if (process.env.SIDEGLASS_AUTOSTART === '1') {
   for (const slot of slots.values()) {
-    if (loadSettings(slot.controller.settingsFile).phone) void slot.controller.start()
+    if (slot.controller.settings().phone) void slot.controller.start()
   }
 }
 const audits = new Audits(join(home, 'audits'))
@@ -179,7 +184,7 @@ function slotStatus() {
     const c = s.controller
     return {
       slot: s.slot,
-      phone: loadSettings(c.settingsFile).phone ?? null,
+      phone: c.settings().phone ?? null,
       running: Boolean(c.session?.device),
       starting: c.starting,
       step: c.progress?.message ?? null,

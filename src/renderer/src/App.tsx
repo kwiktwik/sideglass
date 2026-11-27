@@ -97,12 +97,12 @@ export function App() {
       <div className="setup">
         <h1>Sideglass</h1>
         <p className="muted">Which phone should Sideglass watch? You can change this later in Settings.</p>
-        <PhoneChoice initial={settings} saveLabel="Continue" onSave={(s) => void choose(s)} />
+        <PhoneChoice initial={settings} saveLabel="Continue" onSave={choose} />
       </div>
     )
   }
   const dialog = showSettings && (
-    <SettingsDialog initial={settings} onClose={() => setShowSettings(false)} onSave={(s) => void choose(s)} />
+    <SettingsDialog initial={settings} onClose={() => setShowSettings(false)} onSave={choose} />
   )
   if (!ready) {
     return (

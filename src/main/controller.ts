@@ -15,6 +15,7 @@ import { loadSettings, saveSettings } from './settings'
 import { settingsWithUpstream, UpstreamRoute } from './upstream'
 import { findAdbOnly } from './sdk'
 import { usbPhones } from './store/usb'
+import { virtualPhoneUnsupported } from './emulator'
 import {
   ChangePoller,
   changeMessage,
@@ -179,6 +180,15 @@ export class Controller {
     }
   }
 
+  /**
+   * The saved settings, minus a virtual phone this computer cannot run (no KVM, ARM Linux):
+   * the browser then asks for a phone again instead of failing at setup.
+   */
+  settings(): Settings {
+    const saved = loadSettings(this.settingsFile)
+    return saved.phone === 'virtual' && virtualPhoneUnsupported() ? { ...saved, phone: undefined } : saved
+  }
+
   private async boot(): Promise<void> {
     const { host } = this
     const send = host.send.bind(host)
@@ -188,7 +198,7 @@ export class Controller {
       this.session = null
       await stale.stop().catch(() => undefined)
     }
-    const settings = loadSettings(this.settingsFile)
+    const settings = this.settings()
     if (!settings.phone) return
     const current = new Session(join(host.dataDir, 'data'), settings, { slot: this.slot })
     this.session = current
@@ -313,9 +323,15 @@ export class Controller {
     const req = () => this.requireSession()
     return {
       'session:start': () => this.start(),
-      'settings:get': () => loadSettings(this.settingsFile),
+      'settings:get': () => this.settings(),
+      // Whether the virtual phone can run here. The phone choices only offer what works.
+      'phone:virtual': () => virtualPhoneUnsupported() === null,
       // Saving stops the current session; the window then starts a new one with the new choice.
       'settings:save': async (settings: Settings) => {
+        if (settings?.phone === 'virtual') {
+          const why = virtualPhoneUnsupported()
+          if (why) throw new Error(why)
+        }
         const previous = this.session
         this.session = null
         await previous?.stop().catch(() => undefined)

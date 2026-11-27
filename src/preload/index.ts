@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld('api', {
   installFromPlay: invoke('play:install'),
   cancelPlay: invoke('play:cancel'),
   usbPhones: invoke('usb:phones'),
+  virtualPhone: invoke('phone:virtual'),
   usbApps: invoke('usb:apps'),
   installFromUsb: invoke('usb:install'),
   pathForFile: (file: File) => webUtils.getPathForFile(file),

@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, arch } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -12,6 +12,40 @@ export const API_LEVEL = 35
 export const IMAGE_ABI = arch() === 'arm64' ? 'arm64-v8a' : 'x86_64'
 
 export type Log = (line: string) => void
+
+/**
+ * Why this computer cannot run Sideglass's virtual phone, or null when it can. The Android
+ * emulator runs on macOS, Windows and x86-64 Linux with KVM; not on ARM Linux or without KVM
+ * (most cloud servers), where Redroid or a real phone over adb is the phone instead.
+ * SIDEGLASS_VIRTUAL=0 turns it off anyway, =1 skips the check.
+ */
+export function virtualPhoneUnsupported(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  cpu: string = arch(),
+  hasKvm: () => boolean = canOpenKvm,
+): string | null {
+  if (env.SIDEGLASS_VIRTUAL === '1') return null
+  if (env.SIDEGLASS_VIRTUAL === '0') return 'The virtual phone is turned off on this computer (SIDEGLASS_VIRTUAL=0).'
+  if (platform !== 'linux') return null
+  if (cpu !== 'x64') {
+    const name = cpu === 'arm64' || cpu === 'arm' ? 'ARM' : cpu
+    return `The Android emulator does not run on ${name} Linux. Use Redroid or a phone over adb.`
+  }
+  if (!hasKvm())
+    return 'The Android emulator needs KVM, and this user cannot open /dev/kvm (it is missing, or the user is not in the kvm group). Use Redroid or a phone over adb.'
+  return null
+}
+
+/** Whether this process can read and write /dev/kvm; the node existing is not enough (0660, kvm group). */
+function canOpenKvm(): boolean {
+  try {
+    accessSync('/dev/kvm', constants.R_OK | constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
+}
 
 /** One virtual phone Sideglass manages. */
 export interface PhoneSpec {
