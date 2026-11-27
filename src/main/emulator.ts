@@ -13,6 +13,26 @@ export const IMAGE_ABI = arch() === 'arm64' ? 'arm64-v8a' : 'x86_64'
 
 export type Log = (line: string) => void
 
+/**
+ * Why this computer cannot run Sideglass's virtual phone, or null when it can. The Android
+ * emulator runs on macOS, Windows and x86-64 Linux with KVM; not on ARM Linux or without KVM
+ * (most cloud servers), where Redroid or a real phone over adb is the phone instead.
+ * SIDEGLASS_VIRTUAL=0 turns it off anyway, =1 skips the check.
+ */
+export function virtualPhoneUnsupported(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  cpu: string = arch(),
+  hasKvm: () => boolean = () => existsSync('/dev/kvm'),
+): string | null {
+  if (env.SIDEGLASS_VIRTUAL === '1') return null
+  if (env.SIDEGLASS_VIRTUAL === '0') return 'The virtual phone is turned off on this computer (SIDEGLASS_VIRTUAL=0).'
+  if (platform !== 'linux') return null
+  if (cpu !== 'x64') return 'The Android emulator does not run on ARM Linux. Use Redroid or a phone over adb.'
+  if (!hasKvm()) return 'This computer has no KVM (/dev/kvm), which the Android emulator needs. Use Redroid or a phone over adb.'
+  return null
+}
+
 /** One virtual phone Sideglass manages. */
 export interface PhoneSpec {
   avd: string

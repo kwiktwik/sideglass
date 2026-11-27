@@ -135,6 +135,8 @@ export interface Api {
   installFromPlay(link: string): Promise<string>
   cancelPlay(): Promise<void>
   usbPhones(): Promise<UsbPhone[]>
+  /** Whether this computer can run the virtual phone (not on ARM Linux or without KVM). */
+  virtualPhone(): Promise<boolean>
   usbApps(serial: string): Promise<string[]>
   installFromUsb(serial: string, pkg: string): Promise<string>
   pathForFile(file: File): string

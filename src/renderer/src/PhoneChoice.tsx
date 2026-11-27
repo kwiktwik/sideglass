@@ -2,6 +2,15 @@ import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
 import { NetworkExitSettings } from './NetworkExit'
 
+/** Whether this computer can run the virtual phone. null while asking. Not offered where it cannot run. */
+function useVirtualPhone(): boolean | null {
+  const [ok, setOk] = useState<boolean | null>(null)
+  useEffect(() => {
+    window.api.virtualPhone().then(setOk, () => setOk(true))
+  }, [])
+  return ok
+}
+
 const OPTIONS: { id: PhoneMode; title: string; points: string[] }[] = [
   {
     id: 'virtual',
@@ -36,9 +45,14 @@ export function PhoneChoice({
   saveNote?: string
   onSave: (s: Settings) => void
 }) {
+  const virtualOk = useVirtualPhone()
   const [mode, setMode] = useState<PhoneMode>(initial.phone ?? 'virtual')
   const [serial, setSerial] = useState(initial.usbSerial ?? '')
   const [phones, setPhones] = useState<UsbPhone[] | null>(null)
+  useEffect(() => {
+    if (virtualOk === false) setMode('usb')
+  }, [virtualOk])
+  const options = OPTIONS.filter((o) => o.id !== 'virtual' || virtualOk !== false)
 
   const refresh = async () => {
     setPhones(null)
@@ -51,7 +65,7 @@ export function PhoneChoice({
   return (
     <div className="choice">
       <div className="choice-options">
-        {OPTIONS.map((o) => (
+        {options.map((o) => (
           <button key={o.id} className={`choice-card ${mode === o.id ? 'on' : ''}`} onClick={() => setMode(o.id)}>
             <b>{o.title}</b>
             <ul>
@@ -123,6 +137,7 @@ export function SettingsDialog({ initial, onClose, onSave }: { initial: Settings
 
 /** Top-bar switcher: Sideglass's virtual phone or any connected device. Choosing one restarts the session. */
 export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (s: Settings) => void }) {
+  const virtualOk = useVirtualPhone()
   const [phones, setPhones] = useState<UsbPhone[]>([])
   const refresh = () => void window.api.usbPhones().then(setPhones, () => setPhones([]))
   useEffect(refresh, [])
@@ -142,7 +157,7 @@ export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (
         onSave(next === 'virtual' ? { phone: 'virtual' } : { phone: 'usb', usbSerial: next.slice(4) || undefined })
       }}
     >
-      <option value="virtual">Sideglass virtual phone</option>
+      {(virtualOk !== false || current.phone === 'virtual') && <option value="virtual">Sideglass virtual phone</option>}
       {current.phone === 'usb' && !listed && (
         <option value={value}>{current.usbSerial ? `${current.usbSerial} (not connected)` : 'Any connected device'}</option>
       )}
