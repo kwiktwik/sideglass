@@ -87,11 +87,10 @@ class MitmProxy(
             }
         } catch (e: Exception) {
             if (!emitted) {
-                val host = prelude?.host ?: "unknown"
-                val scheme = if (prelude?.tls == true) "https" else "http"
+                val origin = Http.origin(prelude?.tls == true, prelude?.host ?: "unknown", prelude?.port ?: 0)
                 emit(
                     call(
-                        prelude, method = "TLS", url = "$scheme://$host/", status = null, statusText = "",
+                        prelude, method = "TLS", url = "$origin/", status = null, statusText = "",
                         version = "", requestHeaders = emptyList(), responseHeaders = emptyList(),
                         requestBody = BodyBytes(ByteArray(0), 0, false),
                         responseBody = BodyBytes(ByteArray(0), 0, false),
@@ -140,17 +139,19 @@ class MitmProxy(
                 val respBody = Http.streamBody(up.getInputStream(), clientOut, respKind, Bodies.STORE_LIMIT)
                 val host = Http.hostOf(reqHead.headers, prelude.host)
                 val url = if (path.startsWith("http://") || path.startsWith("https://")) path
-                else "${if (tls) "https" else "http"}://$host$path"
+                else Http.origin(tls, host, prelude.port) + path
+                val reqDecoded = Bodies.decode(reqHead.headers, reqBody.stored, reqBody.truncated)
+                val respDecoded = Bodies.decode(respHead.headers, respBody.stored, respBody.truncated)
                 emit(
                     call(
-                        prelude, method, url, status, statusText, version, reqHead.headers, respHead.headers,
+                        prelude, method, url, status, statusText, version, reqDecoded.headers, respDecoded.headers,
                         reqBody, respBody, started, error = null,
-                    ).let { emittedCall ->
-                        emittedCall.copy(
-                            requestBody = Bodies.gunzipIfNeeded(reqHead.headers, emittedCall.requestBody, emittedCall.requestTruncated),
-                            responseBody = Bodies.gunzipIfNeeded(respHead.headers, emittedCall.responseBody, emittedCall.responseTruncated),
-                        )
-                    },
+                    ).copy(
+                        requestBody = reqDecoded.bytes,
+                        responseBody = respDecoded.bytes,
+                        requestEncoding = reqDecoded.decodedFrom,
+                        responseEncoding = respDecoded.decodedFrom,
+                    ),
                 )
                 emitted()
                 if (closing(version, reqHead.headers) || closing(respVersion, respHead.headers)) break

@@ -44,6 +44,8 @@ object Har {
                     "error" to (call.error?.let { Json.str(it) } ?: Json.Nil),
                     "requestTruncated" to Json.bool(call.requestTruncated),
                     "responseTruncated" to Json.bool(call.responseTruncated),
+                    "requestDecodedFrom" to (call.requestEncoding?.let { Json.str(it) } ?: Json.Nil),
+                    "responseDecodedFrom" to (call.responseEncoding?.let { Json.str(it) } ?: Json.Nil),
                 ),
             )
         }
@@ -75,8 +77,9 @@ object Har {
 
     private fun content(call: CapturedCall): Json {
         val mime = mime(call.responseHeaders)
-        val base = mutableListOf(
-            "size" to Json.int(call.responseBodySize.toLong()),
+        val base = mutableListOf<Pair<String, Json>>(
+            // HAR content.size is the decoded length; bodySize keeps the bytes on the wire.
+            "size" to Json.int(if (call.responseEncoding != null) call.responseBody.size.toLong() else call.responseBodySize.toLong()),
             "mimeType" to Json.str(mime),
         )
         if (call.responseBody.isEmpty()) return Json.Obj(base)

@@ -24,21 +24,46 @@ object SystemCa {
     }
 
     fun unmount(name: String): String {
-        require(name.matches(Regex("[0-9a-f]{8}\\.0"))) { "bad certificate name" }
-        return RootShell.exec(removeScript(name), 30_000)
+        return RootShell.exec(removeScript(name), 60_000)
     }
 
-    fun removeScript(name: String): String = """
-        SYS=/system/etc/security/cacerts
-        APEX=/apex/com.android.conscrypt/cacerts
-        for p in /proc/[0-9]*; do
-          nsenter --mount=${'$'}p/ns/mnt -- /system/bin/umount ${'$'}APEX 2>/dev/null
-          nsenter --mount=${'$'}p/ns/mnt -- /system/bin/umount -l ${'$'}APEX 2>/dev/null
-        done
-        umount ${'$'}SYS 2>/dev/null
-        umount -l ${'$'}SYS 2>/dev/null
-        echo SIDEGLASS_CA_REMOVED
-    """.trimIndent()
+    const val STILL_MOUNTED =
+        "The audit certificate could not be removed from the system store. It will be retried when the app opens, and a reboot removes it."
+
+    /** True when [unmount]'s output says the certificate is gone from every mount namespace. */
+    fun removed(output: String): Boolean =
+        output.lineSequence().any { it.trim() == "SIDEGLASS_CA_REMOVED" }
+
+    /**
+     * Undoes [mount], then checks every mount namespace. Prints SIDEGLASS_CA_REMOVED only when no
+     * namespace still shows the certificate, and SIDEGLASS_CA_LEFT otherwise.
+     */
+    fun removeScript(name: String): String {
+        require(name.matches(Regex("[0-9a-f]{8}\\.0"))) { "bad certificate name" }
+        return """
+            NAME=$name
+            SYS=/system/etc/security/cacerts
+            APEX=/apex/com.android.conscrypt/cacerts
+            for p in /proc/[0-9]*; do
+              nsenter --mount=${'$'}p/ns/mnt -- /system/bin/umount ${'$'}APEX 2>/dev/null
+              nsenter --mount=${'$'}p/ns/mnt -- /system/bin/umount -l ${'$'}APEX 2>/dev/null
+            done
+            umount ${'$'}SYS 2>/dev/null
+            umount -l ${'$'}SYS 2>/dev/null
+            LEFT=0
+            [ -f ${'$'}SYS/${'$'}NAME ] && LEFT=1
+            [ -f ${'$'}APEX/${'$'}NAME ] && LEFT=1
+            DONE=" "
+            for p in /proc/[0-9]*; do
+              ns=${'$'}(readlink ${'$'}p/ns/mnt 2>/dev/null) || continue
+              case "${'$'}DONE" in *" ${'$'}ns "*) continue ;; esac
+              DONE="${'$'}DONE${'$'}ns "
+              nsenter --mount=${'$'}p/ns/mnt -- /system/bin/sh -c "[ -f ${'$'}SYS/${'$'}NAME ] || [ -f ${'$'}APEX/${'$'}NAME ]" 2>/dev/null && LEFT=1
+            done
+            rm -f /data/local/tmp/${'$'}NAME
+            if [ ${'$'}LEFT = 0 ]; then echo SIDEGLASS_CA_REMOVED; else echo SIDEGLASS_CA_LEFT; fi
+        """.trimIndent()
+    }
 
     private fun installScript(name: String, pem: String): String = buildString {
         appendLine("NAME=$name")

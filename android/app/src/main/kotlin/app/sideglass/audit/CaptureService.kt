@@ -25,58 +25,59 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
 
 class CaptureService : VpnService() {
     private val audit by lazy { application as AuditApp }
-    private val recordLock = Any()
-    private val stopping = AtomicBoolean(false)
-    private val active = AtomicBoolean(false)
-    private var tun: ParcelFileDescriptor? = null
-    private var relay: NatRelay? = null
-    private var proxy: MitmProxy? = null
-    private var reader: Thread? = null
-    private var watcher: Thread? = null
-    private var projection: MediaProjection? = null
-    private var projectionCallback: MediaProjection.Callback? = null
-    private var display: VirtualDisplay? = null
-    private var recorder: MediaRecorder? = null
-    private var videoFile: File? = null
-    @Volatile private var recording = false
-    private var mountedName: String? = null
-    private var sessionId: String? = null
+
+    /**
+     * Everything one audit owns. A stop tears down only its own session, so a slow teardown
+     * (unmounting the system CA can take seconds) never touches the audit started after it.
+     */
+    private class Session(val id: String) {
+        val lock = Any()
+        @Volatile var stopping = false
+        var starter: Thread? = null
+        var tun: ParcelFileDescriptor? = null
+        var tunOutput: FileOutputStream? = null
+        var relay: NatRelay? = null
+        var proxy: MitmProxy? = null
+        var watcher: Thread? = null
+        var mountedName: String? = null
+        var projection: MediaProjection? = null
+        var projectionCallback: MediaProjection.Callback? = null
+        var display: VirtualDisplay? = null
+        var recorder: MediaRecorder? = null
+        var videoFile: File? = null
+        @Volatile var recording = false
+    }
+
+    /** The audit that is running or being stopped. Only read and written on the main thread. */
+    private var current: Session? = null
+    private var lastStartId = 0
     @Volatile private var foregroundPkg: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
-            ACTION_STOP -> {
-                windDown()
-                return START_NOT_STICKY
-            }
             ACTION_START -> bringUp(intent)
+            ACTION_STOP -> current?.let { windDown(it) } ?: stopSelf(startId)
+            // A restart with no intent, or anything else: there is no audit to resume.
+            else -> if (current == null) stopSelf(startId)
         }
-        return START_STICKY
+        // A killed audit is not restarted: the screen projection and VPN consent do not survive.
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
-        windDown()
+        current?.let { windDown(it) }
     }
 
     override fun onDestroy() {
-        windDown()
+        current?.let { windDown(it) }
         super.onDestroy()
     }
 
     private fun bringUp(intent: Intent) {
-        if (!active.compareAndSet(false, true)) return
-        val id = intent.getStringExtra(EXTRA_ID)
-        if (id == null) {
-            active.set(false)
-            return
-        }
-        val decrypt = intent.getBooleanExtra(EXTRA_DECRYPT, false)
-        val systemCa = intent.getBooleanExtra(EXTRA_SYSTEM_CA, false)
-        val useRoot = intent.getBooleanExtra(EXTRA_ROOT, false)
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
@@ -84,26 +85,38 @@ class CaptureService : VpnService() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(EXTRA_DATA)
         }
-        sessionId = id
-        stopping.set(false)
+        val record = resultCode == RESULT_OK && resultData != null
+        // Started with startForegroundService: always go foreground, even when refusing the start.
+        startInForeground(record && current == null)
+        val id = intent.getStringExtra(EXTRA_ID)
+        if (current != null || id == null) {
+            if (current != null) audit.live.error.value = "The last audit is still stopping. Try again in a moment."
+            if (current == null) stopSelf(lastStartId)
+            return
+        }
+        val decrypt = intent.getBooleanExtra(EXTRA_DECRYPT, false)
+        val systemCa = intent.getBooleanExtra(EXTRA_SYSTEM_CA, false)
+        val useRoot = intent.getBooleanExtra(EXTRA_ROOT, false)
+        val session = Session(id)
+        current = session
+        foregroundPkg = null
         audit.live.reset(id, decrypt)
         audit.store.create(id, decrypt, audit.live.startedAt.value)
-        val record = resultCode == RESULT_OK && resultData != null
-        startInForeground(record)
         if (record) {
             try {
-                startRecording(resultCode, resultData!!)
+                startRecording(session, resultCode, resultData!!)
             } catch (e: Exception) {
                 audit.live.error.value = "Screen recording did not start. ${e.message}"
                 audit.live.video.value = false
-                releaseRecording()
+                releaseRecording(session)
             }
         }
-        Thread({
+        session.starter = Thread({
             try {
-                if (stopping.get()) return@Thread
+                if (session.stopping) return@Thread
                 val ca = CaStore.load(this)
-                if (systemCa) mountCa(ca)
+                if (systemCa) mountCa(session, ca)
+                if (session.stopping) return@Thread
                 val mitm = MitmProxy(ca, onCall = { call ->
                     audit.store.append(id, call.toJson())
                     audit.live.upsert(Row.Call(call))
@@ -111,14 +124,14 @@ class CaptureService : VpnService() {
                 mitm.protect = { socket -> protect(socket) }
                 mitm.attributor = attributor(useRoot)
                 val proxyPort = mitm.start()
-                proxy = mitm
+                session.proxy = mitm
                 val nat = NatRelay(
                     proxyPort = proxyPort,
                     tlsPorts = if (decrypt) setOf(443) else emptySet(),
                     blockQuic = decrypt,
                     send = { packet ->
                         try {
-                            tunOutput?.write(packet)
+                            session.tunOutput?.write(packet)
                         } catch (_: Exception) {
                         }
                     },
@@ -136,24 +149,25 @@ class CaptureService : VpnService() {
                     audit.store.append(id, connect.toJson())
                     audit.live.upsert(Row.Connect(connect))
                 }
-                relay = nat
+                session.relay = nat
+                if (session.stopping) return@Thread
                 val pfd = openTun()
-                if (stopping.get()) return@Thread
                 if (pfd == null) {
                     audit.live.error.value = "The VPN was not allowed, so traffic is not being captured."
-                    windDown()
+                    windDownLater(session)
                     return@Thread
                 }
-                tun = pfd
+                session.tun = pfd
+                if (session.stopping) return@Thread
                 val input = FileInputStream(pfd.fileDescriptor)
-                tunOutput = FileOutputStream(pfd.fileDescriptor)
+                session.tunOutput = FileOutputStream(pfd.fileDescriptor)
                 audit.live.starting.value = false
                 audit.live.running.value = true
-                watchForeground()
-                reader = Thread({
+                watchForeground(session)
+                Thread({
                     val buf = ByteArray(32767)
                     try {
-                        while (!stopping.get()) {
+                        while (!session.stopping) {
                             val n = input.read(buf)
                             if (n < 0) break
                             nat.onPacket(buf.copyOf(n))
@@ -163,26 +177,24 @@ class CaptureService : VpnService() {
                 }, "sg-tun").apply { start() }
             } catch (e: Exception) {
                 audit.live.error.value = e.message ?: "The audit could not start."
-                windDown()
+                windDownLater(session)
             }
-        }, "sg-start").start()
+        }, "sg-start").apply { start() }
     }
 
-    private var tunOutput: FileOutputStream? = null
-
-    private fun mountCa(ca: CertificateAuthority) {
+    private fun mountCa(session: Session, ca: CertificateAuthority) {
         val out = try {
             SystemCa.mount(ca)
         } catch (e: Exception) {
             audit.live.error.value = "System certificate was not installed. ${e.message}"
             return
         }
+        // Remember the name even on a partial failure, so stop still tries to undo it.
+        session.mountedName = ca.androidFileName
+        File(filesDir, "ca-mounted").writeText(ca.androidFileName)
         if (!out.contains("SIDEGLASS_CA_OK")) {
             audit.live.error.value = "System certificate was not installed. ${out.take(300)}"
-            return
         }
-        mountedName = ca.androidFileName
-        File(filesDir, "ca-mounted").writeText(ca.androidFileName)
     }
 
     private fun openTun(): ParcelFileDescriptor? {
@@ -242,10 +254,10 @@ class CaptureService : VpnService() {
         return ProcNet.findUid(procText, srcIp, srcPort, dstIp, dstPort)
     }
 
-    private fun watchForeground() {
-        watcher = Thread({
+    private fun watchForeground(session: Session) {
+        session.watcher = Thread({
             val stats = getSystemService(UsageStatsManager::class.java)
-            while (!stopping.get()) {
+            while (!session.stopping) {
                 val pkg = foregroundPackage(stats)
                 if (pkg != null) {
                     foregroundPkg = pkg
@@ -273,29 +285,29 @@ class CaptureService : VpnService() {
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
             // 1 is ACTIVITY_RESUMED (and the older MOVE_TO_FOREGROUND).
-                if (event.eventType == 1) {
+            if (event.eventType == 1) {
                 pkg = event.packageName
             }
         }
         return pkg
     }
 
-    private fun startRecording(resultCode: Int, data: Intent) {
+    private fun startRecording(session: Session, resultCode: Int, data: Intent) {
         val manager = getSystemService(MediaProjectionManager::class.java)
         val projection = manager.getMediaProjection(resultCode, data)
-        this.projection = projection
+        session.projection = projection
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
-                if (!stopping.get()) windDown()
+                if (!session.stopping) windDownLater(session)
             }
         }
-        projectionCallback = callback
+        session.projectionCallback = callback
         projection.registerCallback(callback, android.os.Handler(mainLooper))
         val (width, height, dpi) = captureSize()
-        val file = File(audit.store.dir(sessionId!!), "screen.mp4")
-        videoFile = file
+        val file = File(audit.store.dir(session.id), "screen.mp4")
+        session.videoFile = file
         val recorder = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
-        this.recorder = recorder
+        session.recorder = recorder
         recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
@@ -304,7 +316,7 @@ class CaptureService : VpnService() {
         recorder.setVideoEncodingBitRate(4_000_000)
         recorder.setOutputFile(file.absolutePath)
         recorder.prepare()
-        display = projection.createVirtualDisplay(
+        session.display = projection.createVirtualDisplay(
             "sideglass-audit",
             width,
             height,
@@ -315,7 +327,7 @@ class CaptureService : VpnService() {
             null,
         )
         recorder.start()
-        recording = true
+        session.recording = true
         audit.live.video.value = true
     }
 
@@ -361,68 +373,83 @@ class CaptureService : VpnService() {
             .build()
     }
 
-    private fun windDown() {
-        if (!stopping.compareAndSet(false, true)) return
-        active.set(false)
+    /** [windDown] from a background thread. */
+    private fun windDownLater(session: Session) {
+        android.os.Handler(mainLooper).post { windDown(session) }
+    }
+
+    /**
+     * Stops [session]. Runs on the main thread. The live state keeps saying "running" until the
+     * teardown is done, so Start stays disabled; the service stops itself only if no other start
+     * arrived meanwhile.
+     */
+    private fun windDown(session: Session) {
+        if (session.stopping) return
+        session.stopping = true
+        audit.live.stopping.value = true
         Thread({
-            watcher?.interrupt()
+            // Let the start thread finish, so every resource it opened is on the session.
+            runCatching { session.starter?.join(90_000) }
+            session.watcher?.interrupt()
             try {
-                tun?.close()
+                session.tun?.close()
             } catch (_: Exception) {
             }
-            tun = null
             try {
-                tunOutput?.close()
+                session.tunOutput?.close()
             } catch (_: Exception) {
             }
-            relay?.close()
-            relay = null
-            proxy?.close()
-            proxy = null
-            releaseRecording()
-            val id = sessionId
-            val video = videoFile?.let { it.exists() && it.length() > 0 } == true
-            if (id != null) runCatching { audit.store.finish(id, System.currentTimeMillis(), video) }
-            audit.live.video.value = video
-            audit.live.starting.value = false
-            audit.live.running.value = false
-            val mounted = mountedName
-            mountedName = null
+            session.relay?.close()
+            session.proxy?.close()
+            releaseRecording(session)
+            val video = session.videoFile?.let { it.exists() && it.length() > 0 } == true
+            runCatching { audit.store.finish(session.id, System.currentTimeMillis(), video) }
+            val mounted = session.mountedName
             if (mounted != null) {
-                runCatching { SystemCa.unmount(mounted) }
-                File(filesDir, "ca-mounted").delete()
+                val removed = runCatching { SystemCa.removed(SystemCa.unmount(mounted)) }.getOrDefault(false)
+                // The marker stays when removal failed, so the next app start retries it.
+                if (removed) File(filesDir, "ca-mounted").delete()
+                else audit.live.error.value = SystemCa.STILL_MOUNTED
             }
             android.os.Handler(mainLooper).post {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                audit.live.video.value = video
+                audit.live.starting.value = false
+                audit.live.running.value = false
+                audit.live.stopping.value = false
+                if (current === session) {
+                    current = null
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    // Only the latest start id: a start delivered after this one keeps the service.
+                    stopSelf(lastStartId)
+                }
             }
         }, "sg-stop").start()
     }
 
-    private fun releaseRecording() {
+    private fun releaseRecording(session: Session) {
         val rec: MediaRecorder?
         val screen: VirtualDisplay?
         val cast: MediaProjection?
         val callback: MediaProjection.Callback?
-        synchronized(recordLock) {
-            rec = recorder
-            screen = display
-            cast = projection
-            callback = projectionCallback
-            recorder = null
-            display = null
-            projection = null
-            projectionCallback = null
+        synchronized(session.lock) {
+            rec = session.recorder
+            screen = session.display
+            cast = session.projection
+            callback = session.projectionCallback
+            session.recorder = null
+            session.display = null
+            session.projection = null
+            session.projectionCallback = null
         }
         if (rec != null) {
-            if (recording) {
+            if (session.recording) {
                 try {
                     rec.stop()
                 } catch (_: RuntimeException) {
-                    videoFile?.delete()
+                    session.videoFile?.delete()
                 }
             }
-            recording = false
+            session.recording = false
             try {
                 rec.release()
             } catch (_: Exception) {

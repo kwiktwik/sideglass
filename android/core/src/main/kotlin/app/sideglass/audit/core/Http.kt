@@ -126,9 +126,27 @@ internal object Http {
     fun header(headers: List<Pair<String, String>>, name: String): String? =
         headers.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
 
+    /** Host name from the Host header (without its port, IPv6 brackets removed), or [fallback]. */
     fun hostOf(headers: List<Pair<String, String>>, fallback: String): String {
-        val host = header(headers, "host")?.substringBefore(':')?.trim()
-        return if (host.isNullOrEmpty()) fallback else host
+        val value = header(headers, "host")?.trim()
+        if (value.isNullOrEmpty()) return fallback
+        val host = when {
+            value.startsWith("[") -> value.substringAfter('[').substringBefore(']')
+            value.count { it == ':' } > 1 -> value // bare IPv6, no port
+            else -> value.substringBefore(':')
+        }
+        return host.ifEmpty { fallback }
+    }
+
+    /**
+     * URL origin for a call that reached [port]. The port comes from the connection, not the
+     * Host header, and is left out only when it is the scheme's default.
+     */
+    fun origin(tls: Boolean, host: String, port: Int): String {
+        val scheme = if (tls) "https" else "http"
+        val name = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        val default = if (tls) 443 else 80
+        return if (port == default || port <= 0) "$scheme://$name" else "$scheme://$name:$port"
     }
 
     private fun streamChunked(input: InputStream, output: OutputStream?, take: (ByteArray, Int, Int) -> Unit) {

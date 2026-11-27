@@ -121,7 +121,8 @@ class CoreTest {
         assertEquals(200, call.status)
         assertEquals("hello", call.responseBody.toString(Charsets.UTF_8))
         assertEquals("hey", call.requestBody.toString(Charsets.UTF_8))
-        assertEquals("https://api.test/v1/items".replace("https", "http"), call.url)
+        // The URL keeps the port the call went to, not the Host header's default.
+        assertEquals("http://api.test:${upstream.localPort}/v1/items", call.url)
         assertTrue(Har.write(listOf(call)).contains("\"status\": 200"))
         client.close()
         proxy.close()
@@ -195,10 +196,112 @@ class CoreTest {
         assertTrue(Packets.parse(data)!!.tcp!!.payload.toString(Charsets.UTF_8).contains("okay"))
         val call = waitForCall(proxy)
         assertEquals(200, call.status)
-        assertEquals("/v1/items", call.url.substringAfter("api.test"))
+        assertEquals("http://api.test:${upstream.localPort}/v1/items", call.url)
         relay.close()
         proxy.close()
         upstream.close()
+    }
+
+    @Test fun urlKeepsPortAndIpv6Host() {
+        assertEquals("api.test", Http.hostOf(listOf("Host" to "api.test:8080"), "x"))
+        assertEquals("2001:db8::1", Http.hostOf(listOf("Host" to "[2001:db8::1]:8080"), "x"))
+        assertEquals("2001:db8::1", Http.hostOf(listOf("host" to "[2001:db8::1]"), "x"))
+        assertEquals("fallback", Http.hostOf(emptyList(), "fallback"))
+        assertEquals("http://api.test", Http.origin(false, "api.test", 80))
+        assertEquals("http://api.test:8080", Http.origin(false, "api.test", 8080))
+        assertEquals("https://api.test", Http.origin(true, "api.test", 443))
+        assertEquals("https://api.test:8443", Http.origin(true, "api.test", 8443))
+        assertEquals("http://[2001:db8::1]:8000", Http.origin(false, "2001:db8::1", 8000))
+    }
+
+    @Test fun proxiedCallOnPort80OmitsPort() {
+        val upstream = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        Thread({
+            val socket = upstream.accept()
+            readUntil(socket.getInputStream(), "\r\n\r\n".toByteArray())
+            socket.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+            socket.close()
+        }, "upstream80").apply { isDaemon = true }.start()
+        val proxy = MitmProxy(CertificateAuthority.generate())
+        proxy.upstream = { _, port, _ ->
+            assertEquals(80, port)
+            Socket("127.0.0.1", upstream.localPort)
+        }
+        val client = Socket("127.0.0.1", proxy.start())
+        Prelude(false, "10.9.9.9", 80, "10.7.0.2", 40001, "10.9.9.9").write(client.getOutputStream())
+        client.getOutputStream().write("GET /a?b=1 HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n".toByteArray())
+        client.getOutputStream().flush()
+        client.getInputStream().readBytes()
+        assertEquals("http://api.test/a?b=1", waitForCall(proxy).url)
+        client.close()
+        proxy.close()
+        upstream.close()
+    }
+
+    @Test fun gzipBodyIsStoredDecodedWithoutItsEncodingHeader() {
+        val plain = "{\"ok\":true,\"pad\":\"" + "x".repeat(200) + "\"}"
+        val wire = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(plain.toByteArray()) }
+        }.toByteArray()
+        val headers = listOf("Content-Type" to "application/json", "Content-Encoding" to "gzip")
+        val decoded = Bodies.decode(headers, wire, truncated = false)
+        assertEquals(plain, decoded.bytes.toString(Charsets.UTF_8))
+        assertEquals("gzip", decoded.decodedFrom)
+        assertTrue(decoded.headers.none { it.first.equals("content-encoding", true) })
+        val deflated = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.DeflaterOutputStream(out).use { it.write(plain.toByteArray()) }
+        }.toByteArray()
+        assertEquals(plain, Bodies.decode(listOf("Content-Encoding" to "deflate"), deflated, false).bytes.toString(Charsets.UTF_8))
+        // Truncated or brotli bodies stay as they were, header included.
+        val kept = Bodies.decode(headers, wire, truncated = true)
+        assertTrue(kept.bytes.contentEquals(wire))
+        assertEquals(null, kept.decodedFrom)
+        assertEquals(2, kept.headers.size)
+        assertEquals(null, Bodies.decode(listOf("Content-Encoding" to "br"), wire, false).decodedFrom)
+
+        val call = CapturedCall(
+            startedAt = 1, durationMs = 1, method = "GET", url = "http://api.test/", status = 200, statusText = "OK",
+            httpVersion = "HTTP/1.1", requestHeaders = emptyList(), responseHeaders = decoded.headers,
+            requestBody = ByteArray(0), responseBody = decoded.bytes, requestBodySize = 0, responseBodySize = wire.size,
+            requestTruncated = false, responseTruncated = false, app = null, error = null, responseEncoding = "gzip",
+        )
+        assertEquals("gzip", CapturedCall.fromJson(Json.parse(call.toJson().render())).responseEncoding)
+        val har = Json.parse(Har.write(listOf(call))) as Json.Obj
+        fun Json.Obj.f(name: String) = fields.first { it.first == name }.second
+        val response = (((har.f("log") as Json.Obj).f("entries") as Json.Arr).items.single() as Json.Obj).f("response") as Json.Obj
+        assertEquals(plain.length.toString(), ((response.f("content") as Json.Obj).f("size") as Json.Num).raw)
+        assertEquals(wire.size.toString(), (response.f("bodySize") as Json.Num).raw)
+    }
+
+    @Test fun relayedTlsConnectionIsLoggedOnceWithItsSni() {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        Thread({
+            runCatching {
+                val socket = server.accept()
+                socket.getInputStream().read(ByteArray(4096))
+                Thread.sleep(2_000)
+                socket.close()
+            }
+        }, "tls-upstream").apply { isDaemon = true }.start()
+        val seen = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        val logged = java.util.Collections.synchronizedList(mutableListOf<CapturedConnect>())
+        val relay = NatRelay(proxyPort = 1, send = { seen.add(it.copyOf()) })
+        relay.connector = { _, _ -> Socket("127.0.0.1", server.localPort) }
+        relay.onConnect = { logged.add(it) }
+        val src = byteArrayOf(10, 7, 0, 2)
+        val dst = byteArrayOf(10, 9, 9, 8)
+        relay.onPacket(Packets.tcp4(src, dst, 40002, 443, 5000, 0, Packets.SYN))
+        val synAck = Packets.parse(waitFor(seen) { Packets.parse(it)?.tcp?.flags == Packets.SYN or Packets.ACK })!!.tcp!!
+        relay.onPacket(Packets.tcp4(src, dst, 40002, 443, 5001, synAck.seq + 1, Packets.ACK))
+        relay.onPacket(Packets.tcp4(src, dst, 40002, 443, 5001, synAck.seq + 1, Packets.ACK or Packets.PSH, clientHello("api.test")))
+        val deadline = System.currentTimeMillis() + 5_000
+        while (logged.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        Thread.sleep(200)
+        relay.close()
+        server.close()
+        assertEquals(1, logged.size)
+        assertEquals("api.test", logged.single().host)
+        assertTrue(logged.single().tls)
     }
 
     private fun waitFor(packets: List<ByteArray>, pred: (ByteArray) -> Boolean): ByteArray {

@@ -30,6 +30,7 @@ class AuditViewModel(app: Application) : AndroidViewModel(app) {
     var rootMessage by mutableStateOf<String?>(null)
     var page by mutableStateOf<Page>(Page.Home)
     var showAll by mutableStateOf(false)
+    var exporting by mutableStateOf(false)
 
     init {
         Thread {
