@@ -23,6 +23,10 @@ data class CapturedCall(
     val responseTruncated: Boolean,
     val app: String?,
     val error: String?,
+    /** Content-Encoding the stored request body was decoded from, or null when stored as sent. */
+    val requestEncoding: String? = null,
+    /** Content-Encoding the stored response body was decoded from, or null when stored as received. */
+    val responseEncoding: String? = null,
 ) {
     fun toJson(): Json = Json.obj(
         "type" to Json.str("call"),
@@ -44,6 +48,8 @@ data class CapturedCall(
         "responseTruncated" to Json.bool(responseTruncated),
         "app" to (app?.let { Json.str(it) } ?: Json.Nil),
         "error" to (error?.let { Json.str(it) } ?: Json.Nil),
+        "requestEncoding" to (requestEncoding?.let { Json.str(it) } ?: Json.Nil),
+        "responseEncoding" to (responseEncoding?.let { Json.str(it) } ?: Json.Nil),
     )
 
     companion object {
@@ -68,6 +74,8 @@ data class CapturedCall(
                 responseTruncated = o.bool("responseTruncated"),
                 app = o.strOrNull("app"),
                 error = o.strOrNull("error"),
+                requestEncoding = o.strOrNull("requestEncoding"),
+                responseEncoding = o.strOrNull("responseEncoding"),
             )
         }
     }
@@ -134,16 +142,36 @@ object Bodies {
 
     fun text(bytes: ByteArray): String = bytes.toString(Charsets.UTF_8)
 
-    /** Decode a gzip body for the audit view. A truncated capture is left as-is. */
-    fun gunzipIfNeeded(headers: List<Pair<String, String>>, bytes: ByteArray, truncated: Boolean): ByteArray {
-        if (truncated || bytes.isEmpty()) return bytes
-        val encoding = headers.firstOrNull { it.first.equals("content-encoding", ignoreCase = true) }?.second ?: return bytes
-        if (!encoding.contains("gzip", ignoreCase = true)) return bytes
-        return try {
-            GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+    class Decoded(val bytes: ByteArray, val headers: List<Pair<String, String>>, val decodedFrom: String?)
+
+    /**
+     * Decode a gzip or deflate body for the audit view. When the body is decoded the
+     * Content-Encoding header is dropped from the stored headers, so the stored body and its
+     * headers agree (HAR importers would otherwise try to decode it again), and [Decoded.decodedFrom]
+     * records the wire encoding. A truncated capture, brotli, or a body that fails to decode is left as-is.
+     */
+    fun decode(headers: List<Pair<String, String>>, bytes: ByteArray, truncated: Boolean): Decoded {
+        val kept = Decoded(bytes, headers, null)
+        if (truncated || bytes.isEmpty()) return kept
+        val encoding = headers.firstOrNull { it.first.equals("content-encoding", ignoreCase = true) }?.second?.trim()?.lowercase()
+            ?: return kept
+        val decoded = try {
+            when (encoding) {
+                "gzip", "x-gzip" -> GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+                "deflate" -> inflate(bytes, raw = false) ?: inflate(bytes, raw = true)
+                else -> null
+            }
         } catch (_: Exception) {
-            bytes
-        }
+            null
+        } ?: return kept
+        val rest = headers.filterNot { it.first.equals("content-encoding", ignoreCase = true) }
+        return Decoded(decoded, rest, encoding)
+    }
+
+    private fun inflate(bytes: ByteArray, raw: Boolean): ByteArray? = try {
+        java.util.zip.InflaterInputStream(bytes.inputStream(), java.util.zip.Inflater(raw)).use { it.readBytes() }
+    } catch (_: Exception) {
+        null
     }
 
     fun present(bytes: ByteArray, truncated: Boolean): String {

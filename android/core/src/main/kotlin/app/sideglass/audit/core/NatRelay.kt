@@ -41,6 +41,7 @@ class NatRelay(
     private val udpFlows = ConcurrentHashMap<String, UdpFlow>()
     private val quicLogged = ConcurrentHashMap.newKeySet<String>()
     private val ipId = AtomicInteger(1)
+    private val flowSeq = AtomicInteger(0)
     private val sendLock = Any()
     private val pool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "sg-nat").apply { isDaemon = true }
@@ -123,7 +124,8 @@ class NatRelay(
         }
         val flow = Flow(
             key = key,
-            id = key,
+            // The 4-tuple can be reused later in an audit, so the row id also carries a counter.
+            id = "$key#${flowSeq.incrementAndGet()}",
             version = ip.version,
             srcIp = ip.src,
             dstIp = ip.dst,
@@ -141,7 +143,9 @@ class NatRelay(
         synchronized(flow.lock) {
             sendLocked(flow, isn, flow.recvNext, Packets.SYN or Packets.ACK, ByteArray(0), Packets.mssOption(), 1)
         }
-        if (mode == Mode.DIRECT && (recordAll || tcp.dstPort == 443)) pool.execute { logConnect(flow, null) }
+        // Port 443 is logged once, when the ClientHello names the host (see sniff), or when the
+        // flow ends without one. Other relayed ports have no SNI to wait for.
+        if (mode == Mode.DIRECT && recordAll && tcp.dstPort != 443) pool.execute { logConnect(flow, null) }
         flow.worker.post { connect(flow) }
     }
 
@@ -241,10 +245,14 @@ class NatRelay(
             is TlsHello.Sni.Found -> {
                 flow.sniChecked = true
                 flow.sni = sni.name
-                logConnect(flow, null)
             }
             TlsHello.Sni.Absent -> flow.sniChecked = true
             TlsHello.Sni.NeedMore -> if (flow.sniBuf.size() > 16 * 1024) flow.sniChecked = true
+        }
+        if (flow.sniChecked) {
+            flow.sniBuf.reset()
+            // On 443 this is the first row; elsewhere (recordAll) it updates the row with the SNI host.
+            if (flow.dstPort == 443 || flow.sni != null) logConnect(flow, null, update = flow.sni != null)
         }
     }
 
@@ -284,11 +292,15 @@ class NatRelay(
     private fun sendData(flow: Flow, bytes: ByteArray) {
         var off = 0
         while (off < bytes.size) {
+            var stalled = false
             synchronized(flow.lock) {
                 var spins = 0
                 while (flow.open && flow.unacked > 32_000) {
                     flow.lock.wait(400)
-                    if (++spins > 50) return
+                    if (++spins > 50) {
+                        stalled = true
+                        return@synchronized
+                    }
                 }
                 if (!flow.open) return
                 val n = minOf(1160, bytes.size - off)
@@ -296,6 +308,12 @@ class NatRelay(
                 sendLocked(flow, flow.sendNext, flow.recvNext, Packets.ACK or Packets.PSH, chunk, ByteArray(0), n)
                 flow.sendNext += n
                 off += n
+            }
+            if (stalled) {
+                // The client stopped acknowledging. Dropping the rest of this chunk would leave a
+                // hole in the stream, so reset the connection instead.
+                destroy(flow, "client stopped reading")
+                return
             }
         }
     }
@@ -386,11 +404,17 @@ class NatRelay(
             flow.socket?.close()
         } catch (_: Exception) {
         }
-        if (error != null) logConnect(flow, error)
+        // An error updates the row already logged (same id); a 443 flow that ended before its
+        // ClientHello is logged here for the first time.
+        if (error != null || (flow.mode == Mode.DIRECT && flow.dstPort == 443 && !flow.logged)) logConnect(flow, error)
     }
 
-    private fun logConnect(flow: Flow, error: String?) {
+    private fun logConnect(flow: Flow, error: String?, update: Boolean = false) {
         if (!recordAll && flow.dstPort != 443 && error == null && flow.sni == null) return
+        synchronized(flow.lock) {
+            if (error == null && !update && flow.logged) return
+            flow.logged = true
+        }
         val host = flow.sni ?: dnsNames[flow.dstIp] ?: flow.dstIp
         try {
             onConnect(
@@ -569,6 +593,8 @@ class NatRelay(
         var preludeSent = false
         var sni: String? = null
         var sniChecked = false
+        /** A connect row has been emitted for this flow. Later rows with its id are updates. */
+        var logged = false
         val pending = ByteArrayOutputStream()
         val early = ByteArrayOutputStream()
         val sniBuf = ByteArrayOutputStream()

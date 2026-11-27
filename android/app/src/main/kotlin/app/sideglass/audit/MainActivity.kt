@@ -14,6 +14,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import app.sideglass.audit.ui.AuditAppScreen
 import app.sideglass.audit.ui.AuditTheme
 import android.security.KeyChain
@@ -32,6 +36,8 @@ class MainActivity : ComponentActivity() {
         else vm.live.error.value = "VPN permission is required to see API calls."
     }
     private val screenConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        // Declining screen capture still runs a network-only audit; the session screen says the
+        // screen is not being recorded (live.video stays false).
         startCapture(result.resultCode, result.data)
     }
 
@@ -105,12 +111,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun share(id: String) {
-        val zip = vm.store.zip(id)
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", zip)
-        val send = Intent(Intent.ACTION_SEND)
-            .setType("application/zip")
-            .putExtra(Intent.EXTRA_STREAM, uri)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivity(Intent.createChooser(send, "Export audit"))
+        if (vm.exporting) return
+        vm.exporting = true
+        lifecycleScope.launch {
+            // Zipping a long audit reads every body and the video: keep it off the main thread.
+            val zip = runCatching { withContext(Dispatchers.IO) { vm.store.zip(id) } }
+            vm.exporting = false
+            zip.onFailure { vm.live.error.value = "Export failed. ${it.message}" }
+            val file = zip.getOrNull() ?: return@launch
+            val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
+            val send = Intent(Intent.ACTION_SEND)
+                .setType("application/zip")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(send, "Export audit"))
+        }
     }
 }

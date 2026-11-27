@@ -3,6 +3,7 @@ package app.sideglass.audit.ui
 import android.content.pm.PackageManager
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,7 +44,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.sideglass.audit.AuditViewModel
+import app.sideglass.audit.LiveState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
 import app.sideglass.audit.Page
 import app.sideglass.audit.Row
 import app.sideglass.audit.core.Bodies
@@ -80,6 +86,7 @@ private fun HomeScreen(
     var confirm by remember { mutableStateOf(false) }
     val running by vm.live.running.collectAsState()
     val starting by vm.live.starting.collectAsState()
+    val stopping by vm.live.stopping.collectAsState()
     val error by vm.live.error.collectAsState()
     Scaffold(topBar = { TopAppBar(title = { Text("Sideglass") }) }) { padding ->
         LazyColumn(
@@ -99,11 +106,18 @@ private fun HomeScreen(
                     Text("I will only use this on apps I am allowed to test.")
                 }
             }
-            if (running || starting) {
+            if (running || starting || stopping) {
                 item {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(if (running) "Audit in progress" else "Starting audit…", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                when {
+                                    stopping -> "Stopping audit…"
+                                    running -> "Audit in progress"
+                                    else -> "Starting audit…"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                            )
                             Button(onClick = { vm.live.sessionId.value?.let { vm.page = Page.Session(it) } }) { Text("Open") }
                         }
                     }
@@ -151,7 +165,7 @@ private fun HomeScreen(
             item {
                 Button(
                     onClick = { onStart(vm.decrypt, vm.systemCa, vm.root == true || vm.systemCa) },
-                    enabled = vm.allowed && vm.ca != null && !running && !starting,
+                    enabled = vm.allowed && vm.ca != null && !running && !starting && !stopping,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                 ) { Text("Start audit") }
             }
@@ -208,13 +222,24 @@ private fun SessionScreen(
     val liveRows by vm.live.rows.collectAsState()
     val running by vm.live.running.collectAsState()
     val starting by vm.live.starting.collectAsState()
+    val stopping by vm.live.stopping.collectAsState()
     val foreground by vm.live.foreground.collectAsState()
-    val startedAt by vm.live.startedAt.collectAsState()
+    val liveStartedAt by vm.live.startedAt.collectAsState()
     val error by vm.live.error.collectAsState()
     val decrypt by vm.live.decrypt.collectAsState()
-    val rows = if (liveId == id && (running || starting || liveRows.isNotEmpty())) liveRows else remember(id) { vm.store.loadRows(id) }
+    val recordingScreen by vm.live.video.collectAsState()
+    // The live list only while this audit is in progress. A finished audit is read from disk in full.
+    val live = liveId == id && (running || starting || stopping)
+    val saved by produceState<Saved?>(null, id, live) {
+        value = if (live) null else withContext(Dispatchers.IO) {
+            Saved(vm.store.loadRows(id), vm.store.meta(id)?.startedAt ?: 0L, vm.store.video(id))
+        }
+    }
+    val rows = if (live) liveRows else saved?.rows.orEmpty()
+    val startedAt = if (live) liveStartedAt else saved?.startedAt ?: 0L
+    val video = if (live) null else saved?.video
     var query by remember { mutableStateOf("") }
-    var seek by remember { mutableLongStateOf(0L) }
+    var player by remember { mutableStateOf<VideoView?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(running) {
         while (running) {
@@ -223,7 +248,6 @@ private fun SessionScreen(
         }
     }
     val context = LocalContext.current
-    val video = vm.store.video(id)
     val shown = rows.filter { row ->
         val text = when (row) {
             is Row.Call -> "${row.call.method} ${row.call.url} ${row.call.app.orEmpty()} ${row.call.status ?: ""}"
@@ -232,26 +256,51 @@ private fun SessionScreen(
         val kindOk = vm.showAll || row is Row.Call || (row is Row.Connect && (row.connect.tls || row.connect.quic))
         kindOk && (query.isBlank() || text.contains(query, ignoreCase = true))
     }
+    // Seek once, when a call is picked. Recompositions (filter typing, switches) never seek.
+    val seekTo: ((Long) -> Unit)? = if (video != null && startedAt > 0) {
+        { at -> player?.seekTo((at - startedAt).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()) }
+    } else null
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (running || starting) "Recording" else "Audit") },
+                title = {
+                    Text(
+                        when {
+                            !live -> "Audit"
+                            stopping -> "Stopping…"
+                            recordingScreen -> "Recording"
+                            else -> "Capturing network"
+                        },
+                    )
+                },
                 navigationIcon = { TextButton(onClick = { vm.page = Page.Home; vm.refresh() }) { Text("Back") } },
                 actions = {
-                    if (running) TextButton(onClick = onStop) { Text("Stop") }
-                    else TextButton(onClick = { onShare(id) }) { Text("Export") }
+                    when {
+                        live && stopping -> TextButton(onClick = {}, enabled = false) { Text("Stopping") }
+                        live -> TextButton(onClick = onStop, enabled = running) { Text("Stop") }
+                        else -> TextButton(onClick = { onShare(id) }, enabled = !vm.exporting) {
+                            Text(if (vm.exporting) "Exporting…" else "Export")
+                        }
+                    }
                 },
             )
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (running || starting) {
+            if (live) {
                 Text(
                     (if (starting && !running) "Starting" else "● ${clock(now - startedAt)}") +
                         (foreground?.let { "  ·  ${label(context.packageManager, it)}" } ?: ""),
                     Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     color = MaterialTheme.colorScheme.error,
                 )
+                if (!recordingScreen && !starting) {
+                    Text(
+                        "The screen is not being recorded. Only network calls are captured.",
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
             error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
             if (decrypt && running) {
@@ -261,7 +310,14 @@ private fun SessionScreen(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            if (!running && video != null) {
+            if (live && liveRows.size >= LiveState.LIVE_LIMIT) {
+                Text(
+                    "Showing the latest ${LiveState.LIVE_LIMIT} rows. The full audit opens after you stop.",
+                    Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (video != null) {
                 AndroidView(
                     factory = { ctx ->
                         VideoView(ctx).apply {
@@ -269,10 +325,14 @@ private fun SessionScreen(
                             val controls = MediaController(ctx)
                             setMediaController(controls)
                             controls.setAnchorView(this)
-                            setOnPreparedListener { player -> player.seekTo(1) }
+                            setOnPreparedListener { mp -> if (mp.currentPosition == 0) mp.seekTo(1) }
+                            player = this
                         }
                     },
-                    update = { view -> if (seek > 0) view.seekTo(seek.toInt()) },
+                    onRelease = { view ->
+                        view.stopPlayback()
+                        if (player === view) player = null
+                    },
                     modifier = Modifier.fillMaxWidth().height(220.dp),
                 )
             }
@@ -285,19 +345,24 @@ private fun SessionScreen(
             }
             if (shown.isEmpty()) {
                 Text(
-                    if (running || starting) "Use an app. Its calls will show up here." else "No calls in this audit.",
+                    when {
+                        live -> "Use an app. Its calls will show up here."
+                        saved == null -> "Loading…"
+                        else -> "No calls in this audit."
+                    },
                     Modifier.padding(16.dp),
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                 )
             }
-            LazyColumn(Modifier.fillMaxSize()) {
-                items(shown, key = { it.id + it.at }) { row ->
+            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                items(shown, key = { it.key }) { row ->
                     when (row) {
-                        is Row.Call -> CallRow(row.call, startedAt) {
-                            if (!running && video != null && startedAt > 0) seek = (row.call.startedAt - startedAt).coerceAtLeast(0)
-                            onCall(row.call.id)
-                        }
-                        is Row.Connect -> ConnectRow(row, startedAt)
+                        is Row.Call -> CallRow(
+                            row.call,
+                            startedAt,
+                            onSeek = seekTo?.let { seek -> { seek(row.call.startedAt) } },
+                        ) { onCall(row.call.id) }
+                        is Row.Connect -> ConnectRow(row, startedAt, onSeek = seekTo?.let { seek -> { seek(row.connect.startedAt) } })
                     }
                     HorizontalDivider()
                 }
@@ -306,11 +371,15 @@ private fun SessionScreen(
     }
 }
 
+private class Saved(val rows: List<Row>, val startedAt: Long, val video: File?)
+
 @Composable
-private fun CallRow(call: CapturedCall, startedAt: Long, onClick: () -> Unit) {
+private fun CallRow(call: CapturedCall, startedAt: Long, onSeek: (() -> Unit)?, onClick: () -> Unit) {
     val host = call.url.substringAfter("://").substringBefore("/")
     val path = "/" + call.url.substringAfter("://").substringAfter("/", "")
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+    // With a video, tapping the row jumps the video to the call. "Details" opens the call.
+    val tap = if (onSeek != null) Modifier.clickable(onClick = onSeek) else Modifier
+    Column(Modifier.fillMaxWidth().then(tap).padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(call.method, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(end = 8.dp))
             Text(host, Modifier.weight(1f), maxLines = 1)
@@ -338,9 +407,10 @@ private fun CallRow(call: CapturedCall, startedAt: Long, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ConnectRow(row: Row.Connect, startedAt: Long) {
+private fun ConnectRow(row: Row.Connect, startedAt: Long, onSeek: (() -> Unit)?) {
     val connect = row.connect
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+    val tap = if (onSeek != null) Modifier.clickable(onClick = onSeek) else Modifier
+    Column(Modifier.fillMaxWidth().then(tap).padding(horizontal = 16.dp, vertical = 10.dp)) {
         Text("${connect.host}:${connect.port}", style = MaterialTheme.typography.bodyLarge)
         Text(
             listOfNotNull(
@@ -360,10 +430,12 @@ private fun ConnectRow(row: Row.Connect, startedAt: Long) {
 @Composable
 private fun DetailScreen(vm: AuditViewModel, sessionId: String, callId: String, onBack: () -> Unit) {
     val liveRows by vm.live.rows.collectAsState()
-    val call = liveRows.filterIsInstance<Row.Call>().firstOrNull { it.call.id == callId }?.call
-        ?: remember(sessionId, callId) {
-            vm.store.loadRows(sessionId).filterIsInstance<Row.Call>().firstOrNull { it.call.id == callId }?.call
+    val saved by produceState<CapturedCall?>(null, sessionId, callId) {
+        value = withContext(Dispatchers.IO) {
+            vm.store.loadRows(sessionId).filterIsInstance<Row.Call>().lastOrNull { it.call.id == callId }?.call
         }
+    }
+    val call = liveRows.filterIsInstance<Row.Call>().firstOrNull { it.call.id == callId }?.call ?: saved
     Scaffold(
         topBar = {
             TopAppBar(
@@ -385,9 +457,9 @@ private fun DetailScreen(vm: AuditViewModel, sessionId: String, callId: String, 
                     )
                 }
                 item { Section("Request headers", headers(call.requestHeaders)) }
-                item { Section("Request body", body(call.requestBody, call.requestTruncated, call.requestHeaders)) }
+                item { Section("Request body", body(call.requestBody, call.requestTruncated, call.requestHeaders, call.requestEncoding)) }
                 item { Section("Response headers", headers(call.responseHeaders)) }
-                item { Section("Response body", body(call.responseBody, call.responseTruncated, call.responseHeaders)) }
+                item { Section("Response body", body(call.responseBody, call.responseTruncated, call.responseHeaders, call.responseEncoding)) }
             }
         }
     }
@@ -413,15 +485,20 @@ private fun LabeledSwitch(title: String, subtitle: String, checked: Boolean, onC
 private fun headers(list: List<Pair<String, String>>): String =
     list.joinToString("\n") { (name, value) -> "$name: $value" }
 
-private fun body(bytes: ByteArray, truncated: Boolean, headerList: List<Pair<String, String>>): String {
+private fun body(bytes: ByteArray, truncated: Boolean, headerList: List<Pair<String, String>>, decodedFrom: String?): String {
+    val note = decodedFrom?.let { "Decoded from Content-Encoding: $it.\n\n" }.orEmpty()
+    val encoding = headerList.firstOrNull { it.first.equals("content-encoding", true) }?.second
+    if (bytes.isNotEmpty() && encoding != null && !encoding.equals("identity", true)) {
+        // Still encoded on the wire (brotli, or a truncated capture): say so instead of "Binary".
+        return "Encoded with $encoding, ${bytes.size} bytes. Not decoded" + if (truncated) " because the capture is truncated." else "."
+    }
     val shown = Bodies.present(bytes, truncated)
     val trimmed = shown.trim()
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
         val pretty = runCatching { Json.parse(trimmed).render(pretty = true) }.getOrNull()
-        if (pretty != null) return if (truncated) "$pretty\n\nTruncated." else pretty
+        if (pretty != null) return note + if (truncated) "$pretty\n\nTruncated." else pretty
     }
-    if (headerList.any { it.first.equals("content-type", true) && it.second.contains("json", true) }) return shown
-    return shown
+    return note + shown
 }
 
 private fun clock(ms: Long): String {

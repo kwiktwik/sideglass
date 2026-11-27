@@ -47,10 +47,19 @@ class SessionStore(private val root: File) {
 
     fun list(): List<Summary> = root.listFiles()?.mapNotNull { readMeta(it) }?.sortedByDescending { it.startedAt } ?: emptyList()
 
+    /**
+     * Rows of a saved audit, one per connection or call. A later line with the same id and start
+     * time updates the earlier row in place (a connection gains its TLS host or an error).
+     * Audits saved before connections were logged once hold such duplicate lines too.
+     */
     fun loadRows(id: String): List<Row> {
         val file = File(dir(id), "events.jsonl")
         if (!file.exists()) return emptyList()
-        return file.readLines().mapNotNull { line ->
+        return dedupe(parseLines(file.readLines()))
+    }
+
+    private fun parseLines(lines: List<String>): List<Row> {
+        return lines.mapNotNull { line ->
             if (line.isBlank()) return@mapNotNull null
             val json = runCatching { Json.parse(line) as Json.Obj }.getOrNull() ?: return@mapNotNull null
             when ((json.field("type") as? Json.Str)?.value) {
@@ -60,6 +69,11 @@ class SessionStore(private val root: File) {
             }
         }
     }
+
+    fun meta(id: String): Summary? = readMeta(dir(id))
+
+    /** Sessions left "in progress" by a process that died mid-audit. */
+    fun unfinished(): List<Summary> = list().filter { it.endedAt == 0L }
 
     fun video(id: String): File? = File(dir(id), "screen.mp4").takeIf { it.exists() && it.length() > 0 }
 
@@ -117,3 +131,10 @@ class SessionStore(private val root: File) {
 }
 
 private fun Json.Obj.field(name: String): Json? = fields.firstOrNull { it.first == name }?.second
+
+/** Keeps the first position of each row and the last value written for it. */
+internal fun dedupe(rows: List<Row>): List<Row> {
+    val byKey = LinkedHashMap<String, Row>()
+    for (row in rows) byKey[row.key] = row
+    return byKey.values.toList()
+}
