@@ -131,7 +131,9 @@ export class CaptureProxy extends EventEmitter {
   async start(ca: CaFiles, port?: number): Promise<number> {
     const server = mockttp.getLocal({
       https: { key: ca.key, cert: ca.cert },
-      http2: 'fallback',
+      // HTTP/2 for every app that offers it. gRPC (Google Play, Play services, many apps) only
+      // works over HTTP/2; offering it HTTP/1.1 fails those calls and Play shows "Something went wrong".
+      http2: true,
       passthrough: ['unknown-protocol'],
       recordTraffic: false,
     })
