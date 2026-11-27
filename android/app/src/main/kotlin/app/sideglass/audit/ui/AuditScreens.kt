@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.sideglass.audit.AuditViewModel
@@ -54,6 +55,7 @@ import app.sideglass.audit.Row
 import app.sideglass.audit.core.Bodies
 import app.sideglass.audit.core.CapturedCall
 import app.sideglass.audit.core.Json
+import app.sideglass.audit.core.LabServer
 import java.text.DateFormat
 import java.util.Date
 
@@ -162,6 +164,7 @@ private fun HomeScreen(
                     }
                 }
             }
+            item { LabCard(vm) }
             item {
                 Button(
                     onClick = { onStart(vm.decrypt, vm.systemCa, vm.root == true || vm.systemCa) },
@@ -278,8 +281,13 @@ private fun SessionScreen(
                     when {
                         live && stopping -> TextButton(onClick = {}, enabled = false) { Text("Stopping") }
                         live -> TextButton(onClick = onStop, enabled = running) { Text("Stop") }
-                        else -> TextButton(onClick = { onShare(id) }, enabled = !vm.exporting) {
-                            Text(if (vm.exporting) "Exporting…" else "Export")
+                        else -> {
+                            TextButton(onClick = { onShare(id) }, enabled = !vm.zipping) {
+                                Text(if (vm.exporting) "Exporting…" else "Export")
+                            }
+                            TextButton(onClick = { vm.uploadToLab(id) }, enabled = !vm.zipping) {
+                                Text(if (vm.upload?.done == false) "Uploading…" else "Upload to lab")
+                            }
                         }
                     }
                 },
@@ -303,6 +311,14 @@ private fun SessionScreen(
                 }
             }
             error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+            vm.upload?.takeIf { it.sessionId == id && !live }?.let { upload ->
+                val pad = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                when {
+                    upload.error != null -> Text(upload.error, pad, color = MaterialTheme.colorScheme.error)
+                    upload.link != null -> SelectionContainer { Text("Uploaded to the lab: ${upload.link}", pad) }
+                    else -> Text(if (upload.percent < 100) "Uploading to the lab… ${upload.percent}%" else "Waiting for the lab…", pad)
+                }
+            }
             if (decrypt && running) {
                 Text(
                     "Decrypt is on. Apps that reject the certificate cannot reach their servers until you stop.",
@@ -460,6 +476,47 @@ private fun DetailScreen(vm: AuditViewModel, sessionId: String, callId: String, 
                 item { Section("Request body", body(call.requestBody, call.requestTruncated, call.requestHeaders, call.requestEncoding)) }
                 item { Section("Response headers", headers(call.responseHeaders)) }
                 item { Section("Response body", body(call.responseBody, call.responseTruncated, call.responseHeaders, call.responseEncoding)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LabCard(vm: AuditViewModel) {
+    var editing by remember { mutableStateOf(false) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Lab server")
+            if (!editing) {
+                Text(
+                    vm.lab.url.ifBlank { "Not set. Upload to lab sends an audit's zip to your own Sideglass lab." },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                )
+                TextButton(onClick = { editing = true }) { Text(if (vm.lab.url.isBlank()) "Set up" else "Edit") }
+                return@Column
+            }
+            var url by remember { mutableStateOf(vm.lab.url) }
+            var token by remember { mutableStateOf(vm.lab.token) }
+            var accessId by remember { mutableStateOf(vm.lab.accessId) }
+            var accessSecret by remember { mutableStateOf(vm.lab.accessSecret) }
+            var problem by remember { mutableStateOf<String?>(null) }
+            OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("URL") }, placeholder = { Text("https://lab.example.com") })
+            OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Token") }, visualTransformation = PasswordVisualTransformation())
+            Text(
+                "If the lab is behind Cloudflare Access, add a service token. Leave both empty otherwise.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+            )
+            OutlinedTextField(accessId, { accessId = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Access client ID") })
+            OutlinedTextField(accessSecret, { accessSecret = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Access client secret") }, visualTransformation = PasswordVisualTransformation())
+            problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            Row {
+                Button(onClick = {
+                    problem = vm.saveLab(LabServer(url, token, accessId, accessSecret))
+                    if (problem == null) editing = false
+                }) { Text("Save") }
+                TextButton(onClick = { editing = false }) { Text("Cancel") }
             }
         }
     }
