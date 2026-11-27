@@ -84,6 +84,10 @@ const MIME: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.json': 'application/json',
   '.woff2': 'font/woff2',
   '.webm': 'video/webm',
@@ -92,6 +96,9 @@ const MIME: Record<string, string> = {
   '.zip': 'application/zip',
   '.gz': 'application/gzip',
 }
+
+/** Audit upload files that may be shown in the browser: the recording and plain pictures. */
+const AUDIT_INLINE = /\.(webm|mp4|png|jpe?g|webp|gif)$/i
 
 function tokenMatches(given: string | null): boolean {
   if (!given) return false
@@ -116,7 +123,7 @@ function sameOrigin(req: IncomingMessage): boolean {
   }
 }
 
-function sendFile(res: ServerResponse, path: string, download?: string): void {
+function sendFile(res: ServerResponse, path: string, download?: string, type?: string): void {
   let size: number
   try {
     const stat = statSync(path)
@@ -127,7 +134,7 @@ function sendFile(res: ServerResponse, path: string, download?: string): void {
     return
   }
   const headers: Record<string, string | number> = {
-    'Content-Type': MIME[extname(path).toLowerCase()] ?? 'application/octet-stream',
+    'Content-Type': type ?? MIME[extname(path).toLowerCase()] ?? 'application/octet-stream',
     'Content-Length': size,
     'X-Content-Type-Options': 'nosniff',
   }
@@ -227,7 +234,13 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (audit && req.method === 'GET') {
     if (!audit[2]) return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(audits.page(audit[1]))
     const file = audits.file(audit[1], decodeURIComponent(audit[2]))
-    return file ? sendFile(res, file, url.searchParams.has('download') ? file.split(sep).pop() : undefined) : void res.writeHead(404).end()
+    if (!file) return void res.writeHead(404).end()
+    // Phone uploads are untrusted bytes on the lab origin: only the video and pictures the audit page
+    // shows are served inline; anything else (HTML, SVG, JS, ...) is a download, and none may run script.
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self'; media-src 'self'")
+    const media = AUDIT_INLINE.test(file)
+    const download = !media || url.searchParams.has('download') ? file.split(sep).pop() : undefined
+    return sendFile(res, file, download, media ? undefined : 'application/octet-stream')
   }
 
   const match = /^\/d\/(\d+)(\/.*)?$/.exec(path)

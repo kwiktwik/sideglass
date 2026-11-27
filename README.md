@@ -213,7 +213,8 @@ SIDEGLASS_SLOTS=4 pnpm lab     # http://127.0.0.1:8790/
 - **Sign-in:** browsers post the token once at `/login` and keep an `HttpOnly`, `SameSite=Strict`
   cookie. Agents and phones send `Authorization: Bearer <token>`.
 - **Uploads from phones:** Sideglass Audit can send a capture zip to `POST /api/audits`. The lab
-  lists them on `/` with the video and the HAR.
+  lists them on `/` with the video and the HAR. It unzips with `python3` (symlink members are
+  dropped), and serves upload files as downloads; only the video and pictures are shown inline.
 - **Devices instead of emulators:** "My phone or another emulator" lists every device adb sees
   (USB, network, Redroid) and puts rooted ones first. Root is detected on start: `adb root` on a
   userdebug build such as Redroid, or `su`. A rooted device captures like the virtual phone (system

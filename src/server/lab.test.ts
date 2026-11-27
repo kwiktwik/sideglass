@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import type { IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -47,6 +49,45 @@ test('audit files cannot leave their upload folder', () => {
   assert.equal(audits.file(id, '../meta.json'), null)
   assert.equal(audits.file('../../etc', 'passwd'), null)
   assert.equal(audits.list().length, 1)
+})
+
+test('an audit zip with links or ../ names cannot reach files outside its upload', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-audits-'))
+  const work = mkdtempSync(join(tmpdir(), 'sg-zip-'))
+  writeFileSync(join(dir, 'lab-token'), 'secret')
+  const zip = join(work, 'evil.zip')
+  // A symlink member to an absolute path, one to the lab token, a member written "through" a link, and ../ names.
+  const make = `import stat, sys, zipfile
+def link(z, name, target):
+    info = zipfile.ZipInfo(name)
+    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    z.writestr(info, target)
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    link(z, 'passwd', '/etc/passwd')
+    link(z, 'token', '../../lab-token')
+    link(z, 'up', '../..')
+    z.writestr('up/escaped.txt', 'x')
+    z.writestr('../../outside.txt', 'x')
+    z.writestr('capture.har', '{"log":{"entries":[]}}')
+`
+  execFileSync('python3', ['-I', '-c', make, zip])
+  const audits = new Audits(dir)
+  const saved = await audits.receive(createReadStream(zip) as unknown as IncomingMessage, 'evil.zip')
+  const files = join(dir, saved.id, 'files')
+  assert.equal(audits.file(saved.id, 'passwd'), null)
+  assert.equal(audits.file(saved.id, 'token'), null)
+  // The link member is dropped, so up/ is a plain folder inside the upload.
+  assert.equal(audits.file(saved.id, 'up/escaped.txt'), join(files, 'up', 'escaped.txt'))
+  assert.equal(existsSync(join(dir, 'escaped.txt')), false)
+  assert.equal(existsSync(join(dir, 'outside.txt')), false)
+  assert.equal(existsSync(join(work, 'outside.txt')), false)
+  assert.equal(readFileSync(join(dir, 'lab-token'), 'utf8'), 'secret')
+  assert.ok(!readdirSync(files).includes('passwd'))
+  assert.equal(audits.file(saved.id, 'capture.har'), join(files, 'capture.har'))
+  assert.equal(saved.requests, 0)
+  // A link placed by hand (or by another extractor) is refused when served.
+  symlinkSync('/etc/passwd', join(files, 'later'))
+  assert.equal(audits.file(saved.id, 'later'), null)
 })
 
 test('parseUiDump keeps labelled and tappable nodes with their bounds', () => {

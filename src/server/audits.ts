@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { join, relative, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -26,15 +26,38 @@ function walk(dir: string, root = dir): string[] {
   })
 }
 
-/** Unzip with `unzip`, or Python's zipfile where unzip is missing. Both refuse paths that leave the folder. */
+/**
+ * Python's zipfile, member by member. It keeps every name inside `into` (drops `..` and leading `/`)
+ * and never makes a link; members marked as symlinks are skipped instead of written as text.
+ * Not `unzip`: it restores symlink members, and a later member can be written through one.
+ */
+const EXTRACT = `import os, stat, sys, zipfile
+src, into = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(src) as z:
+    for info in z.infolist():
+        if stat.S_ISLNK(info.external_attr >> 16):
+            continue
+        z.extract(info, into)
+`
+
+/** Delete anything under `dir` that is neither a plain file nor a folder (links, fifos, devices). */
+export function keepRegular(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) keepRegular(full)
+    else if (!entry.isFile()) rmSync(full, { force: true })
+  }
+}
+
 async function extract(zip: string, into: string): Promise<void> {
   mkdirSync(into, { recursive: true })
   try {
-    await run('unzip', ['-q', '-o', zip, '-d', into], { timeout: 10 * 60_000 })
+    await run('python3', ['-I', '-c', EXTRACT, zip, into], { timeout: 10 * 60_000 })
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not unzip the upload: ${(error as Error).message}`)
-    await run('python3', ['-I', '-m', 'zipfile', '-e', zip, into], { timeout: 10 * 60_000 })
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
+    throw new Error(missing ? 'The lab needs python3 to unzip uploads' : `Could not unzip the upload: ${(error as Error).message}`)
   }
+  keepRegular(into)
 }
 
 /** Captures uploaded by Sideglass Audit phones: <dir>/<id>/upload.zip, files/, meta.json. */
@@ -90,13 +113,18 @@ export class Audits {
       .sort((a, b) => b.uploadedAt - a.uploadedAt)
   }
 
-  /** A file of one upload, or null if it is not one. */
+  /** A plain file of one upload whose real path stays in that upload's files/, or null. */
   file(id: string, rel: string): string | null {
     if (!FILE_ID.test(id)) return null
     const root = resolve(this.dir, id, 'files')
     const full = resolve(root, rel)
-    if (!full.startsWith(root + sep) || !existsSync(full)) return null
-    return full
+    if (!full.startsWith(root + sep)) return null
+    try {
+      if (!lstatSync(full).isFile()) return null
+      return realpathSync(full).startsWith(realpathSync(root) + sep) ? full : null
+    } catch {
+      return null
+    }
   }
 
   page(id: string): string {

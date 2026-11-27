@@ -29,7 +29,7 @@ import {
 } from './magisk'
 import { FEATURED, installFromFdroid, search as searchFdroid } from './store/fdroid'
 import { packageFromPlayLink, PlayHelper } from './store/play'
-import { usbPhones, userApps } from './store/usb'
+import { hiddenDevices, usbPhones, userApps } from './store/usb'
 import { Adb } from './adb'
 import { Attributor } from './attrib'
 import { ensureDirectAppStarts, Hooks, waitForSettledRuntime, type HooksSnapshot } from './hooks'
@@ -321,8 +321,9 @@ export class Session extends EventEmitter {
   private async startUsb(sdk: Sdk, ca: CaFiles, port: number): Promise<Adb> {
     const found = await this.step('device', 'Finding your phone', async () => {
       const wantedSerial = this.settings.usbSerial
-      // A network device (host:port, such as Redroid or a phone over Tailscale) is connected here.
-      if (wantedSerial && /:\d+$/.test(wantedSerial) && !(await Adb.devices(sdk.adb)).some((d) => d.serial === wantedSerial && d.state === 'device')) {
+      // A network device (host:port, such as Redroid or a phone over Tailscale) is connected here,
+      // unless SIDEGLASS_HIDE_DEVICES says never to touch it.
+      if (wantedSerial && /:\d+$/.test(wantedSerial) && !hiddenDevices().has(wantedSerial) && !(await Adb.devices(sdk.adb)).some((d) => d.serial === wantedSerial && d.state === 'device')) {
         await new Adb(sdk.adb, wantedSerial).exec(['connect', wantedSerial], 20_000).catch(() => undefined)
       }
       const phones = await usbPhones(sdk.adb)

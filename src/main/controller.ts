@@ -102,8 +102,11 @@ export class Controller {
   /** Every setup step's latest state, so a browser that joins late can draw the setup screen. */
   readonly progressSteps = new Map<string, Progress>()
   readonly setupLog: string[] = []
-  /** True while start() runs. */
-  starting = false
+  /** True while start() runs, from its first line: a second tab or start_phone must not boot another session meanwhile. */
+  get starting(): boolean {
+    return this.starts > 0
+  }
+  private starts = 0
 
   constructor(
     readonly host: Host,
@@ -168,6 +171,15 @@ export class Controller {
   }
 
   async start(): Promise<void> {
+    this.starts++
+    try {
+      await this.boot()
+    } finally {
+      this.starts--
+    }
+  }
+
+  private async boot(): Promise<void> {
     const { host } = this
     const send = host.send.bind(host)
     // A leftover session (for example its phone died under it) must not swallow the click.
@@ -213,7 +225,6 @@ export class Controller {
     current.proxy.on('exchange', (e: ExchangeSummary) => batch.push(e))
     current.proxy.on('tls-failure', (f) => send('tls-failure', f))
     current.proxy.upstream = () => this.upstream.proxyUrl()
-    this.starting = true
     try {
       await current.start()
     } catch (error) {
@@ -222,8 +233,6 @@ export class Controller {
       // A settings change may already have replaced this session. Don't drop the new one.
       if (this.session === current) this.session = null
       await current.stop().catch(() => undefined)
-    } finally {
-      this.starting = false
     }
   }
 
