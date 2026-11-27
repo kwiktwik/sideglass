@@ -1,0 +1,436 @@
+package app.sideglass.audit.ui
+
+import android.content.pm.PackageManager
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import app.sideglass.audit.AuditViewModel
+import kotlinx.coroutines.delay
+import app.sideglass.audit.Page
+import app.sideglass.audit.Row
+import app.sideglass.audit.core.Bodies
+import app.sideglass.audit.core.CapturedCall
+import app.sideglass.audit.core.Json
+import java.text.DateFormat
+import java.util.Date
+
+@Composable
+fun AuditAppScreen(
+    vm: AuditViewModel,
+    onStart: (decrypt: Boolean, systemCa: Boolean, root: Boolean) -> Unit,
+    onStop: () -> Unit,
+    onInstallCert: () -> Unit,
+    onUsage: () -> Unit,
+    onShare: (String) -> Unit,
+) {
+    when (val page = vm.page) {
+        Page.Home -> HomeScreen(vm, onStart, onInstallCert, onUsage)
+        is Page.Session -> SessionScreen(vm, page.id, onStop, onShare) { callId ->
+            vm.page = Page.Detail(page.id, callId)
+        }
+        is Page.Detail -> DetailScreen(vm, page.sessionId, page.callId) { vm.page = Page.Session(page.sessionId) }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomeScreen(
+    vm: AuditViewModel,
+    onStart: (Boolean, Boolean, Boolean) -> Unit,
+    onInstallCert: () -> Unit,
+    onUsage: () -> Unit,
+) {
+    var confirm by remember { mutableStateOf(false) }
+    val running by vm.live.running.collectAsState()
+    val starting by vm.live.starting.collectAsState()
+    val error by vm.live.error.collectAsState()
+    Scaffold(topBar = { TopAppBar(title = { Text("Sideglass") }) }) { padding ->
+        LazyColumn(
+            Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Text(
+                    "Records the screen and the API calls of apps you are allowed to test. The recording and the calls stay on this phone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                )
+            }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = vm.allowed, onCheckedChange = vm::allow)
+                    Text("I will only use this on apps I am allowed to test.")
+                }
+            }
+            if (running || starting) {
+                item {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(if (running) "Audit in progress" else "Starting audit…", style = MaterialTheme.typography.titleMedium)
+                            Button(onClick = { vm.live.sessionId.value?.let { vm.page = Page.Session(it) } }) { Text("Open") }
+                        }
+                    }
+                }
+            }
+            error?.let { message ->
+                item { Text(message, color = MaterialTheme.colorScheme.error) }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val certificate = vm.ca
+                        Text(if (certificate == null) "Preparing certificate…" else "Certificate ready")
+                        if (certificate != null) {
+                            Text(certificate.fingerprint(), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                            TextButton(onClick = onInstallCert) { Text("Install user certificate") }
+                        }
+                        TextButton(onClick = onUsage) {
+                            Text(if (vm.hasUsage()) "Usage access is on" else "Grant usage access")
+                        }
+                        LabeledSwitch(
+                            "Decrypt HTTPS",
+                            "Shows paths, headers and bodies when the app trusts the certificate. Other HTTPS calls fail until you stop.",
+                            vm.decrypt,
+                        ) { on -> if (on) confirm = true else vm.chooseDecrypt(false) }
+                        LabeledSwitch(
+                            "System certificate (root)",
+                            "Installs the certificate for every app while the audit is running, then removes it.",
+                            vm.systemCa,
+                        ) { on ->
+                            if (!on) vm.chooseSystemCa(false) else vm.checkRoot()
+                        }
+                        vm.rootMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        Text(
+                            "Root: " + when (vm.root) {
+                                true -> "available"
+                                false -> "not available"
+                                null -> "not checked"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+            item {
+                Button(
+                    onClick = { onStart(vm.decrypt, vm.systemCa, vm.root == true || vm.systemCa) },
+                    enabled = vm.allowed && vm.ca != null && !running && !starting,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) { Text("Start audit") }
+            }
+            item { Text("Past audits", style = MaterialTheme.typography.titleMedium) }
+            if (vm.sessions.isEmpty()) {
+                item { Text("None yet.", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)) }
+            }
+            items(vm.sessions, key = { it.id }) { session ->
+                Card(onClick = { vm.page = Page.Session(session.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(session.startedAt)))
+                        val length = if (session.endedAt > session.startedAt) clock(session.endedAt - session.startedAt) else "in progress"
+                        Text(
+                            "${session.calls} calls · $length" + if (session.video) " · video" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        )
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Decrypt HTTPS") },
+            text = {
+                Text(
+                    "Calls are decrypted only when the app trusts the Sideglass certificate. Apps that reject it cannot reach their servers until you stop. HTTP/3 is blocked so apps retry over TLS. gRPC and pinned apps stay unreadable.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.chooseDecrypt(true)
+                    confirm = false
+                }) { Text("Turn on") }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionScreen(
+    vm: AuditViewModel,
+    id: String,
+    onStop: () -> Unit,
+    onShare: (String) -> Unit,
+    onCall: (String) -> Unit,
+) {
+    val liveId by vm.live.sessionId.collectAsState()
+    val liveRows by vm.live.rows.collectAsState()
+    val running by vm.live.running.collectAsState()
+    val starting by vm.live.starting.collectAsState()
+    val foreground by vm.live.foreground.collectAsState()
+    val startedAt by vm.live.startedAt.collectAsState()
+    val error by vm.live.error.collectAsState()
+    val decrypt by vm.live.decrypt.collectAsState()
+    val rows = if (liveId == id && (running || starting || liveRows.isNotEmpty())) liveRows else remember(id) { vm.store.loadRows(id) }
+    var query by remember { mutableStateOf("") }
+    var seek by remember { mutableLongStateOf(0L) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(running) {
+        while (running) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val context = LocalContext.current
+    val video = vm.store.video(id)
+    val shown = rows.filter { row ->
+        val text = when (row) {
+            is Row.Call -> "${row.call.method} ${row.call.url} ${row.call.app.orEmpty()} ${row.call.status ?: ""}"
+            is Row.Connect -> "${row.connect.protocol} ${row.connect.host} ${row.connect.port}"
+        }
+        val kindOk = vm.showAll || row is Row.Call || (row is Row.Connect && (row.connect.tls || row.connect.quic))
+        kindOk && (query.isBlank() || text.contains(query, ignoreCase = true))
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (running || starting) "Recording" else "Audit") },
+                navigationIcon = { TextButton(onClick = { vm.page = Page.Home; vm.refresh() }) { Text("Back") } },
+                actions = {
+                    if (running) TextButton(onClick = onStop) { Text("Stop") }
+                    else TextButton(onClick = { onShare(id) }) { Text("Export") }
+                },
+            )
+        },
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (running || starting) {
+                Text(
+                    (if (starting && !running) "Starting" else "● ${clock(now - startedAt)}") +
+                        (foreground?.let { "  ·  ${label(context.packageManager, it)}" } ?: ""),
+                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+            if (decrypt && running) {
+                Text(
+                    "Decrypt is on. Apps that reject the certificate cannot reach their servers until you stop.",
+                    Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (!running && video != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            setVideoPath(video.absolutePath)
+                            val controls = MediaController(ctx)
+                            setMediaController(controls)
+                            controls.setAnchorView(this)
+                            setOnPreparedListener { player -> player.seekTo(1) }
+                        }
+                    },
+                    update = { view -> if (seek > 0) view.seekTo(seek.toInt()) },
+                    modifier = Modifier.fillMaxWidth().height(220.dp),
+                )
+            }
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(query, { query = it }, Modifier.weight(1f), singleLine = true, placeholder = { Text("Filter") })
+            }
+            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("All connections", Modifier.weight(1f))
+                Switch(checked = vm.showAll, onCheckedChange = { vm.showAll = it })
+            }
+            if (shown.isEmpty()) {
+                Text(
+                    if (running || starting) "Use an app. Its calls will show up here." else "No calls in this audit.",
+                    Modifier.padding(16.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                )
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(shown, key = { it.id + it.at }) { row ->
+                    when (row) {
+                        is Row.Call -> CallRow(row.call, startedAt) {
+                            if (!running && video != null && startedAt > 0) seek = (row.call.startedAt - startedAt).coerceAtLeast(0)
+                            onCall(row.call.id)
+                        }
+                        is Row.Connect -> ConnectRow(row, startedAt)
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallRow(call: CapturedCall, startedAt: Long, onClick: () -> Unit) {
+    val host = call.url.substringAfter("://").substringBefore("/")
+    val path = "/" + call.url.substringAfter("://").substringAfter("/", "")
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(call.method, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(end = 8.dp))
+            Text(host, Modifier.weight(1f), maxLines = 1)
+            Text(
+                call.status?.toString() ?: "—",
+                color = when (call.status) {
+                    in 200..299 -> MaterialTheme.colorScheme.primary
+                    null -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.error
+                },
+            )
+        }
+        Text(path, maxLines = 2, style = MaterialTheme.typography.bodyMedium)
+        val meta = listOfNotNull(
+            if (startedAt > 0) clock(call.startedAt - startedAt) else null,
+            call.app,
+            if (call.durationMs > 0) "${call.durationMs} ms" else null,
+            call.error,
+        ).joinToString("  ·  ")
+        if (meta.isNotEmpty()) {
+            Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+        }
+        TextButton(onClick = onClick) { Text("Details") }
+    }
+}
+
+@Composable
+private fun ConnectRow(row: Row.Connect, startedAt: Long) {
+    val connect = row.connect
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Text("${connect.host}:${connect.port}", style = MaterialTheme.typography.bodyLarge)
+        Text(
+            listOfNotNull(
+                if (connect.quic) "HTTP/3" else if (connect.tls) "TLS" else connect.protocol.uppercase(),
+                if (startedAt > 0) clock(connect.startedAt - startedAt) else null,
+                connect.app,
+                "host only",
+                connect.error,
+            ).joinToString("  ·  "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DetailScreen(vm: AuditViewModel, sessionId: String, callId: String, onBack: () -> Unit) {
+    val liveRows by vm.live.rows.collectAsState()
+    val call = liveRows.filterIsInstance<Row.Call>().firstOrNull { it.call.id == callId }?.call
+        ?: remember(sessionId, callId) {
+            vm.store.loadRows(sessionId).filterIsInstance<Row.Call>().firstOrNull { it.call.id == callId }?.call
+        }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(call?.method ?: "Call") },
+                navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
+            )
+        },
+    ) { padding ->
+        if (call == null) {
+            Text("This call is no longer in the audit.", Modifier.padding(padding).padding(16.dp))
+            return@Scaffold
+        }
+        SelectionContainer {
+            LazyColumn(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { Text(call.url, style = MaterialTheme.typography.titleMedium) }
+                item {
+                    Text(
+                        listOfNotNull(call.status?.let { "$it ${call.statusText}" }, call.app, "${call.durationMs} ms", call.error).joinToString("\n"),
+                    )
+                }
+                item { Section("Request headers", headers(call.requestHeaders)) }
+                item { Section("Request body", body(call.requestBody, call.requestTruncated, call.requestHeaders)) }
+                item { Section("Response headers", headers(call.responseHeaders)) }
+                item { Section("Response body", body(call.responseBody, call.responseTruncated, call.responseHeaders)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Section(title: String, body: String) {
+    Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+    Text(body.ifBlank { "—" }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun LabeledSwitch(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+private fun headers(list: List<Pair<String, String>>): String =
+    list.joinToString("\n") { (name, value) -> "$name: $value" }
+
+private fun body(bytes: ByteArray, truncated: Boolean, headerList: List<Pair<String, String>>): String {
+    val shown = Bodies.present(bytes, truncated)
+    val trimmed = shown.trim()
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        val pretty = runCatching { Json.parse(trimmed).render(pretty = true) }.getOrNull()
+        if (pretty != null) return if (truncated) "$pretty\n\nTruncated." else pretty
+    }
+    if (headerList.any { it.first.equals("content-type", true) && it.second.contains("json", true) }) return shown
+    return shown
+}
+
+private fun clock(ms: Long): String {
+    val seconds = (ms / 1000).coerceAtLeast(0)
+    return "%d:%02d".format(seconds / 60, seconds % 60)
+}
+
+private fun label(pm: PackageManager, pkg: String): String = try {
+    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+} catch (_: Exception) {
+    pkg
+}
