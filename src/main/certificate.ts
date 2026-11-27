@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { X509Certificate } from '@peculiar/x509'
 import { generateCACertificate } from 'mockttp'
-import { shellQuote, type Adb } from './adb'
+import type { Adb } from './adb'
 
 export interface CaFiles {
   key: string
@@ -51,8 +51,8 @@ export async function installSystemCa(adb: Adb, ca: CaFiles): Promise<void> {
   writeFileSync(scriptLocal, caScript(ca.androidName))
   await adb.exec(['push', scriptLocal, script])
   // The script mounts over /system and enters other processes' mount namespaces: root only,
-  // via Magisk's su (this is a Play Store image; there is no adb root).
-  const out = await adb.shell(`su -c ${shellQuote(`sh ${script}`)}`, 120_000)
+  // via Magisk's su on the Play Store image, or the adb root shell on a rooted phone.
+  const out = await adb.su(`sh ${script}`, 120_000)
   if (!out.includes('SIDEGLASS_CA_OK')) throw new Error(`CA install failed:\n${out}`)
 }
 

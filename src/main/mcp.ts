@@ -1,0 +1,674 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFile, rm } from 'node:fs/promises'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { join } from 'node:path'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { z } from 'zod'
+import type { Controller } from './controller'
+import { toHar } from './har'
+import { publicExchange, summarize, type Exchange } from './proxy'
+import { recordingName } from './recorder'
+import { loadSettings, saveSettings } from './settings'
+import type { Adb } from './adb'
+
+/** Where an agent's recordings and HAR files go, and the link to fetch them (lab server only). */
+export interface ArtifactStore {
+  save(name: string, write: (path: string) => Promise<void> | void): Promise<{ path: string; url?: string }>
+}
+
+type Text = { type: 'text'; text: string }
+const text = (value: unknown): { content: Text[] } => ({
+  content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
+})
+const fail = (message: string) => ({ content: [{ type: 'text' as const, text: message }], isError: true })
+
+/** Run a tool body; errors come back as tool errors the agent can read, not protocol failures. */
+async function guarded<T>(work: () => Promise<T> | T): Promise<T | ReturnType<typeof fail>> {
+  try {
+    return await work()
+  } catch (error) {
+    return fail((error as Error).message)
+  }
+}
+
+/** Key names agents can press, as Android key codes. */
+const KEYS: Record<string, number> = {
+  BACK: 4,
+  HOME: 3,
+  APP_SWITCH: 187,
+  ENTER: 66,
+  DEL: 67,
+  TAB: 61,
+  POWER: 26,
+  SEARCH: 84,
+  DPAD_UP: 19,
+  DPAD_DOWN: 20,
+  DPAD_LEFT: 21,
+  DPAD_RIGHT: 22,
+  VOLUME_UP: 24,
+  VOLUME_DOWN: 25,
+}
+
+export interface UiNode {
+  text: string
+  desc: string
+  id: string
+  cls: string
+  clickable: boolean
+  bounds: [number, number, number, number]
+}
+
+/** Parse a `uiautomator dump`: only nodes with something to say or something to tap. */
+export function parseUiDump(xml: string): UiNode[] {
+  const nodes: UiNode[] = []
+  const attr = (tag: string, name: string) => {
+    const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag)
+    return m ? m[1].replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : ''
+  }
+  for (const match of xml.matchAll(/<node\b[^>]*>/g)) {
+    const tag = match[0]
+    const b = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/.exec(attr(tag, 'bounds'))
+    if (!b) continue
+    const node: UiNode = {
+      text: attr(tag, 'text'),
+      desc: attr(tag, 'content-desc'),
+      id: attr(tag, 'resource-id'),
+      cls: attr(tag, 'class').replace(/^android\.(widget|view)\./, ''),
+      clickable: attr(tag, 'clickable') === 'true',
+      bounds: [Number(b[1]), Number(b[2]), Number(b[3]), Number(b[4])],
+    }
+    if (node.text || node.desc || node.clickable || node.id) nodes.push(node)
+  }
+  return nodes
+}
+
+const centre = (n: UiNode) => ({ x: Math.round((n.bounds[0] + n.bounds[2]) / 2), y: Math.round((n.bounds[1] + n.bounds[3]) / 2) })
+
+function nodeLine(n: UiNode): string {
+  const { x, y } = centre(n)
+  const label = [n.text && `"${n.text}"`, n.desc && `desc="${n.desc}"`, n.id && `id=${n.id}`].filter(Boolean).join(' ')
+  return `${n.clickable ? '[tap]' : '     '} ${n.cls} ${label} @ ${x},${y}`
+}
+
+/** Shorten a body so one request does not fill an agent's context. */
+function clip(body: string | undefined, max: number): string | undefined {
+  if (body === undefined || body.length <= max) return body
+  return `${body.slice(0, max)}\n… ${body.length - max} more characters (raise max_body to see them)`
+}
+
+/** Everything an agent can do with one Sideglass phone, as MCP tools. */
+export function createMcpServer(controller: Controller, artifacts: ArtifactStore): McpServer {
+  const server = new McpServer(
+    { name: 'sideglass', version: '0.1.0' },
+    {
+      instructions:
+        'Sideglass runs a rooted Android phone whose HTTP(S) traffic is captured. Typical loop: status → start_phone (if needed) → ' +
+        'install/launch an app → ui_tree or screenshot → tap/type → list_requests to see which API calls that caused → get_request for bodies. ' +
+        'Coordinates are screen pixels, as in screenshot and ui_tree. Use it only on apps you build or are allowed to test.',
+    },
+  )
+  const session = () => controller.requireSession()
+  const adb = (): Adb => {
+    const device = session().device
+    if (!device) throw new Error('The phone is not connected yet. Call status, or start_phone.')
+    return device
+  }
+  let size: { width: number; height: number } | null = null
+  const screenSize = async () => (size ??= await adb().screenSize())
+  /** Drive the phone through the same path as the window, so the timeline and request linking work. */
+  const normal = async (x: number, y: number) => {
+    const s = await screenSize()
+    return { x: Math.min(1, Math.max(0, x / s.width)), y: Math.min(1, Math.max(0, y / s.height)) }
+  }
+  const tap = async (x: number, y: number) => {
+    const n = await normal(x, y)
+    const screen = session().screen
+    controller.note('capture', 'tap', `Tap at ${Math.round(x)},${Math.round(y)} (agent)`)
+    if (screen) await screen.tap(n.x, n.y)
+    else await adb().shell(`input tap ${Math.round(x)} ${Math.round(y)}`)
+  }
+  const uiTree = async (): Promise<UiNode[]> => {
+    const out = await adb().shell('uiautomator dump /sdcard/sg-ui.xml >/dev/null 2>&1; cat /sdcard/sg-ui.xml; rm -f /sdcard/sg-ui.xml', 30_000)
+    if (!out.includes('<hierarchy')) throw new Error('The phone did not return its screen layout (a secure or animating screen?). Try screenshot.')
+    return parseUiDump(out)
+  }
+  const settle = (ms = 800) => new Promise((r) => setTimeout(r, ms))
+
+  server.registerTool(
+    'status',
+    { description: 'Phone, setup progress, recording, hooks and capture counts. Call this first.' },
+    () =>
+      guarded(() => {
+        const s = controller.session
+        const settings = loadSettings(controller.settingsFile)
+        return text({
+          slot: controller.slot,
+          phoneChoice: settings.phone ?? null,
+          running: Boolean(s?.device),
+          starting: controller.starting,
+          progress: controller.progress,
+          recentSetupLog: controller.setupLog.slice(-15),
+          requests: s ? s.proxy.exchanges.size : 0,
+          refusedTls: s ? s.proxy.tlsFailures.length : 0,
+          hooks: s?.device ? s.hooksState() : null,
+          recording: s?.recordingState() ?? null,
+          networkExit: controller.upstream.state,
+        })
+      }),
+  )
+
+  server.registerTool(
+    'start_phone',
+    {
+      description:
+        'Start (or restart) the capture phone. The first run downloads and roots an emulator and can take 10+ minutes; ' +
+        'this returns at once, then poll status until progress says Ready.',
+      inputSchema: {
+        phone: z.enum(['virtual', 'usb']).optional().describe('Default: the saved choice, else virtual. usb = any device from list_devices; root is detected'),
+        serial: z.string().optional().describe('adb serial for usb, from list_devices (host:port for a network device)'),
+      },
+    },
+    ({ phone, serial }) =>
+      guarded(() => {
+        const settings = loadSettings(controller.settingsFile)
+        const choice = phone ?? settings.phone ?? 'virtual'
+        const usbSerial = choice === 'virtual' ? undefined : (serial ?? settings.usbSerial)
+        if (settings.phone !== choice || settings.usbSerial !== usbSerial) {
+          saveSettings(controller.settingsFile, { ...settings, phone: choice, usbSerial })
+        }
+        if (controller.starting) return text('Already starting. Poll status.')
+        void controller.start()
+        return text(`Starting the ${choice} phone. Poll status for progress.`)
+      }),
+  )
+
+  server.registerTool(
+    'list_devices',
+    { description: 'Devices this Sideglass machine can reach over adb (USB, network, Redroid), with whether each has root (full capture). For start_phone.' },
+    () => guarded(async () => text(await controller.invoke('usb:phones', []))),
+  )
+
+  server.registerTool(
+    'stop_phone',
+    { description: 'Stop the capture phone and its capture. The next start_phone boots it again.' },
+    () =>
+      guarded(async () => {
+        const current = controller.session
+        controller.session = null
+        await current?.stop(8_000)
+        return text('Stopped.')
+      }),
+  )
+
+  server.registerTool('list_apps', { description: 'Apps installed on the phone (not system apps).' }, () =>
+    guarded(async () => text(await session().packages())),
+  )
+
+  server.registerTool(
+    'install_app',
+    {
+      description:
+        'Install an app. `play` opens a Play Store link or package on the phone and taps Install (the phone must be signed in to Google). ' +
+        '`fdroid` installs a free app from F-Droid by package name.',
+      inputSchema: { source: z.enum(['play', 'fdroid']), target: z.string().describe('Play link or package name, or F-Droid package') },
+    },
+    ({ source, target }) =>
+      guarded(async () => {
+        const pkg = /^[\w.]+$/.test(target) && source === 'play' ? `https://play.google.com/store/apps/details?id=${target}` : target
+        return text(source === 'play' ? await session().installFromPlay(pkg) : await session().installFromStore(target))
+      }),
+  )
+
+  server.registerTool(
+    'search_fdroid',
+    { description: 'Search F-Droid for free apps to install.', inputSchema: { query: z.string() } },
+    ({ query }) => guarded(async () => text(await session().searchStore(query))),
+  )
+
+  server.registerTool(
+    'launch_app',
+    {
+      description: 'Restart an app so its traffic is captured. With unpin, Frida removes certificate pinning first (rooted virtual phone).',
+      inputSchema: { package: z.string(), unpin: z.boolean().optional() },
+    },
+    ({ package: pkg, unpin }) => guarded(async () => text(await session().launch(pkg, { unpin }))),
+  )
+
+  server.registerTool(
+    'set_hooks',
+    {
+      description: 'Turn launch hooks (Frida agent: unpinning, root and emulator hiding) on or off for apps started from now on.',
+      inputSchema: { enabled: z.boolean() },
+    },
+    ({ enabled }) => guarded(() => text(session().setHooksEnabled(enabled))),
+  )
+
+  server.registerTool('screenshot', { description: 'A PNG of the phone screen. Coordinates in other tools are pixels of this image.' }, () =>
+    guarded(async () => {
+      const png = await adb().execBuffer(['exec-out', 'screencap', '-p'], 20_000)
+      if (png.length > 24) size = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }
+      return { content: [{ type: 'image' as const, data: png.toString('base64'), mimeType: 'image/png' }] }
+    }),
+  )
+
+  server.registerTool(
+    'ui_tree',
+    {
+      description:
+        'The elements on screen (text, description, resource id) with their centre point. Cheaper and more exact than a screenshot ' +
+        'for finding what to tap. [tap] marks clickable elements.',
+      inputSchema: { contains: z.string().optional().describe('Only elements whose text, description or id contain this') },
+    },
+    ({ contains }) =>
+      guarded(async () => {
+        let nodes = await uiTree()
+        if (contains) {
+          const q = contains.toLowerCase()
+          nodes = nodes.filter((n) => `${n.text} ${n.desc} ${n.id}`.toLowerCase().includes(q))
+        }
+        return text(nodes.length ? nodes.map(nodeLine).join('\n') : 'No matching elements.')
+      }),
+  )
+
+  server.registerTool(
+    'tap',
+    {
+      description: 'Tap at a point (pixels), or on the first element whose text, description or resource id matches `element`.',
+      inputSchema: { x: z.number().optional(), y: z.number().optional(), element: z.string().optional() },
+    },
+    ({ x, y, element }) =>
+      guarded(async () => {
+        if (element) {
+          const q = element.toLowerCase()
+          const nodes = await uiTree()
+          const exact = nodes.find((n) => [n.text, n.desc, n.id].some((v) => v.toLowerCase() === q))
+          const found = exact ?? nodes.find((n) => `${n.text} ${n.desc} ${n.id}`.toLowerCase().includes(q))
+          if (!found) return fail(`No element matches "${element}". Call ui_tree to see what is on screen.`)
+          const c = centre(found)
+          await tap(c.x, c.y)
+          await settle()
+          return text(`Tapped ${nodeLine(found).trim()}`)
+        }
+        if (x === undefined || y === undefined) return fail('Give x and y, or element.')
+        await tap(x, y)
+        await settle()
+        return text(`Tapped ${Math.round(x)},${Math.round(y)}`)
+      }),
+  )
+
+  server.registerTool(
+    'swipe',
+    {
+      description: 'Swipe from one point to another (pixels). To scroll down a list, swipe upwards.',
+      inputSchema: { x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number(), ms: z.number().optional() },
+    },
+    ({ x1, y1, x2, y2, ms }) =>
+      guarded(async () => {
+        const a = await normal(x1, y1)
+        const b = await normal(x2, y2)
+        controller.note('capture', 'swipe', `Swipe from ${x1},${y1} to ${x2},${y2} (agent)`)
+        const screen = session().screen
+        if (screen) await screen.swipe(a.x, a.y, b.x, b.y, ms ?? 300)
+        else await adb().shell(`input swipe ${x1} ${y1} ${x2} ${y2} ${ms ?? 300}`)
+        await settle()
+        return text('Swiped.')
+      }),
+  )
+
+  server.registerTool(
+    'type_text',
+    { description: 'Type text into the focused field (tap the field first).', inputSchema: { text: z.string().max(2000) } },
+    ({ text: value }) =>
+      guarded(async () => {
+        controller.note('capture', 'text', `Type “${value.slice(0, 80)}” (agent)`)
+        const screen = session().screen
+        if (screen) await screen.text(value)
+        else await adb().shell(`input text '${value.replace(/'/g, `'\\''`).replace(/ /g, '%s')}'`)
+        return text('Typed.')
+      }),
+  )
+
+  server.registerTool(
+    'press_key',
+    { description: `Press a key: ${Object.keys(KEYS).join(', ')}.`, inputSchema: { key: z.enum(Object.keys(KEYS) as [string, ...string[]]) } },
+    ({ key }) =>
+      guarded(async () => {
+        controller.note('capture', 'key', `${key} (agent)`)
+        await adb().shell(`input keyevent ${KEYS[key]}`)
+        await settle()
+        return text(`Pressed ${key}.`)
+      }),
+  )
+
+  server.registerTool(
+    'list_requests',
+    {
+      description:
+        'Captured API calls, newest last. Filter by text in the URL, by app package, method or status. ' +
+        'Use since (ms epoch, e.g. from a previous call) to see only what an action caused.',
+      inputSchema: {
+        contains: z.string().optional(),
+        app: z.string().optional(),
+        method: z.string().optional(),
+        status: z.number().optional(),
+        since: z.number().optional(),
+        hide_google: z.boolean().optional().describe('Hide Google and Android system hosts (default true)'),
+        limit: z.number().optional().describe('Default 50, max 500'),
+      },
+    },
+    (q) =>
+      guarded(() => {
+        const s = session()
+        const google = /(^|\.)(google|googleapis|gstatic|gvt\d|googleusercontent|doubleclick|google-analytics|app-measurement|firebaseinstallations\.googleapis)\.com$|(^|\.)android\.com$/
+        const hideGoogle = q.hide_google ?? true
+        const rows = [...s.proxy.exchanges.values()]
+          .filter((e) => !q.contains || e.url.toLowerCase().includes(q.contains.toLowerCase()))
+          .filter((e) => !q.app || e.app === q.app)
+          .filter((e) => !q.method || e.method === q.method.toUpperCase())
+          .filter((e) => q.status === undefined || e.status === q.status)
+          .filter((e) => q.since === undefined || e.startedAt >= q.since)
+          .filter((e) => !hideGoogle || !google.test(e.host))
+        const limit = Math.min(500, q.limit ?? 50)
+        const shown = rows.slice(-limit).map((e) => {
+          const r = summarize(e)
+          return `${r.id}  ${new Date(r.startedAt).toISOString().slice(11, 23)}  ${r.status ?? r.state}  ${r.method} ${r.url.slice(0, 160)}${
+            r.app ? `  [${r.app}]` : ''
+          }${r.durationMs !== undefined ? `  ${r.durationMs}ms` : ''}`
+        })
+        return text(
+          `${rows.length} matching${rows.length > limit ? `, last ${limit} shown` : ''}. Now: ${Date.now()}\n` +
+            (shown.join('\n') || '(none yet: use the app, then ask again)'),
+        )
+      }),
+  )
+
+  server.registerTool(
+    'get_request',
+    {
+      description: 'One captured call with headers and bodies (JSON pretty-printed where possible).',
+      inputSchema: { id: z.string(), max_body: z.number().optional().describe('Characters per body, default 20000') },
+    },
+    ({ id, max_body }) =>
+      guarded(() => {
+        const found = session().getExchange(id)
+        if (!found) return fail('No such request in this session.')
+        const e = publicExchange(found) as Omit<Exchange, 'requestBytes' | 'responseBytes'>
+        const max = max_body ?? 20_000
+        const pretty = (body?: string) => {
+          if (!body) return body
+          try {
+            return JSON.stringify(JSON.parse(body), null, 2)
+          } catch {
+            return body
+          }
+        }
+        return text({ ...e, requestBody: clip(pretty(e.requestBody), max), responseBody: clip(pretty(e.responseBody), max) })
+      }),
+  )
+
+  server.registerTool(
+    'replay_request',
+    {
+      description: 'Send a captured request again from the Sideglass computer, optionally with a new URL, method or body. The result is captured too.',
+      inputSchema: { id: z.string(), url: z.string().optional(), method: z.string().optional(), body: z.string().optional() },
+    },
+    ({ id, url, method, body }) =>
+      guarded(async () => {
+        const before = Date.now()
+        await session().replay(id, url || method || body !== undefined ? { url, method, body } : undefined)
+        return text(`Replayed. list_requests with since=${before} shows the new row.`)
+      }),
+  )
+
+  server.registerTool(
+    'rules',
+    {
+      description: 'List, add or remove proxy rules: block a URL, or answer it with a mock body. Pattern is a host or host/path prefix.',
+      inputSchema: {
+        action: z.enum(['list', 'block', 'mock', 'remove']),
+        pattern: z.string().optional(),
+        id: z.string().optional().describe('Rule id, for remove'),
+        status: z.number().optional(),
+        body: z.string().optional(),
+        content_type: z.string().optional(),
+      },
+    },
+    (a) =>
+      guarded(() => {
+        const s = session()
+        if (a.action === 'list') return text(s.listRules())
+        if (a.action === 'remove') return a.id ? text(s.removeRule(a.id)) : fail('Give the rule id.')
+        if (!a.pattern) return fail('Give a pattern.')
+        return text(s.addRule({ kind: a.action, pattern: a.pattern, status: a.status, body: a.body, contentType: a.content_type }))
+      }),
+  )
+
+  server.registerTool(
+    'timeline',
+    { description: 'Recent taps, swipes and typing, each with the requests that followed within two seconds.', inputSchema: { limit: z.number().optional() } },
+    ({ limit }) =>
+      guarded(() => {
+        const s = session()
+        const byInput = new Map<string, string[]>()
+        for (const e of s.proxy.exchanges.values()) {
+          if (!e.inputId) continue
+          const list = byInput.get(e.inputId) ?? []
+          list.push(`${e.id} ${e.method} ${e.url.slice(0, 120)}`)
+          byInput.set(e.inputId, list)
+        }
+        const inputs = s.timeline.inputs.slice(-(limit ?? 20))
+        return text(
+          inputs.map((i) => `${new Date(i.at).toISOString().slice(11, 19)} ${i.label}\n${(byInput.get(i.id) ?? []).map((l) => `    ${l}`).join('\n')}`).join('\n') ||
+            'No input yet.',
+        )
+      }),
+  )
+
+  server.registerTool('refused_tls', { description: 'Hosts that refused the Sideglass certificate, which usually means certificate pinning.' }, () =>
+    guarded(() => {
+      const counts = new Map<string, { app?: string; cause: string; n: number }>()
+      for (const f of session().proxy.tlsFailures) {
+        const row = counts.get(f.host) ?? { app: f.app, cause: f.cause, n: 0 }
+        row.n++
+        counts.set(f.host, row)
+      }
+      return text([...counts].map(([host, r]) => ({ host, ...r })))
+    }),
+  )
+
+  server.registerTool(
+    'logcat',
+    {
+      description: 'Recent phone log lines, for one app if given.',
+      inputSchema: { package: z.string().optional(), lines: z.number().optional().describe('Default 200, max 2000') },
+    },
+    ({ package: pkg, lines }) =>
+      guarded(async () => {
+        const n = Math.min(2000, lines ?? 200)
+        const pid = pkg ? await session().pidOf(pkg) : null
+        if (pkg && !pid) return fail(`${pkg} is not running.`)
+        return text(await adb().shell(`logcat -d -t ${n}${pid ? ` --pid=${pid}` : ''}`, 30_000))
+      }),
+  )
+
+  server.registerTool('start_recording', { description: 'Start recording the phone screen to a video.' }, () =>
+    guarded(async () => text(await session().startRecording())),
+  )
+
+  server.registerTool('stop_recording', { description: 'Stop the screen recording and save the video. Returns its path or download link.' }, () =>
+    guarded(async () => {
+      const s = session()
+      const extension = s.recordingState()?.extension ?? 'webm'
+      const file = await s.stopRecording()
+      try {
+        return text(await artifacts.save(recordingName(new Date(), extension), (path) => copyFile(file, path)))
+      } finally {
+        await rm(file, { force: true }).catch(() => undefined)
+      }
+    }),
+  )
+
+  server.registerTool('export_har', { description: 'Save every captured request (and the input timeline) as a HAR file.' }, () =>
+    guarded(async () => {
+      const s = session()
+      const har = JSON.stringify(toHar([...s.proxy.exchanges.values()], s.timeline.inputs), null, 2)
+      return text(await artifacts.save(`capture-${Date.now()}.har`, (path) => writeFileSync(path, har)))
+    }),
+  )
+
+  server.registerTool('clear_capture', { description: 'Forget the captured requests and timeline of this session (saved history stays).' }, () =>
+    guarded(() => {
+      const s = session()
+      s.proxy.clear()
+      s.timeline.clear()
+      return text('Cleared.')
+    }),
+  )
+
+  server.registerTool(
+    'decompile',
+    {
+      description: 'Decompile an installed app with jadx (needs Java on the Sideglass computer). Slow the first time; cached per version.',
+      inputSchema: { package: z.string(), force: z.boolean().optional() },
+    },
+    ({ package: pkg, force }) =>
+      guarded(async () => {
+        const index = await session().decompile(pkg, force)
+        return text({ ...index, files: `${index.files.length} files (search_code / read_code)` })
+      }),
+  )
+
+  server.registerTool(
+    'search_code',
+    {
+      description: 'Search the decompiled code of an app. Well-known libraries are skipped unless include_libraries.',
+      inputSchema: { package: z.string(), query: z.string(), include_libraries: z.boolean().optional(), match_case: z.boolean().optional() },
+    },
+    ({ package: pkg, query, include_libraries, match_case }) =>
+      guarded(async () => {
+        const found = await session().searchCode(pkg, query, { skipLibraries: !include_libraries, matchCase: Boolean(match_case) })
+        return text(
+          `${found.hits.length} hits${found.truncated ? ' (more not shown)' : ''}\n` + found.hits.map((h) => `${h.file}:${h.line}  ${h.text.trim().slice(0, 200)}`).join('\n'),
+        )
+      }),
+  )
+
+  server.registerTool(
+    'read_code',
+    {
+      description: 'Read one decompiled file (path as search_code prints it).',
+      inputSchema: { package: z.string(), file: z.string(), from_line: z.number().optional(), lines: z.number().optional() },
+    },
+    ({ package: pkg, file, from_line, lines }) =>
+      guarded(async () => {
+        const all = (await session().codeFile(pkg, file)).split('\n')
+        const start = Math.max(0, (from_line ?? 1) - 1)
+        const end = Math.min(all.length, start + (lines ?? 400))
+        return text(all.slice(start, end).map((l, i) => `${start + i + 1}\t${l}`).join('\n') + (end < all.length ? `\n… ${all.length - end} more lines` : ''))
+      }),
+  )
+
+  server.registerTool(
+    'read_storage',
+    { description: "An app's databases and shared preferences (rooted phone, or a debuggable app).", inputSchema: { package: z.string() } },
+    ({ package: pkg }) => guarded(async () => text(await session().storage(pkg))),
+  )
+
+  server.registerTool(
+    'send_sms',
+    { description: 'Deliver a test SMS to the phone, from any sender (OTP flows).', inputSchema: { from: z.string(), text: z.string() } },
+    ({ from, text: body }) =>
+      guarded(async () => {
+        await session().sendSms('capture', from, body)
+        return text('Sent.')
+      }),
+  )
+
+  return server
+}
+
+/** Answer one MCP request over Streamable HTTP. Stateless: each POST gets its own server. */
+export async function handleMcpRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  controller: Controller,
+  artifacts: ArtifactStore,
+  parsedBody?: unknown,
+): Promise<void> {
+  if (req.method !== 'POST') {
+    res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST (stateless MCP)' }, id: null }))
+    return
+  }
+  const server = createMcpServer(controller, artifacts)
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+  res.on('close', () => {
+    void transport.close()
+    void server.close()
+  })
+  await server.connect(transport)
+  await transport.handleRequest(req, res, parsedBody)
+}
+
+/** True when the request carries `Authorization: Bearer <token>`. Constant time. */
+export function bearerMatches(req: IncomingMessage, token: string): boolean {
+  const header = req.headers.authorization ?? ''
+  const given = Buffer.from(header.startsWith('Bearer ') ? header.slice(7).trim() : '')
+  const wanted = Buffer.from(token)
+  return given.length === wanted.length && timingSafeEqual(given, wanted)
+}
+
+/** A token kept in a file readable only by this user, made on first use. */
+export function loadOrCreateToken(file: string): string {
+  if (existsSync(file)) {
+    const saved = readFileSync(file, 'utf8').trim()
+    if (saved.length >= 32) return saved
+  }
+  const token = randomBytes(32).toString('base64url')
+  writeFileSync(file, `${token}\n`, { mode: 0o600 })
+  return token
+}
+
+/**
+ * The desktop app's MCP endpoint: http://127.0.0.1:8878/mcp, on this computer only, with a
+ * bearer token from `mcp-token` in the user-data folder.
+ */
+export async function startMcpHttp(
+  controller: Controller,
+  options: { dataDir: string; port?: number; log: (line: string) => void },
+): Promise<() => void> {
+  const port = options.port ?? Number(process.env.SIDEGLASS_MCP_PORT ?? 8878)
+  const tokenFile = join(options.dataDir, 'mcp-token')
+  const token = loadOrCreateToken(tokenFile)
+  const exportDir = join(options.dataDir, 'exports')
+  const artifacts: ArtifactStore = {
+    async save(name, write) {
+      mkdirSync(exportDir, { recursive: true })
+      const path = join(exportDir, name)
+      await write(path)
+      return { path }
+    },
+  }
+  const server = createServer((req, res) => {
+    // Browsers can reach 127.0.0.1 too. A page cannot set Authorization without a preflight we never answer.
+    if (new URL(req.url ?? '/', 'http://x').pathname !== '/mcp') {
+      res.writeHead(404).end()
+      return
+    }
+    if (!bearerMatches(req, token)) {
+      res.writeHead(401, { 'Content-Type': 'text/plain' }).end('Missing or wrong bearer token')
+      return
+    }
+    handleMcpRequest(req, res, controller, artifacts).catch((error: Error) => {
+      if (!res.headersSent) res.writeHead(500).end(error.message)
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, '127.0.0.1', () => resolve())
+  })
+  options.log(`MCP listening on http://127.0.0.1:${port}/mcp (bearer token in ${tokenFile})`)
+  return () => server.close()
+}

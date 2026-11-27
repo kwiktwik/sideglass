@@ -159,6 +159,80 @@ A signed release build reads `SIDEGLASS_AUDIT_KEYSTORE`, `SIDEGLASS_AUDIT_STORE_
 `SIDEGLASS_AUDIT_KEY_PASSWORD` from the environment. Use it on apps you build, or apps you are
 allowed to test.
 
+## Agents (MCP)
+
+The desktop app serves [MCP](https://modelcontextprotocol.io) on this computer only, at
+`http://127.0.0.1:8878/mcp`, with a bearer token kept in `mcp-token` in the Electron user-data
+folder (`~/Library/Application Support/sideglass` on macOS). `SIDEGLASS_MCP=0` turns it off.
+
+```bash
+claude mcp add --transport http sideglass http://127.0.0.1:8878/mcp \
+  --header "Authorization: Bearer $(cat ~/Library/Application\ Support/sideglass/mcp-token)"
+```
+
+An agent can then drive the phone and read what it sent:
+
+| Group | Tools |
+|---|---|
+| Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
+| Apps | `list_apps`, `install_app` (Play link or F-Droid), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks` |
+| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request`, `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture` |
+| Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
+| Code | `decompile`, `search_code`, `read_code`, `read_storage`, `send_sms` |
+
+Taps from an agent go through the same path as the window, so the timeline links them to the
+requests that followed.
+
+## Lab server
+
+The same engine without Electron, for a shared machine: each phone is a browser tab where people
+use the app, watch its API calls and record it, plus an MCP endpoint for agents.
+
+```bash
+pnpm install && pnpm build
+SIDEGLASS_SLOTS=4 pnpm lab     # http://127.0.0.1:8790/
+```
+
+| Setting | Default |
+|---|---|
+| `SIDEGLASS_HOME` | `~/.sideglass-lab` (settings, captures, CA and Magisk files per phone) |
+| `SIDEGLASS_SLOTS` | `2` phones, up to 15 |
+| `SIDEGLASS_TOKEN` | made once and kept in `<home>/lab-token` |
+| `HOST`, `PORT` | `127.0.0.1`, `8790` |
+| `SIDEGLASS_PHONE_<n>` | first-run phone of slot *n*: `virtual`, or `usb:<adb serial>` for any device adb sees, such as `usb:127.0.0.1:5555` for a Redroid container |
+| `SIDEGLASS_AUTOSTART` | `1` starts each configured phone with the server |
+| `SIDEGLASS_HIDE_DEVICES` | adb serials Sideglass never lists or touches, such as a CI phone: `127.0.0.1:5556` |
+
+- **Phones:** `/` lists them. Phone *n* is `/d/n/` in the browser and `/d/n/mcp` for agents. Each
+  has its own AVD (`sideglass_play_api35_s<n>`), emulator port `5590 + 2n`, proxy port `8890 + n`
+  and Frida port, so they run side by side, and next to a desktop Sideglass on the same machine
+  (which keeps phone 0). Several browsers can watch one phone; a tab that opens later joins the
+  running phone instead of restarting it.
+- **Files:** pickers become uploads and saves become downloads (a folder downloads as `.tar.gz`).
+  Uploads and downloads are deleted after a day.
+- **Sign-in:** browsers post the token once at `/login` and keep an `HttpOnly`, `SameSite=Strict`
+  cookie. Agents and phones send `Authorization: Bearer <token>`.
+- **Uploads from phones:** Sideglass Audit can send a capture zip to `POST /api/audits`. The lab
+  lists them on `/` with the video and the HAR.
+- **Devices instead of emulators:** "My phone or another emulator" lists every device adb sees
+  (USB, network, Redroid) and puts rooted ones first. Root is detected on start: `adb root` on a
+  userdebug build such as Redroid, or `su`. A rooted device captures like the virtual phone (system
+  CA, unpinning, launch hooks, per-app tagging); `adb root` is undone on stop. Others capture every
+  host, and HTTPS contents only for apps that trust user certificates. A server with only the
+  distro's `adb` works for these; no Android SDK is downloaded.
+- **Hardware:** the emulator needs hardware virtualisation: Linux x86_64 with KVM (bare metal, or a
+  VM with nested virtualisation) or an Apple Silicon Mac. Plan for about 4 GB of RAM and 2 cores
+  per running phone. The phone video uses WebCodecs, which browsers only allow over HTTPS or on
+  `localhost`. Over plain HTTP the window falls back to screenshots.
+
+### Behind Cloudflare
+
+Keep the lab on `127.0.0.1` and publish it with a Cloudflare Tunnel; it carries the WebSocket and
+the video as is. No Workers or Durable Objects are needed: the lab machine is the server. Put
+Cloudflare Access in front for your team, and give agents and Audit phones an Access service token
+(`CF-Access-Client-Id` and `CF-Access-Client-Secret` headers) on top of the lab token. Examples are in
+[`deploy/lab`](deploy/lab): a systemd unit and a `cloudflared` config.
+
 ## How it works
 
 | Part | Piece |
@@ -176,6 +250,8 @@ allowed to test.
 | Clone app | Binary manifest and resource table rewritten in place; [apktool](https://apktool.org) only when the dex has the names too; SDK `zipalign` and `apksigner` |
 | Decompiler | [jadx](https://github.com/skylot/jadx) 1.5.6 (Apache-2.0), downloaded on first use and checked against its release digest; run with the same Java as Clone app |
 | History | `node:sqlite` |
+| MCP | [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) (MIT), Streamable HTTP, stateless |
+| Lab server | Node `http` and [ws](https://github.com/websockets/ws) (MIT). `src/main/controller.ts` is shared by the desktop window and the lab; the browser gets `window.api` from `src/renderer/src/web-api.ts` |
 
 ## Limits
 

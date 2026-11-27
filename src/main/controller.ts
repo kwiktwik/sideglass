@@ -1,0 +1,539 @@
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { CloneOptions, CodeSearchOptions, ExchangeSummary, KeyEvent, Settings, Upstream } from '../shared'
+import type { ReplayEdit } from './replay'
+import type { ProxyRule } from './rules'
+import { fileNames, parseSaveRequest, renderCalls, saveExtension, saveFilterName, unusedName } from './export-calls'
+import { toHar } from './har'
+import { publicExchange } from './proxy'
+import { appendLog } from './quiet'
+import { Batcher } from './batch'
+import { recordingName } from './recorder'
+import { Session, type Progress } from './session'
+import { loadSettings, saveSettings } from './settings'
+import { settingsWithUpstream, UpstreamRoute } from './upstream'
+import { findAdbOnly } from './sdk'
+import { usbPhones } from './store/usb'
+import {
+  ChangePoller,
+  changeMessage,
+  checkWatcher,
+  createWatch,
+  dashboardUrl,
+  loadWatcherConfig,
+  normalizeWatcherUrl,
+  parseWatchOptions,
+  saveWatcherConfig,
+  type TokenCipher,
+  type WatcherConfig,
+  type WatcherStatus,
+} from './watcher'
+
+export interface OpenFileOptions {
+  title: string
+  filterName: string
+  extensions: string[]
+}
+export interface SaveFileOptions {
+  title: string
+  defaultName: string
+  /** Folder the desktop app suggests, such as Movies for a recording. */
+  defaultDir?: string
+  filterName?: string
+  extensions?: string[]
+}
+export interface SaveFolderOptions {
+  title: string
+  buttonLabel?: string
+  /** Name of the new folder Sideglass creates inside the one picked. */
+  name: string
+}
+
+/**
+ * What differs between the desktop window and the lab server: where files go, how the user
+ * picks them, and how events reach the screen. Everything else lives in the Controller.
+ */
+export interface Host {
+  /** Settings, history, CA, logs. One per phone. */
+  readonly dataDir: string
+  /** Deliver an event to every window or browser showing this phone. */
+  send(channel: string, ...args: unknown[]): void
+  /**
+   * A file to read. The desktop shows a dialog. The server takes `given`, an upload id from the
+   * browser, and never a path the client names. Null when nothing was picked.
+   */
+  openFile(options: OpenFileOptions, given?: unknown): Promise<string | null>
+  /** Files dropped on the phone. The server maps upload ids to its own upload folder. */
+  resolveFiles(given: unknown): string[]
+  /** Choose where to save one file, then `write` it there. Returns where it went (shown to the user). */
+  saveFile(options: SaveFileOptions, write: (path: string) => Promise<void> | void): Promise<string | null>
+  /** Choose a new folder path (not made yet), `write` creates and fills it. Returns where it went. */
+  saveFolder(options: SaveFolderOptions, write: (folder: string) => Promise<void> | void): Promise<string | null>
+  copyText(text: string): void
+  /** Point at a saved file (Finder or Explorer on the desktop). */
+  showItem?(path: string): void
+  notify?(title: string, body: string, onClick?: () => void): void
+  /** Show the API Watcher dashboard. `origin` is the only origin it may navigate to. */
+  openDashboard(url: string, origin: string): Promise<unknown> | unknown
+  readonly tokenCipher: TokenCipher
+}
+
+type Device = 'capture' | 'play'
+type Handler = (...args: any[]) => unknown
+
+/**
+ * One phone and everything the UI can ask of it. The desktop app has one; a lab server has one
+ * per slot. Handlers are named by the IPC channel the window already uses.
+ */
+export class Controller {
+  session: Session | null = null
+  /** Where the phone's traffic exits. Outlives sessions, so a phone change keeps the tunnel. */
+  readonly upstream = new UpstreamRoute()
+  /** Busy apps make hundreds of requests a second. The window gets them in batches, not one by one. */
+  private exchangeBatch: Batcher<ExchangeSummary> | null = null
+  private readonly fingers = new Map<string, { x: number; y: number }>()
+  private readonly lastScroll = new Map<Device, number>()
+  private watcherConfig: WatcherConfig | null | undefined
+  private readonly changePoller: ChangePoller
+  readonly handlers: Record<string, Handler>
+  /** Last setup step and the recent setup log, for agents that ask how the phone is doing. */
+  progress: Progress | null = null
+  /** Every setup step's latest state, so a browser that joins late can draw the setup screen. */
+  readonly progressSteps = new Map<string, Progress>()
+  readonly setupLog: string[] = []
+  /** True while start() runs. */
+  starting = false
+
+  constructor(
+    readonly host: Host,
+    readonly slot = 0,
+  ) {
+    this.changePoller = new ChangePoller(
+      () => this.currentWatcher(),
+      (change) => {
+        // The change belongs to the watcher configured now; a click after the URL changed must
+        // not open the new watcher at an old watch id.
+        const origin = this.currentWatcher()?.url
+        host.notify?.(`Changed: ${change.name}`, changeMessage(change), () => {
+          if (!origin || this.currentWatcher()?.url !== origin) return
+          try {
+            this.openDashboard(change.watchId)
+          } catch {
+            // Watcher settings were removed since.
+          }
+        })
+      },
+    )
+    this.handlers = this.buildHandlers()
+  }
+
+  get settingsFile(): string {
+    return join(this.host.dataDir, 'settings.json')
+  }
+  get logFile(): string {
+    return join(this.host.dataDir, 'sideglass.log')
+  }
+
+  log(line: string): void {
+    appendLog(this.logFile, line)
+  }
+
+  /** Start the network exit and the watcher poller. */
+  init(): void {
+    this.upstream.on('state', (state) => this.host.send('upstream-state', state))
+    this.upstream.on('log', (line) => this.log(line))
+    void this.upstream.apply(loadSettings(this.settingsFile).upstream)
+    this.changePoller.start()
+  }
+
+  async invoke(channel: string, args: unknown[]): Promise<unknown> {
+    const handler = Object.hasOwn(this.handlers, channel) ? this.handlers[channel] : undefined
+    if (!handler) throw new Error(`Unknown call: ${channel}`)
+    return handler(...args)
+  }
+
+  requireSession(): Session {
+    if (!this.session) throw new Error('Session not started')
+    return this.session
+  }
+
+  /** Stop the phone and the exit. 8s bounds recording teardown and the emulator. */
+  async stop(ms = 8_000): Promise<void> {
+    const current = this.session
+    this.session = null
+    await current?.stop(ms).catch(() => undefined)
+    this.upstream.stop()
+    this.changePoller.stop()
+  }
+
+  async start(): Promise<void> {
+    const { host } = this
+    const send = host.send.bind(host)
+    // A leftover session (for example its phone died under it) must not swallow the click.
+    if (this.session) {
+      const stale = this.session
+      this.session = null
+      await stale.stop().catch(() => undefined)
+    }
+    const settings = loadSettings(this.settingsFile)
+    if (!settings.phone) return
+    const current = new Session(join(host.dataDir, 'data'), settings, { slot: this.slot })
+    this.session = current
+    this.progress = null
+    this.progressSteps.clear()
+    this.setupLog.length = 0
+    current.on('progress', (p: Progress) => {
+      this.progress = p
+      this.progressSteps.set(p.step, p)
+      send('progress', p)
+    })
+    current.on('setup-log', (l: string) => {
+      this.setupLog.push(l)
+      if (this.setupLog.length > 200) this.setupLog.shift()
+      send('setup-log', l)
+      this.log(l)
+    })
+    current.on('frame', (png: Buffer) => send('frame', 'capture', new Uint8Array(png)))
+    current.on('play-frame', (png: Buffer) => send('frame', 'play', new Uint8Array(png)))
+    current.on('video', (packet) => send('video', 'capture', packet))
+    current.on('play-video', (packet) => send('video', 'play', packet))
+    current.on('screen-mode', (mode) => send('screen-mode', 'capture', mode))
+    current.on('play-screen-mode', (mode) => send('screen-mode', 'play', mode))
+    current.on('store-log', (l) => send('store-log', l))
+    current.on('play-stage', (st) => send('play-stage', st))
+    current.on('logcat', (lines) => send('logcat', lines))
+    current.on('hooks-log', (l) => send('hooks-log', l))
+    current.on('hooks-state', (s) => send('hooks-state', s))
+    current.on('app-refusal', (r) => send('app-refusal', r))
+    current.on('code-progress', (p) => send('code-progress', p))
+    this.exchangeBatch?.discard()
+    const batch = new Batcher<ExchangeSummary>((items) => send('exchanges', items))
+    this.exchangeBatch = batch
+    current.proxy.on('exchange', (e: ExchangeSummary) => batch.push(e))
+    current.proxy.on('tls-failure', (f) => send('tls-failure', f))
+    current.proxy.upstream = () => this.upstream.proxyUrl()
+    this.starting = true
+    try {
+      await current.start()
+    } catch (error) {
+      this.setupLog.push(`Setup stopped: ${(error as Error).message}`)
+      send('setup-log', `Setup stopped: ${(error as Error).message}`)
+      // A settings change may already have replaced this session. Don't drop the new one.
+      if (this.session === current) this.session = null
+      await current.stop().catch(() => undefined)
+    } finally {
+      this.starting = false
+    }
+  }
+
+  private screenOf(_device: Device) {
+    return this.requireSession().screen
+  }
+
+  private point(device: Device, x: number, y: number): string {
+    const size = this.screenOf(device)?.frames.size ?? { width: 1080, height: 2400 }
+    return `${Math.round(x * size.width)},${Math.round(y * size.height)}`
+  }
+
+  /** Record one thing the user did on the phone. Returns an id the window can attach a thumbnail to. */
+  note(device: Device, kind: 'tap' | 'swipe' | 'scroll' | 'key' | 'text', label: string): string | null {
+    if (!this.session) return null
+    const input = this.session.timeline.add({ device, kind, label })
+    this.host.send('input', input)
+    return input.id
+  }
+
+  // API Watcher: a separate Cloudflare Worker that re-sends a request on an interval and diffs the responses.
+  private get watcherFile(): string {
+    return join(this.host.dataDir, 'watcher.json')
+  }
+  currentWatcher(): WatcherConfig | null {
+    if (this.watcherConfig === undefined) this.watcherConfig = loadWatcherConfig(this.watcherFile, this.host.tokenCipher)
+    return this.watcherConfig
+  }
+  private requireWatcher(): WatcherConfig {
+    const config = this.currentWatcher()
+    if (!config) throw new Error('Set up the watcher first: its URL and token')
+    return config
+  }
+  private watcherStatus(): WatcherStatus {
+    const config = this.currentWatcher()
+    return { url: config?.url ?? '', hasToken: Boolean(config?.token), encrypted: this.host.tokenCipher.available() }
+  }
+  private openDashboard(watchId?: string): unknown {
+    const config = this.requireWatcher()
+    return this.host.openDashboard(dashboardUrl(config, watchId), new URL(config.url).origin)
+  }
+
+  /** Stop the recording and hand the video to the host to save. */
+  async saveRecording(): Promise<{ path: string } | null> {
+    const current = this.requireSession()
+    const extension = current.recordingState()?.extension ?? 'webm'
+    const file = await current.stopRecording()
+    try {
+      const saved = await this.host.saveFile(
+        {
+          title: 'Save the screen recording',
+          defaultName: recordingName(new Date(), extension),
+          defaultDir: 'videos',
+          filterName: extension === 'webm' ? 'WebM video' : 'MP4 video',
+          extensions: [extension],
+        },
+        // copy, not rename: the temporary folder may be on another disk.
+        (target) => copyFile(file, target),
+      )
+      if (!saved) return null
+      this.host.showItem?.(saved)
+      return { path: saved }
+    } finally {
+      await rm(file, { force: true }).catch(() => undefined)
+    }
+  }
+
+  /** Every request of this session as HAR, written through the host. */
+  exportHar(): Promise<string | null> {
+    const s = this.requireSession()
+    return this.host.saveFile({ title: 'Export HAR', defaultName: `capture-${Date.now()}.har`, filterName: 'HAR', extensions: ['har'] }, (path) =>
+      writeFileSync(path, JSON.stringify(toHar([...s.proxy.exchanges.values()], s.timeline.inputs), null, 2)),
+    )
+  }
+
+  private buildHandlers(): Record<string, Handler> {
+    const host = this.host
+    const req = () => this.requireSession()
+    return {
+      'session:start': () => this.start(),
+      'settings:get': () => loadSettings(this.settingsFile),
+      // Saving stops the current session; the window then starts a new one with the new choice.
+      'settings:save': async (settings: Settings) => {
+        const previous = this.session
+        this.session = null
+        await previous?.stop().catch(() => undefined)
+        // The phone choice screens do not carry the network exit; keep the saved one.
+        const { upstream: kept } = loadSettings(this.settingsFile)
+        return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept })
+      },
+      'upstream:state': () => this.upstream.state,
+      'upstream:set': async (next: Upstream) => {
+        const saved = loadSettings(this.settingsFile)
+        const update = settingsWithUpstream(saved, next)
+        // Keep the previous exit when the form cannot be used. Saving it would fail closed after restart.
+        if ('error' in update) return { saved: false, state: { state: 'error' as const, message: update.error } }
+        saveSettings(this.settingsFile, update.settings)
+        await this.upstream.apply(next)
+        return { saved: true, state: this.upstream.state }
+      },
+      'upstream:check': async () => {
+        await this.upstream.check()
+        return this.upstream.state
+      },
+      'cert:open-settings': () => req().openCertificateSettings(),
+      'exchange:get': (id: string) => {
+        const exchange = req().getExchange(id)
+        return exchange ? publicExchange(exchange) : null
+      },
+      'capture:clear': () => {
+        const current = req()
+        this.exchangeBatch?.discard()
+        current.proxy.clear()
+        current.timeline.clear()
+      },
+      'screen:tap': (device: Device, x: number, y: number) => {
+        const id = this.note(device, 'tap', `Tap at ${this.point(device, x, y)}`)
+        void this.screenOf(device)?.tap(x, y)
+        return id
+      },
+      'screen:swipe': (device: Device, x1: number, y1: number, x2: number, y2: number, ms: number) => {
+        const id = this.note(device, 'swipe', `Swipe from ${this.point(device, x1, y1)} to ${this.point(device, x2, y2)}`)
+        void this.screenOf(device)?.swipe(x1, y1, x2, y2, ms)
+        return id
+      },
+      'screen:key': (device: Device, code: 'BACK' | 'HOME' | 'APP_SWITCH' | 'POWER') => {
+        const id = this.note(device, 'key', code === 'APP_SWITCH' ? 'Recent apps' : code[0] + code.slice(1).toLowerCase())
+        void this.screenOf(device)?.key(code)
+        return id
+      },
+      'screen:text': (device: Device, value: string) => {
+        const id = this.note(device, 'text', `Type “${String(value).slice(0, 80)}”`)
+        void this.screenOf(device)?.text(value)
+        return id
+      },
+      'screen:touch': (device: Device, action: 'down' | 'move' | 'up' | 'cancel', pointerId: number, x: number, y: number) => {
+        const key = `${device}:${pointerId}`
+        if (action === 'down') this.fingers.set(key, { x, y })
+        if (action === 'cancel') this.fingers.delete(key)
+        let id: string | null = null
+        if (action === 'up') {
+          const start = this.fingers.get(key)
+          this.fingers.delete(key)
+          // A right-click, or an up whose down was lost, must not steal the next two seconds of requests.
+          if (start) {
+            const moved = Math.hypot(x - start.x, y - start.y) >= 0.02
+            id = this.note(
+              device,
+              moved ? 'swipe' : 'tap',
+              moved
+                ? `Swipe from ${this.point(device, start.x, start.y)} to ${this.point(device, x, y)}`
+                : `Tap at ${this.point(device, x, y)}`,
+            )
+          }
+        }
+        void this.screenOf(device)?.touch(action, pointerId, x, y)
+        return id
+      },
+      'screen:scroll': (device: Device, x: number, y: number, dx: number, dy: number) => {
+        const now = Date.now()
+        const id = now - (this.lastScroll.get(device) ?? 0) > 400 ? this.note(device, 'scroll', `Scroll at ${this.point(device, x, y)}`) : null
+        if (id) this.lastScroll.set(device, now)
+        void this.screenOf(device)?.scroll(x, y, dx, dy)
+        return id
+      },
+      'screen:keyevent': (device: Device, event: KeyEvent) => {
+        const id =
+          event.action === 'down' && !event.repeat ? this.note(device, 'key', event.key.length === 1 ? `Key “${event.key}”` : event.code) : null
+        void this.screenOf(device)?.keyEvent(event)
+        return id
+      },
+      'input:shot': (id: string, shot: string) => {
+        if (typeof shot !== 'string' || shot.length > 200_000) return
+        const input = req().timeline.shot(id, shot)
+        if (input) host.send('input', input)
+      },
+      'screen:refresh': (device: Device) => this.screenOf(device)?.refresh(),
+      'screen:frames': (device: Device) => this.screenOf(device)?.useFrames(),
+      'screen:state': () => ({ capture: req().screen?.mode ?? 'frames', play: req().screen?.mode ?? 'frames' }),
+      'apk:install': (given: unknown) => req().installApk(host.resolveFiles(given)),
+      'store:featured': () => req().featuredApps(),
+      'store:search': (q: string) => req().searchStore(q),
+      'store:install': (pkg: string) => req().installFromStore(pkg),
+      'play:install': (link: string) => req().installFromPlay(link),
+      'play:cancel': () => req().cancelPlay(),
+      // Also used before any session exists (first-run choice, settings), so it only needs the SDK.
+      'usb:phones': () => {
+        const sdk = findAdbOnly()
+        return sdk && existsSync(sdk.adb) ? usbPhones(sdk.adb) : []
+      },
+      'usb:apps': (serial: string) => req().usbApps(serial),
+      'usb:install': (serial: string, pkg: string) => req().installFromUsb(serial, pkg),
+      'apps:list': () => req().packages(),
+      'app:clone': (options: CloneOptions) => req().cloneApp(options),
+      'app:launch': (pkg: string, options?: { unpin?: boolean }) => req().launch(pkg, options),
+      'hooks:set': (enabled: boolean) => req().setHooksEnabled(Boolean(enabled)),
+      'hooks:state': () => req().hooksState(),
+      'clipboard:write': (text: string) => {
+        if (typeof text !== 'string' || text.length > 1_000_000) throw new Error('Nothing to copy')
+        host.copyText(text)
+      },
+      'request:replay': (id: string, edit?: ReplayEdit) => req().replay(id, edit),
+      'rule:list': () => req().listRules(),
+      'rule:add': (rule: Omit<ProxyRule, 'id'>) => req().addRule(rule),
+      'rule:remove': (id: string) => req().removeRule(id),
+      'proto:load': async (given?: unknown) => {
+        const file = await host.openFile({ title: 'Load a .proto file', filterName: 'Protocol buffer', extensions: ['proto'] }, given)
+        return file ? req().loadProto(file) : []
+      },
+      'proto:decode': (id: string, side: 'request' | 'response', typeName: string) => req().decodeSchema(id, side, typeName),
+      'history:list': () => req().sessions(),
+      'history:search': (query: string) => req().searchSessions(query),
+      'history:load': (id: string) => req().loadSession(id),
+      'har:open': async (given?: unknown) => {
+        const file = await host.openFile({ title: 'Open a HAR file', filterName: 'HAR', extensions: ['har'] }, given)
+        return file ? req().openHarText(readFileSync(file, 'utf8')) : null
+      },
+      'storage:list': (pkg: string) => req().storage(pkg),
+      'code:decompile': (pkg: string, force?: boolean) => req().decompile(pkg, force),
+      'code:cancel': (pkg: string) => req().cancelDecompile(pkg),
+      'code:index': (pkg: string) => req().codeIndex(pkg),
+      'code:file': (pkg: string, file: string) => req().codeFile(pkg, String(file)),
+      'code:search': (pkg: string, query: string, options?: CodeSearchOptions) =>
+        req().searchCode(pkg, String(query), { skipLibraries: Boolean(options?.skipLibraries), matchCase: Boolean(options?.matchCase) }),
+      'code:export': async (pkg: string) => {
+        const current = req()
+        let count = 0
+        const path = await host.saveFolder(
+          { title: `Export the decompiled code of ${pkg}`, buttonLabel: 'Export here', name: current.codeExportName(pkg) },
+          async (folder) => {
+            count = await current.exportCode(pkg, folder)
+          },
+        )
+        if (!path) return null
+        host.showItem?.(path)
+        return { path, count }
+      },
+      'record:state': () => this.session?.recordingState() ?? null,
+      'record:start': () => req().startRecording(),
+      'record:stop': () => this.saveRecording(),
+      'sms:send': (device: Device, from: string, text: string) => req().sendSms(device, from, text),
+      'har:export': () => this.exportHar(),
+      'calls:save': async (ids: unknown, format: unknown, layout: unknown) => {
+        const request = parseSaveRequest(ids, format, layout)
+        const current = req()
+        // Bodies stay in the main process. The window only says which rows it is showing.
+        const exchanges = request.ids.flatMap((id) => {
+          const found = current.getExchange(id)
+          return found ? [found] : []
+        })
+        if (exchanges.length === 0) throw new Error('Those requests are no longer in this session')
+        // Older live requests drop out of the session. Say how many, so a short file is not a surprise.
+        const missing = request.ids.length - exchanges.length
+        if (request.layout === 'each') {
+          const names = fileNames(exchanges, request.format)
+          const path = await host.saveFolder(
+            { title: `Save ${exchanges.length} files, one request each`, buttonLabel: 'Save here', name: `sideglass-${exchanges.length}` },
+            (folder) => {
+              mkdirSync(folder)
+              try {
+                exchanges.forEach((exchange, index) => writeFileSync(join(folder, names[index]), renderCalls([exchange], request.format)))
+              } catch (error) {
+                // The folder is new, so removing it leaves nothing half written behind.
+                rmSync(folder, { recursive: true, force: true })
+                throw error
+              }
+            },
+          )
+          return path ? { path, count: exchanges.length, missing } : null
+        }
+        const path = await host.saveFile(
+          {
+            title: `Save ${exchanges.length} requests`,
+            defaultName: `sideglass-${exchanges.length}.${saveExtension(request.format)}`,
+            filterName: saveFilterName(request.format),
+            extensions: [saveExtension(request.format)],
+          },
+          (target) => writeFileSync(target, renderCalls(exchanges, request.format)),
+        )
+        return path ? { path, count: exchanges.length, missing } : null
+      },
+      'watcher:status': () => this.watcherStatus(),
+      'watcher:configure': async (url: unknown, token: unknown) => {
+        if (typeof url !== 'string') throw new Error('Missing watcher URL')
+        const given = typeof token === 'string' ? token.trim() : ''
+        const nextUrl = normalizeWatcherUrl(url)
+        const saved = this.currentWatcher()
+        // An empty token field keeps the saved one, so the window never has to hold it. Only for the
+        // same watcher: the saved token must never be sent to a URL it was not saved for.
+        const kept = saved && saved.url === nextUrl ? saved.token : ''
+        const next: WatcherConfig = { url: nextUrl, token: given || kept }
+        if (!next.token) throw new Error(saved && saved.url !== nextUrl ? 'Paste the token for this watcher URL' : 'Paste the watcher token')
+        await checkWatcher(next)
+        saveWatcherConfig(this.watcherFile, host.tokenCipher, next)
+        this.watcherConfig = next
+        this.changePoller.reset()
+        return this.watcherStatus()
+      },
+      'watcher:watch': async (id: unknown, options: unknown) => {
+        if (typeof id !== 'string') throw new Error('Pick a request')
+        const exchange = req().getExchange(id)
+        if (!exchange) throw new Error('That request is no longer in this session')
+        return createWatch(this.requireWatcher(), exchange, parseWatchOptions(options))
+      },
+      'watcher:open': (watchId?: unknown) => this.openDashboard(typeof watchId === 'string' ? watchId : undefined),
+    }
+  }
+}
+
+/** A path for a new folder inside `dir` that does not clash with anything already there. Not created. */
+export function unusedFolderIn(dir: string, name: string): string {
+  return join(dir, unusedName(name, (candidate) => existsSync(join(dir, candidate))))
+}

@@ -16,8 +16,8 @@ const OPTIONS: { id: PhoneMode; title: string; points: string[] }[] = [
     id: 'usb',
     title: 'My phone or another emulator',
     points: [
-      'Use your own Android phone (USB debugging on), or an emulator already running on this computer. No root needed.',
-      'Shows every host an app talks to. HTTPS contents only for apps that trust user certificates (Chrome, your own debug builds).',
+      'Any device adb can see: your phone over USB or the network, Redroid, or another emulator.',
+      'With root (Redroid, a userdebug build, Magisk) it captures fully. Without root: every host an app talks to, HTTPS contents only for apps that trust user certificates.',
       'Google Play, licence checks and your SIM work as normal.',
     ],
   },
@@ -76,7 +76,7 @@ export function PhoneChoice({
               <option value="">Any connected phone</option>
               {phones.map((p) => (
                 <option key={p.serial} value={p.serial}>
-                  {p.model} ({p.emulator ? 'emulator, ' : ''}{p.serial})
+                  {p.model} ({p.emulator ? 'emulator, ' : ''}{p.serial}){p.root ? ' · root, full capture' : ''}
                 </option>
               ))}
             </select>

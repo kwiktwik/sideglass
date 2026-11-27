@@ -15,7 +15,8 @@ export default defineConfig({
           '@yume-chan/stream-extra',
         ],
       },
-      rollupOptions: { input: { index: resolve(__dirname, 'src/main/index.ts') } },
+      // server: the lab server (no Electron), run with `pnpm lab`.
+      rollupOptions: { input: { index: resolve(__dirname, 'src/main/index.ts'), server: resolve(__dirname, 'src/server/index.ts') } },
     },
   },
   preload: {

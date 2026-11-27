@@ -62,12 +62,17 @@ export class Adb {
     throw new Error(`${this.serial} did not finish booting in ${timeoutMs / 1000}s`)
   }
 
+  /** True once `adb root` is known to be in effect. Then commands need no su. */
+  private rootShell: boolean | undefined
+
   /**
-   * Run a command as root through Magisk's su (the capture phone is a Play Store image,
-   * where `adb root` does not exist). The command is passed to su as one string; quote
-   * nested quotes with shellQuote().
+   * Run a command as root. With `adb root` (Redroid, userdebug builds) the shell already is root.
+   * Otherwise through Magisk's su (the capture phone is a Play Store image, where `adb root` does
+   * not exist). The command is passed to su as one string; quote nested quotes with shellQuote().
    */
   async su(command: string, timeoutMs?: number): Promise<string> {
+    this.rootShell ??= (await this.shell('id -u', 10_000).catch(() => '')).trim() === '0'
+    if (this.rootShell) return this.shell(command, timeoutMs)
     return this.shell(`su -c ${shellQuote(command)}`, timeoutMs)
   }
 

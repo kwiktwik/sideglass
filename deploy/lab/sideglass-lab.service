@@ -1,0 +1,32 @@
+# systemd unit for the Sideglass lab server. Copy to /etc/systemd/system/, adjust User and paths,
+# then: systemctl daemon-reload && systemctl enable --now sideglass-lab
+#
+# The user needs /dev/kvm (usually: usermod -aG kvm sideglass) and the Android SDK
+# (ANDROID_HOME, or Sideglass downloads one into ~/.sideglass/android-sdk on first run).
+[Unit]
+Description=Sideglass lab server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sideglass
+WorkingDirectory=/opt/sideglass
+Environment=SIDEGLASS_HOME=/var/lib/sideglass-lab
+Environment=SIDEGLASS_SLOTS=4
+# Use existing devices instead of emulators, for example one Redroid container (root is detected):
+# Environment=SIDEGLASS_SLOTS=1
+# Environment=SIDEGLASS_PHONE_1=usb:127.0.0.1:5555
+# Environment=SIDEGLASS_AUTOSTART=1
+# Environment=SIDEGLASS_HIDE_DEVICES=127.0.0.1:5556
+Environment=HOST=127.0.0.1
+Environment=PORT=8790
+# Keep the token out of this file: put SIDEGLASS_TOKEN=... in /etc/sideglass-lab.env (mode 600).
+EnvironmentFile=-/etc/sideglass-lab.env
+ExecStart=/usr/bin/node out/main/server.js
+# Phones need time to shut down cleanly (frida-server, proxy routing, recordings).
+TimeoutStopSec=60
+KillSignal=SIGTERM
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

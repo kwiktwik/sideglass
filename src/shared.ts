@@ -28,10 +28,14 @@ export interface SaveResult {
 }
 export type Device = 'capture' | 'play'
 /** Which phone Sideglass captures: its own rooted emulator, or the user's phone over USB. */
+/**
+ * virtual: Sideglass's own emulator. usb: any device adb can see (USB, network, Redroid, another
+ * emulator). A device with root (adb root or su) is detected on start and gets full capture.
+ */
 export type PhoneMode = 'virtual' | 'usb'
 export interface Settings {
   phone?: PhoneMode
-  /** For USB mode: the phone to use when more than one is connected. */
+  /** For USB mode: the adb serial to use (host:port for a network phone, connected on start). */
   usbSerial?: string
   /** Where the phone's traffic leaves this computer. Missing means direct. */
   upstream?: Upstream

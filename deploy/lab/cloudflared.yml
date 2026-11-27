@@ -1,0 +1,14 @@
+# Cloudflare Tunnel for the lab: `cloudflared tunnel create sideglass-lab`, then
+# `cloudflared tunnel route dns sideglass-lab lab.example.com`, and run with this file.
+# Protect the hostname with a Cloudflare Access application (your team's emails, plus a
+# service token for agents and Sideglass Audit phones).
+tunnel: sideglass-lab
+credentials-file: /etc/cloudflared/sideglass-lab.json
+
+ingress:
+  - hostname: lab.example.com
+    service: http://127.0.0.1:8790
+    originRequest:
+      # Phone video and long setup calls share one WebSocket; keep it open.
+      keepAliveTimeout: 10m
+  - service: http_status:404

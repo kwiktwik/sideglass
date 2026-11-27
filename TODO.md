@@ -12,7 +12,8 @@ phone. Sideglass runs its own rooted Android emulator, makes it trust a local CA
 traffic through a capture proxy, and shows requests on the left and the phone on the right.
 The user never sets anything up.
 
-Use it on apps you build or are allowed to test. Keep it local only, with no cloud capture.
+Use it on apps you build or are allowed to test. Captures stay on machines you run: this computer, or a
+self-hosted lab server (`pnpm lab`). No capture goes to a third-party cloud service.
 
 ## 2. State of the code
 
