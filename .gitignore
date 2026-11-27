@@ -2,6 +2,12 @@ node_modules/
 out/
 dist/
 release/
+android/.gradle/
+android/build/
+android/app/build/
+android/core/build/
+android/local.properties
+android/.idea/
 scripts/frida-agent.bundle.js
 .smoke-data/
 *.log
