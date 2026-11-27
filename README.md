@@ -133,10 +133,11 @@ that certificate as a system CA for the audit and remove it when you stop. Pinne
 still do not show a body. Captures stay on the phone. Export writes a zip with the video and a
 HAR file.
 
-Upload to lab sends that same zip to your own Sideglass lab server. Set it up once under Lab
+Upload to lab sends the same zip contents to your own Sideglass lab server. Set it up once under Lab
 server on the home screen: the lab URL, its token, and, if the lab sits behind Cloudflare Access,
 an Access client ID and secret (a service token). The URL must be `https://`. Plain `http://` is
-allowed only for testing: `localhost` (with `adb reverse`) or `10.0.2.2` from an emulator. Then open a saved audit and tap Upload
+allowed only for testing: `localhost` or `127.0.0.1` (with `adb reverse`), or `10.0.2.2` when the app runs on an
+emulator (a phone refuses it, since there it is an ordinary LAN address). Then open a saved audit and tap Upload
 to lab. When it is done, the audit shows the lab link. The settings stay in the app's private
 storage on the phone.
 

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.os.Build
 import app.sideglass.audit.core.CapturedCall
 import app.sideglass.audit.core.CapturedConnect
+import app.sideglass.audit.core.Lab
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -16,6 +17,7 @@ class AuditApp : Application() {
     override fun onCreate() {
         super.onCreate()
         store = SessionStore(filesDir.resolve("sessions"))
+        Lab.emulator = isEmulator()
         if (Build.VERSION.SDK_INT >= 26) {
             val channel = NotificationChannel(CHANNEL, "Audit", NotificationManager.IMPORTANCE_DEFAULT)
             channel.description = "Shows while an audit is recording"
@@ -108,3 +110,8 @@ sealed class Row {
         override val at: Long get() = connect.startedAt
     }
 }
+
+/** Plain HTTP to 10.0.2.2 reaches the host computer only on an emulator. On a phone it is a LAN address. */
+private fun isEmulator(): Boolean =
+    Build.HARDWARE == "goldfish" || Build.HARDWARE == "ranchu" ||
+        Build.FINGERPRINT.startsWith("generic") || Build.FINGERPRINT.startsWith("google/sdk_gphone")

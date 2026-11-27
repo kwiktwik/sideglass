@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import app.sideglass.audit.core.CertificateAuthority
 import app.sideglass.audit.core.Lab
 import app.sideglass.audit.core.LabServer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,7 +52,10 @@ class AuditViewModel(app: Application) : AndroidViewModel(app) {
     var upload by mutableStateOf<UploadState?>(null)
         private set
 
-    /** Export and Upload both write the same audit.zip, so only one runs at a time. */
+    /**
+     * One zip at a time. Export shares audit.zip and Upload sends upload.zip, so an upload never
+     * truncates the file the share sheet is still reading.
+     */
     val zipping: Boolean get() = exporting || upload?.done == false
 
     init {
@@ -96,8 +100,8 @@ class AuditViewModel(app: Application) : AndroidViewModel(app) {
         return null
     }
 
-    /** The audit's zip, as Export shares it. Reads every body and the video, so it runs on the IO pool. */
-    suspend fun zip(id: String): File = withContext(Dispatchers.IO) { store.zip(id) }
+    /** The audit's zip. Reads every body and the video, so it runs on the IO pool. */
+    suspend fun zip(id: String, name: String = "audit.zip"): File = withContext(Dispatchers.IO) { store.zip(id, name) }
 
     fun uploadToLab(id: String) {
         if (zipping) return
@@ -109,7 +113,7 @@ class AuditViewModel(app: Application) : AndroidViewModel(app) {
         upload = UploadState(id)
         viewModelScope.launch {
             val result = runCatching {
-                val file = zip(id)
+                val file = zip(id, "upload.zip")
                 withContext(Dispatchers.IO) {
                     var shown = -1
                     Lab.upload(server, file, "audit-$id.zip") { sent, total ->
@@ -121,6 +125,8 @@ class AuditViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            // A cancelled upload (the screen went away) records nothing: the lab may already have it.
+            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             // Runs after any progress posted from the IO thread, so the final state wins.
             main.post {
                 upload = result.fold(

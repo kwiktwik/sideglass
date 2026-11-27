@@ -30,8 +30,14 @@ object Lab {
     private const val ERROR_LIMIT = 300
 
     /**
+     * True only on an Android emulator. The app sets it at start from `Build`; this module cannot read it.
+     * On a phone, 10.0.2.2 is an ordinary address in 10.0.0.0/8, so plain HTTP to it is refused.
+     */
+    @Volatile var emulator: Boolean = false
+
+    /**
      * The lab URL as it is saved: trimmed, without a trailing slash. HTTPS, or HTTP for this phone
-     * itself (localhost, through `adb reverse`) or an emulator's host (10.0.2.2). Throws with a message to show.
+     * itself (localhost, through `adb reverse`) or, on an emulator only, its computer (10.0.2.2). Throws with a message to show.
      */
     fun normalize(raw: String): String {
         val text = raw.trim().trimEnd('/')
@@ -44,7 +50,13 @@ object Lab {
         }
         if (scheme != "https" && scheme != "http") throw IllegalArgumentException("The lab URL must start with https://.")
         if (scheme == "http" && !local(host)) {
-            throw IllegalArgumentException("Use https://. Plain http:// works only for localhost (adb reverse) and 10.0.2.2 (an emulator's computer).")
+            throw IllegalArgumentException(
+                if (host == EMULATOR_HOST) {
+                    "Use https://. Plain http:// to 10.0.2.2 works only on an emulator. On a phone, use adb reverse and http://127.0.0.1."
+                } else {
+                    "Use https://. Plain http:// works only for localhost (adb reverse) and, on an emulator, 10.0.2.2."
+                },
+            )
         }
         if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
             throw IllegalArgumentException("Leave out the user name, query and # part of the lab URL.")
@@ -52,12 +64,17 @@ object Lab {
         return text
     }
 
+    private const val EMULATOR_HOST = "10.0.2.2"
+
     /**
      * Hosts where plain HTTP never leaves this phone or its computer. Must match the cleartext
      * domains in res/xml/network_security_config.xml. A LAN address would send the token in clear.
+     * 10.0.2.2 counts only when [emulator] is set: the config cannot tell an emulator from a phone.
      */
-    fun local(host: String): Boolean =
-        host.lowercase().removePrefix("[").removeSuffix("]") in setOf("localhost", "127.0.0.1", "::1", "10.0.2.2")
+    fun local(host: String): Boolean {
+        val name = host.lowercase()
+        return name == "localhost" || name == "127.0.0.1" || (name == EMULATOR_HOST && emulator)
+    }
 
     /** A problem with the saved settings, or null when an upload can go. */
     fun problem(server: LabServer): String? {
@@ -81,7 +98,7 @@ object Lab {
         }
     }
 
-    /** Reads `{"id": "...", "url": "/audits/<id>/"}` and joins the url to the lab URL. */
+    /** Reads `{"id": "...", "url": "/audits/<id>/"}` and resolves the url against the lab URL. */
     fun parseResponse(base: String, body: String): LabUpload {
         val json = runCatching { Json.parse(body) as Json.Obj }.getOrNull()
             ?: throw LabException("The lab answered with something other than JSON.")
@@ -91,9 +108,30 @@ object Lab {
         return LabUpload(id, link(base, path))
     }
 
+    /**
+     * Where the lab's [path] points. `/audits/a1/` replaces the lab URL's path, `audits/a1/` is
+     * added to it. A full URL is kept only when it is on the lab's own scheme, host and port.
+     */
     fun link(base: String, path: String): String {
-        if (path.startsWith("https://") || path.startsWith("http://")) return path
-        return normalize(base) + if (path.startsWith("/")) path else "/$path"
+        val lab = URI(normalize(base))
+        val target = runCatching { URI(path.trim()) }.getOrNull()
+            ?: throw LabException("The lab gave a link that is not a URL.")
+        if (target.scheme != null || target.rawAuthority != null) {
+            val same = target.scheme?.lowercase() == lab.scheme.lowercase() &&
+                target.host?.lowercase() == lab.host.lowercase() &&
+                port(target) == port(lab)
+            if (!same) throw LabException("The lab linked to another site (${target.host ?: target}).")
+            return target.toString()
+        }
+        val origin = "${lab.scheme}://${lab.rawAuthority}"
+        val raw = target.toString()
+        return if (raw.startsWith("/")) origin + raw else origin + lab.rawPath.orEmpty().trimEnd('/') + "/" + raw
+    }
+
+    private fun port(uri: URI): Int = when {
+        uri.port != -1 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        else -> 80
     }
 
     /** The message for a non-2xx answer. The lab sends plain text. A Cloudflare page is HTML. */

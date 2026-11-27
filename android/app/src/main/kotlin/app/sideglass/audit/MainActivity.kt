@@ -15,6 +15,7 @@ import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import app.sideglass.audit.ui.AuditAppScreen
 import app.sideglass.audit.ui.AuditTheme
@@ -114,6 +115,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val zip = runCatching { vm.zip(id) }
             vm.exporting = false
+            zip.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             zip.onFailure { vm.live.error.value = "Export failed. ${it.message}" }
             val file = zip.getOrNull() ?: return@launch
             val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)

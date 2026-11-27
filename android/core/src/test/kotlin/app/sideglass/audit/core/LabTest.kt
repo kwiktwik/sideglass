@@ -17,7 +17,6 @@ class LabTest {
         assertEquals("https://lab.example.com", Lab.normalize("  https://lab.example.com/ "))
         assertEquals("https://lab.example.com/team", Lab.normalize("https://lab.example.com/team//"))
         assertEquals("http://localhost:7070", Lab.normalize("http://localhost:7070"))
-        assertEquals("http://10.0.2.2:7070", Lab.normalize("http://10.0.2.2:7070"))
         for (bad in listOf(
             "",
             "lab.example.com",
@@ -29,6 +28,8 @@ class LabTest {
             "http://172.32.0.1",
             "http://192.169.0.1",
             "http://10.0.0.1.example.com",
+            "http://10.0.2.2:7070",
+            "http://[::1]:7070",
             "https://user:pw@lab.example.com",
             "https://lab.example.com/?x=1",
         )) {
@@ -36,10 +37,28 @@ class LabTest {
         }
     }
 
+    @Test fun emulatorHostOnlyOnAnEmulator() {
+        assertFalse(Lab.emulator)
+        val phone = assertThrows(IllegalArgumentException::class.java) { Lab.normalize("http://10.0.2.2:7070") }
+        assertTrue(phone.message!!.contains("emulator"))
+        assertTrue(Lab.problem(LabServer("http://10.0.2.2:7070", "tok"))!!.contains("emulator"))
+        assertFalse(Lab.local("10.0.2.2"))
+        Lab.emulator = true
+        try {
+            assertEquals("http://10.0.2.2:7070", Lab.normalize("http://10.0.2.2:7070"))
+            assertTrue(Lab.local("10.0.2.2"))
+            assertFalse(Lab.local("10.0.2.3"))
+        } finally {
+            Lab.emulator = false
+        }
+    }
+
     @Test fun localHosts() {
         assertTrue(Lab.local("127.0.0.1"))
-        assertTrue(Lab.local("[::1]"))
-        assertTrue(Lab.local("10.0.2.2"))
+        assertTrue(Lab.local("LOCALHOST"))
+        // Not in network_security_config.xml, so refused here rather than failing at upload.
+        assertFalse(Lab.local("[::1]"))
+        assertFalse(Lab.local("10.0.2.2"))
         assertFalse(Lab.local("172.16.0.1"))
         assertFalse(Lab.local("192.168.1.2"))
         assertFalse(Lab.local("10.0.0.1"))
@@ -70,6 +89,18 @@ class LabTest {
         val upload = Lab.parseResponse("https://lab.example.com/", """{"id":"a1","url":"/audits/a1/"}""")
         assertEquals(LabUpload("a1", "https://lab.example.com/audits/a1/"), upload)
         assertEquals("https://lab.example.com/team/audits/a1/", Lab.link("https://lab.example.com/team", "audits/a1/"))
+        // A root-absolute path replaces the lab URL's path.
+        assertEquals("https://lab.example.com/audits/a1/", Lab.link("https://lab.example.com/team", "/audits/a1/"))
+        assertEquals(
+            LabUpload("a1", "https://lab.example.com/audits/a1/"),
+            Lab.parseResponse("https://lab.example.com/team/", """{"id":"a1","url":"/audits/a1/"}"""),
+        )
+        assertEquals("http://127.0.0.1:7070/audits/a1/", Lab.link("http://127.0.0.1:7070", "/audits/a1/"))
+        // A full URL is kept only on the lab itself.
+        assertEquals("https://LAB.example.com:443/audits/a1/", Lab.link("https://lab.example.com/team", "https://LAB.example.com:443/audits/a1/"))
+        for (other in listOf("https://evil.example.com/audits/a1/", "http://lab.example.com/audits/a1/", "https://lab.example.com:8443/a", "//evil.example.com/a")) {
+            assertThrows(other, LabException::class.java) { Lab.link("https://lab.example.com", other) }
+        }
         assertThrows(LabException::class.java) { Lab.parseResponse("https://lab.example.com", "<html>") }
         assertThrows(LabException::class.java) { Lab.parseResponse("https://lab.example.com", """{"id":"a1"}""") }
     }

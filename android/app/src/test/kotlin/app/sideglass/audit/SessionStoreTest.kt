@@ -1,7 +1,9 @@
 package app.sideglass.audit
 
 import app.sideglass.audit.core.CapturedConnect
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -35,6 +37,18 @@ class SessionStoreTest {
         store.finish("s2", 5000, video = false)
         assertEquals(emptyList<String>(), store.unfinished().map { it.id })
         assertEquals(1234L, store.meta("s2")?.startedAt)
+    }
+
+    @Test fun uploadZipDoesNotTouchTheExportedOne() {
+        val store = SessionStore(tmp.newFolder("sessions"))
+        store.create("s3", false, 100)
+        store.append("s3", connect("a", 200, "api.test").toJson())
+        val shared = store.zip("s3")
+        val before = shared.readBytes()
+        store.append("s3", connect("b", 300, "more.test").toJson())
+        val upload = store.zip("s3", "upload.zip")
+        assertNotEquals(shared, upload)
+        assertArrayEquals(before, shared.readBytes())
     }
 
     @Test fun liveListReplacesByKey() {
