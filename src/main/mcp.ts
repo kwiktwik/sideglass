@@ -127,6 +127,40 @@ function clip(body: string | undefined, max: number): string | undefined {
   return `${body.slice(0, max)}\n… ${body.length - max} more characters (raise max_body to see them)`
 }
 
+/**
+ * Tools that change the phone or what it runs. While an agent holds the phone (claim_phone), these
+ * fail for everyone else. Reads stay open to all.
+ */
+export const CHANGES_PHONE = new Set([
+  'start_phone',
+  'stop_phone',
+  'install_app',
+  'install_apk',
+  'install_from_device',
+  'clone_app',
+  'launch_app',
+  'set_hooks',
+  'tap',
+  'swipe',
+  'type_text',
+  'press_key',
+  'send_sms',
+  'set_network_exit',
+  'clear_capture',
+  'rules',
+])
+
+/** Test drivers someone else runs on the phone (Appium, Maestro, monkey, instrumentation), from `ps -A -o ARGS`. */
+export function otherDrivers(ps: string): string[] {
+  return ps
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => /uiautomator|monkey|\binstrument\b|appium|maestro/i.test(line))
+    // Sideglass's own ui_tree runs `uiautomator dump`; the mirror is scrcpy.
+    .filter((line) => !/uiautomator dump|scrcpy|\bgrep\b/.test(line))
+    .map((line) => line.slice(0, 200))
+}
+
 /** One line per captured call, as list_requests and the history tools print them. */
 function requestLine(r: ExchangeSummary): string {
   return `${r.id}  ${new Date(r.startedAt).toISOString().slice(11, 23)}  ${r.status ?? r.state}  ${r.method} ${r.url.slice(0, 160)}${
@@ -171,13 +205,28 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     { name: 'sideglass', version: '0.1.0' },
     {
       instructions:
-        'Sideglass runs a rooted Android phone whose HTTP(S) traffic is captured. Typical loop: status → start_phone (if needed) → ' +
+        'Sideglass runs a rooted Android phone whose HTTP(S) traffic is captured. Typical loop: status → claim_phone (on a shared phone) → start_phone (if needed) → ' +
         'set_network_exit (if the app must see another country) → ' +
         'install/launch an app → ui_tree or screenshot → tap/type → list_requests to see which API calls that caused → get_request for bodies. ' +
-        'Coordinates are screen pixels, as in screenshot and ui_tree. Use it only on apps you build or are allowed to test.',
+        'Coordinates are screen pixels, as in screenshot and ui_tree. release_phone when done. Use it only on apps you build or are allowed to test.',
     },
   )
   const session = () => controller.requireSession()
+  // Tools in CHANGES_PHONE get an `owner` argument and refuse to run for anyone but the holder.
+  const register = server.registerTool.bind(server)
+  server.registerTool = ((name: string, config: { inputSchema?: Record<string, z.ZodType> }, callback: (...args: any[]) => any) => {
+    if (!CHANGES_PHONE.has(name)) return register(name, config, callback)
+    const owner = z.string().optional().describe('Your name as in claim_phone. Only needed while the phone is claimed (or send header X-Sideglass-Owner)')
+    return register(name, { ...config, inputSchema: { ...config.inputSchema, owner } }, ((args: { owner?: string }, extra: { requestInfo?: { headers?: Record<string, unknown> } }) => {
+      const header = extra?.requestInfo?.headers?.['x-sideglass-owner']
+      try {
+        controller.lease.check(args?.owner ?? (typeof header === 'string' ? header : undefined))
+      } catch (error) {
+        return fail((error as Error).message)
+      }
+      return config.inputSchema ? callback(args, extra) : callback(extra)
+    }) as never)
+  }) as typeof server.registerTool
   const adb = (): Adb => {
     const device = session().device
     if (!device) throw new Error('The phone is not connected yet. Call status, or start_phone.')
@@ -208,10 +257,15 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     'status',
     { description: 'Phone, setup progress, recording, hooks and capture counts. Call this first.' },
     () =>
-      guarded(() => {
+      guarded(async () => {
         const s = controller.session
         const settings = controller.settings()
+        const lease = controller.lease.current()
+        const ps = s?.device ? await s.device.shell('ps -A -o ARGS', 5_000).catch(() => '') : ''
         return text({
+          heldBy: lease?.heldBy ?? null,
+          expiresAt: lease ? new Date(lease.expiresAt).toISOString() : null,
+          otherInput: otherDrivers(ps),
           slot: controller.slot,
           phoneChoice: settings.phone ?? null,
           virtualPhone: virtualPhoneUnsupported() ?? 'available',
@@ -225,6 +279,39 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           recording: s?.recordingState() ?? null,
           networkExit: controller.upstream.state,
         })
+      }),
+  )
+
+  server.registerTool(
+    'claim_phone',
+    {
+      description:
+        'Claim the phone so no other agent can tap, type, install or restart it while you work (reads stay open). ' +
+        'Pass the same owner to those tools (or send header X-Sideglass-Owner). Calling again renews; each of your actions renews it too. ' +
+        'Fails, naming the holder, when another agent has it.',
+      inputSchema: {
+        owner: z.string().max(120).describe('A name other agents will see, e.g. "KWIK-1017 Kora walkthrough"'),
+        ttl_s: z.number().optional().describe('How long the claim lasts without any action, seconds. Default 900, max 14400'),
+      },
+    },
+    ({ owner, ttl_s }) =>
+      guarded(() => {
+        const held = controller.lease.claim(owner, ttl_s ?? 900)
+        return text({ heldBy: held.heldBy, expiresAt: new Date(held.expiresAt).toISOString() })
+      }),
+  )
+
+  server.registerTool(
+    'release_phone',
+    {
+      description: 'Release your claim on the phone. force releases another holder (only when they are gone).',
+      inputSchema: { owner: z.string().optional(), force: z.boolean().optional() },
+    },
+    ({ owner, force }, extra) =>
+      guarded(() => {
+        const header = extra?.requestInfo?.headers?.['x-sideglass-owner']
+        const released = controller.lease.release(owner ?? (typeof header === 'string' ? header : undefined), force)
+        return text(released ? 'Released.' : 'The phone was not claimed.')
       }),
   )
 

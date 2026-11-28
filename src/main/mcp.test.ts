@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +9,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { Controller } from './controller'
 import { History } from './history'
-import { createMcpServer, existingFiles, upstreamFromTool, type ArtifactStore } from './mcp'
+import { CHANGES_PHONE, createMcpServer, handleMcpRequest, existingFiles, otherDrivers, upstreamFromTool, type ArtifactStore } from './mcp'
+import { PhoneLease } from './lease'
 import { keepBytes, type Exchange } from './proxy'
 import { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
@@ -43,6 +46,7 @@ function withSession(session: Record<string, unknown>, extra: Record<string, unk
     settings: () => ({}),
     note: () => null,
     upstream: { state: { state: 'off' } },
+    lease: new PhoneLease(),
     ...extra,
   }
 }
@@ -210,4 +214,108 @@ test('watch_request passes the interval in the form the watcher checks', async (
   const { call } = await connect(controller)
   await call('watch_request', { id: 'r1', name: 'feed', every: 5, unit: 'min', ignore_keys: ['ts'] })
   assert.deepEqual(calls[0], ['watcher:watch', 'r1', { name: 'feed', every: { value: 5, unit: 'min' }, ignoreKeys: ['ts'] }])
+})
+
+test('a phone lease blocks other owners, renews on use and expires', () => {
+  let now = 0
+  const lease = new PhoneLease(() => now)
+  lease.check(undefined)
+  lease.claim('agent-a', 60)
+  assert.throws(() => lease.check('agent-b'), /claimed by "agent-a"/)
+  assert.throws(() => lease.check(undefined), /claimed by "agent-a"/)
+  assert.throws(() => lease.claim('agent-b', 60), /claimed by "agent-a"/)
+  now = 50_000
+  lease.check('agent-a')
+  now = 100_000
+  assert.equal(lease.current()?.heldBy, 'agent-a')
+  now = 111_000
+  assert.equal(lease.current(), null)
+  lease.claim('agent-b', 60)
+  assert.throws(() => lease.release('agent-a'), /Only they can release/)
+  assert.equal(lease.release('agent-a', true), true)
+  assert.equal(lease.release('agent-b'), false)
+  assert.throws(() => lease.claim('  ', 60), /Give owner/)
+})
+
+/** A phone that records the adb shell commands it was sent. */
+function fakePhone(shellOut: (cmd: string) => string = () => '') {
+  const commands: string[] = []
+  const device = {
+    screenSize: async () => ({ width: 1000, height: 2000 }),
+    shell: async (cmd: string) => (commands.push(cmd), shellOut(cmd)),
+  }
+  return { commands, session: { device, proxy: { exchanges: new Map(), tlsFailures: [] }, hooksState: () => null, recordingState: () => null } }
+}
+
+test('while claimed, input from others fails naming the holder, reads still work', async () => {
+  const phone = fakePhone()
+  const lease = new PhoneLease()
+  const controller = withSession(phone.session, { lease, slot: 1, starting: false, progress: null, setupLog: [] })
+  const { client, call } = await connect(controller)
+
+  assert.equal((await call('tap', { x: 10, y: 10 })).isError, false, 'an unclaimed phone works as before')
+  assert.equal(JSON.parse((await call('claim_phone', { owner: 'kora-run', ttl_s: 600 })).text).heldBy, 'kora-run')
+
+  const blocked = await call('tap', { x: 10, y: 10, owner: 'other' })
+  assert.equal(blocked.isError, true)
+  assert.match(blocked.text, /claimed by "kora-run"/)
+  assert.equal((await call('stop_phone')).isError, true)
+  assert.equal((await call('tap', { x: 10, y: 10, owner: 'kora-run' })).isError, false)
+  assert.equal(phone.commands.filter((c) => c.startsWith('input tap')).length, 2)
+  assert.equal((await call('list_requests', { hide_google: false })).isError, false)
+
+  const status = JSON.parse((await call('status')).text)
+  assert.equal(status.heldBy, 'kora-run')
+  assert.ok(status.expiresAt)
+
+  assert.equal((await call('release_phone', { owner: 'other' })).isError, true)
+  assert.equal((await call('release_phone', { owner: 'kora-run' })).text, 'Released.')
+  assert.equal((await call('tap', { x: 10, y: 10, owner: 'other' })).isError, false)
+
+  const tools = (await client.listTools()).tools
+  for (const name of CHANGES_PHONE) {
+    const tool = tools.find((t) => t.name === name)
+    assert.ok(tool, `${name} is a tool`)
+    assert.ok((tool.inputSchema.properties as Record<string, unknown>).owner, `${name} takes owner`)
+  }
+  assert.equal((tools.find((t) => t.name === 'get_request')!.inputSchema.properties as Record<string, unknown>).owner, undefined)
+})
+
+test('status lists test drivers someone else runs on the phone', () => {
+  const ps = [
+    'ARGS',
+    'app_process / com.genymobile.scrcpy.Server 3.1',
+    'uiautomator dump /sdcard/sg-ui.xml',
+    'app_process /system/bin com.android.commands.monkey.Monkey -p com.x 500',
+    'am instrument -w io.appium.uiautomator2.server.test/androidx.test.runner.AndroidJUnitRunner',
+    'grep uiautomator',
+  ].join('\n')
+  const found = otherDrivers(ps)
+  assert.equal(found.length, 2)
+  assert.match(found[0], /monkey/)
+  assert.match(found[1], /appium/)
+})
+
+test('over HTTP, the X-Sideglass-Owner header stands in for the owner argument', async () => {
+  const phone = fakePhone()
+  const controller = withSession(phone.session)
+  const store = { save: async () => ({ path: '' }), localFiles: (g: string[]) => g }
+  const http = createServer((req, res) => void handleMcpRequest(req, res, controller as unknown as Controller, store))
+  await new Promise<void>((r) => http.listen(0, '127.0.0.1', r))
+  const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/`
+  const callOver = async (owner: string | null, name: string, args: Record<string, unknown>) => {
+    const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+    if (owner) headers['x-sideglass-owner'] = owner
+    const body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }
+    const reply = (await (await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) })).json()) as { result: { isError?: boolean; content: { text: string }[] } }
+    return reply.result
+  }
+  try {
+    await callOver('agent-a', 'claim_phone', { owner: 'agent-a' })
+    assert.equal((await callOver('agent-b', 'tap', { x: 1, y: 1 })).isError, true)
+    assert.equal((await callOver('agent-a', 'tap', { x: 1, y: 1 })).isError ?? false, false)
+    assert.equal((await callOver('agent-a', 'release_phone', {})).content[0].text, 'Released.')
+  } finally {
+    http.close()
+  }
 })

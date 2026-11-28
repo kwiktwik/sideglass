@@ -174,7 +174,7 @@ An agent can then drive the phone and read what it sent:
 
 | Group | Tools |
 |---|---|
-| Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
+| Phone | `status`, `claim_phone`, `release_phone`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
 | Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
@@ -182,6 +182,15 @@ An agent can then drive the phone and read what it sent:
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
 | API Watcher | `watcher_status`, `watcher_configure`, `watch_request` |
+
+On a shared phone, an agent calls `claim_phone {owner, ttl_s}` first. Until it calls
+`release_phone` or the claim runs out (each of its actions renews it), tools that change the phone
+(input, installs and launches, hooks, start and stop, rules, network exit) fail for anyone else with
+the holder's name, and `status` shows `heldBy` and `expiresAt`. The holder passes the same `owner`
+to those tools, or sends an `X-Sideglass-Owner` header from its MCP config. Reads stay open, and an
+unclaimed phone works as before. The claim binds agents only: a person in the browser can still
+use the phone. `status` also lists `otherInput`: test drivers such as Appium, Maestro, monkey or an
+instrumentation running on the phone outside Sideglass.
 
 Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the
 lab server, upload each file first and pass the id it returns, or a path under a folder listed in
