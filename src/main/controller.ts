@@ -13,6 +13,7 @@ import { recordingName } from './recorder'
 import { Session, type Progress } from './session'
 import { loadSettings, saveSettings } from './settings'
 import { settingsWithUpstream, UpstreamRoute } from './upstream'
+import { PhoneLease } from './lease'
 import { findAdbOnly } from './sdk'
 import { usbPhones } from './store/usb'
 import { virtualPhoneUnsupported } from './emulator'
@@ -91,6 +92,8 @@ export class Controller {
   session: Session | null = null
   /** Where the phone's traffic exits. Outlives sessions, so a phone change keeps the tunnel. */
   readonly upstream = new UpstreamRoute()
+  /** Which agent may drive the phone right now (claim_phone). Outlives sessions, like the phone slot. */
+  readonly lease = new PhoneLease()
   /** Busy apps make hundreds of requests a second. The window gets them in batches, not one by one. */
   private exchangeBatch: Batcher<ExchangeSummary> | null = null
   private readonly fingers = new Map<string, { x: number; y: number }>()
