@@ -402,3 +402,57 @@ test('long_press, open_url, app_control and push_file send the right adb command
   assert.equal((await call('push_file', { path: 'items.csv' })).text, 'Pushed to /sdcard/Download/items.csv.')
   assert.deepEqual(pushed[0], ['push', '/uploads/items.csv', '/sdcard/Download/items.csv'])
 })
+
+test('decoding the protobuf response keeps a JSON request body as captured', async () => {
+  const found = exchange('j', {
+    method: 'POST',
+    requestBody: '{"sku":"12"}',
+    contentType: 'application/x-protobuf',
+    responseBytes: Buffer.from([0x0a, 0x02, 0x68, 0x69]),
+  })
+  const { call } = await connect(withSession({ schema: new ProtoSchema(), getExchange: () => found }))
+  const decoded = JSON.parse((await call('get_request', { id: 'j', decode: 'proto' })).text)
+  assert.equal(decoded.requestBody, '{"sku":"12"}')
+  assert.equal(decoded.responseBody, '1: "hi"')
+})
+
+test('a .proto may import files next to it, nothing else, and the error shows no file contents', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'sg-secret-'))
+  writeFileSync(join(outside, 'secret.txt'), 'TOPSECRETVALUE\n')
+  const dir = mkdtempSync(join(tmpdir(), 'sg-proto-'))
+  writeFileSync(join(dir, 'common.proto'), 'syntax = "proto3"; package shop; message Money { int64 paise = 1; }')
+  writeFileSync(join(dir, 'api.proto'), 'syntax = "proto3"; package shop; import "common.proto"; message Item { Money price = 1; }')
+  assert.deepEqual(new ProtoSchema().loadFile(join(dir, 'api.proto')).sort(), ['shop.Item', 'shop.Money'])
+
+  for (const target of [join(outside, 'secret.txt'), `../${outside.split('/').pop()}/secret.txt`]) {
+    writeFileSync(join(dir, 'evil.proto'), `syntax = "proto3"; import "${target}"; message A {}`)
+    assert.throws(
+      () => new ProtoSchema().loadFile(join(dir, 'evil.proto')),
+      (error: Error) => /same folder/.test(error.message) && !error.message.includes('TOPSECRET'),
+    )
+  }
+  symlinkSync(join(outside, 'secret.txt'), join(dir, 'link.proto'))
+  writeFileSync(join(dir, 'evil.proto'), 'syntax = "proto3"; import "link.proto"; message A {}')
+  assert.throws(
+    () => new ProtoSchema().loadFile(join(dir, 'evil.proto')),
+    (error: Error) => /same folder/.test(error.message) && !error.message.includes('TOPSECRET'),
+  )
+})
+
+test('set_network_exit is an error when the saved exit does not come up', async () => {
+  const upstream = { state: { state: 'off' } as UpstreamState }
+  const controller = withSession(
+    {},
+    {
+      upstream,
+      invoke: async () => {
+        upstream.state = { state: 'error', message: 'Connection refused: is SSH running on it? Retrying in 5 s.' }
+        return { saved: true, state: upstream.state }
+      },
+    },
+  )
+  const { call } = await connect(controller)
+  const result = await call('set_network_exit', { kind: 'ssh', target: 'pi@down-box' })
+  assert.equal(result.isError, true)
+  assert.match(result.text, /Saved, but the exit is error: Connection refused/)
+})
