@@ -233,8 +233,14 @@ test('a phone lease blocks other owners, renews on use and expires', () => {
   assert.equal(lease.current(), null)
   lease.claim('agent-b', 60)
   assert.throws(() => lease.release('agent-a'), /Only they can release/)
-  assert.equal(lease.release('agent-a', true), true)
+  assert.equal(lease.current()?.heldBy, 'agent-b', 'a non-holder cannot clear a live claim')
+  assert.equal(lease.release('agent-b'), true)
   assert.equal(lease.release('agent-b'), false)
+  lease.claim('agent-c', 1)
+  now += 9_000
+  assert.equal(lease.current()?.heldBy, 'agent-c', 'a ttl under 10 s is raised to 10 s')
+  now += 2_000
+  assert.equal(lease.current(), null)
   assert.throws(() => lease.claim('  ', 60), /Give owner/)
 })
 

@@ -317,7 +317,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         'Fails, naming the holder, when another agent has it.',
       inputSchema: {
         owner: z.string().max(120).describe('A name other agents will see, e.g. "KWIK-1017 Kora walkthrough"'),
-        ttl_s: z.number().optional().describe('How long the claim lasts without any action, seconds. Default 900, max 14400'),
+        ttl_s: z.number().optional().describe('How long the claim lasts without any action, seconds. Default 900, min 10, max 14400'),
       },
     },
     ({ owner, ttl_s }) =>
@@ -330,13 +330,13 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   server.registerTool(
     'release_phone',
     {
-      description: 'Release your claim on the phone. force releases another holder (only when they are gone).',
-      inputSchema: { owner: z.string().optional(), force: z.boolean().optional() },
+      description: 'Release your claim on the phone. Only the holder can; a claim whose holder is gone ends by itself after its ttl_s.',
+      inputSchema: { owner: z.string().optional() },
     },
-    ({ owner, force }, extra) =>
+    ({ owner }, extra) =>
       guarded(() => {
         const header = extra?.requestInfo?.headers?.['x-sideglass-owner']
-        const released = controller.lease.release(owner ?? (typeof header === 'string' ? header : undefined), force)
+        const released = controller.lease.release(owner ?? (typeof header === 'string' ? header : undefined))
         return text(released ? 'Released.' : 'The phone was not claimed.')
       }),
   )
