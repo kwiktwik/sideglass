@@ -245,7 +245,7 @@ function fakePhone(shellOut: (cmd: string) => string = () => '') {
     screenSize: async () => ({ width: 1000, height: 2000 }),
     shell: async (cmd: string) => (commands.push(cmd), shellOut(cmd)),
   }
-  return { commands, session: { device, proxy: { exchanges: new Map(), tlsFailures: [] }, hooksState: () => null, recordingState: () => null } }
+  return { commands, session: { device, proxy: { exchanges: new Map(), tlsFailures: [] }, hooksState: () => null, hookProblem: async () => null, recordingState: () => null } }
 }
 
 test('while claimed, input from others fails naming the holder, reads still work', async () => {
@@ -401,4 +401,23 @@ test('long_press, open_url, app_control and push_file send the right adb command
 
   assert.equal((await call('push_file', { path: 'items.csv' })).text, 'Pushed to /sdcard/Download/items.csv.')
   assert.deepEqual(pushed[0], ['push', '/uploads/items.csv', '/sdcard/Download/items.csv'])
+})
+
+test('status shows hooks.problem, and set_hooks off runs the repair and says what it did', async () => {
+  const phone = fakePhone()
+  let released = false
+  const session = {
+    ...phone.session,
+    hooksState: () => ({ enabled: true, ready: true, starting: false, message: '' }),
+    hookProblem: async () => (released ? null : 'Frozen: zygote64 (pid 612, tracing stop, traced by .sgsys).'),
+    releaseHooks: async () => ((released = true), { problem: 'Frozen: zygote64', did: ['Killed frida-server (.sgsys)'], after: null }),
+    setHooksEnabled: (on: boolean) => ({ enabled: on }),
+  }
+  const { call } = await connect(withSession(session, { slot: 1, starting: false, progress: null, setupLog: [] }))
+  assert.match(JSON.parse((await call('status')).text).hooks.problem, /zygote64/)
+  const off = JSON.parse((await call('set_hooks', { enabled: false })).text)
+  assert.deepEqual(off.did, ['Killed frida-server (.sgsys)'])
+  assert.equal(off.after, null)
+  assert.equal(JSON.parse((await call('status')).text).hooks.problem, null)
+  assert.deepEqual(JSON.parse((await call('set_hooks', { enabled: true })).text), { enabled: true })
 })
