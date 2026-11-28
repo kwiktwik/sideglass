@@ -157,9 +157,15 @@ function exitReport(state: UpstreamState, configured: Upstream | undefined) {
   }
 }
 
-/** Decode a kept body as protobuf: with a loaded type, else field numbers only. */
-function protoBody(schema: ProtoSchema, bytes: Buffer | undefined, contentType: string, typeName?: string): string {
-  if (!bytes) return '(not kept as bytes: only protobuf, gRPC and binary bodies up to 256 KB are)'
+/**
+ * Decode a kept body as protobuf: with a loaded type, else field numbers only. A body that was not
+ * kept as bytes (JSON, form, text) stays as captured.
+ */
+function protoBody(schema: ProtoSchema, bytes: Buffer | undefined, contentType: string, captured: string | undefined, typeName?: string): string | undefined {
+  if (!bytes) {
+    if (captured && !captured.startsWith('<binary')) return captured
+    return '(not kept as bytes: only protobuf, gRPC and binary bodies up to 256 KB are)'
+  }
   if (typeName) return schema.decode(bytes, contentType, typeName)
   const grpc = contentType.toLowerCase().includes('grpc')
   return presentBody(bytes, grpc ? contentType : 'application/x-protobuf').text ?? '(empty)'
@@ -488,8 +494,8 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           const typed = (body: 'request' | 'response') => (which === 'both' || which === body ? message_type : undefined)
           return text({
             ...e,
-            requestBody: clip(protoBody(s.schema, found.requestBytes, requestType, typed('request')), max),
-            responseBody: clip(protoBody(s.schema, found.responseBytes, found.contentType ?? '', typed('response')), max),
+            requestBody: clip(protoBody(s.schema, found.requestBytes, requestType, e.requestBody, typed('request')), max),
+            responseBody: clip(protoBody(s.schema, found.responseBytes, found.contentType ?? '', e.responseBody, typed('response')), max),
           })
         }
         return text({ ...e, requestBody: clip(pretty(e.requestBody), max), responseBody: clip(pretty(e.responseBody), max) })
@@ -704,7 +710,13 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           return st.state === 'off' || st.state === 'error' || (st.state === 'up' && st.exit)
         }
         while (!settled() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250))
-        return text(exitReport(controller.upstream.state, controller.settings().upstream))
+        const report = exitReport(controller.upstream.state, controller.settings().upstream)
+        // Saved but not working (the tunnel is down or still connecting): an error, so callers that
+        // only check the error flag notice. Traffic fails closed meanwhile.
+        if (report.state !== (kind === 'off' ? 'off' : 'up')) {
+          return fail(`Saved, but the exit is ${report.state}${report.message ? `: ${report.message}` : ''}. Captured traffic fails until it is up.\n${JSON.stringify(report, null, 2)}`)
+        }
+        return text(report)
       }),
   )
 

@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
+import { dirname, sep } from 'node:path'
 import protobuf from 'protobufjs'
 import { grpcFrames } from './protobody'
 
@@ -11,8 +12,25 @@ export class ProtoSchema {
     return this.names
   }
 
+  /**
+   * Imports resolve only to files in the .proto's own folder (links followed first). An agent on
+   * the lab names an allowed file; its imports must not reach anything else on the machine, and
+   * a parse error would echo the start of whatever file was read.
+   */
   loadFile(file: string): string[] {
-    this.root = protobuf.loadSync(file)
+    const dir = realpathSync(dirname(file))
+    const root = new protobuf.Root()
+    root.resolvePath = (origin, target) => {
+      let real: string
+      try {
+        real = realpathSync(protobuf.util.path.resolve(origin, target))
+      } catch {
+        throw new Error(`Import not found next to the .proto: ${target}`)
+      }
+      if (!real.startsWith(dir + sep)) throw new Error(`Imports must sit in the same folder as the .proto: ${target}`)
+      return real
+    }
+    this.root = root.loadSync(file)
     this.names = listTypes(this.root)
     if (!this.names.length) throw new Error('That file has no message types')
     return this.names
