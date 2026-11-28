@@ -277,7 +277,11 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
 
   server.registerTool(
     'status',
-    { description: 'Phone, setup progress, recording, hooks and capture counts. Call this first.' },
+    {
+      description:
+        'Phone, setup progress, recording, hooks and capture counts, who has claimed the phone, and outside test drivers. Call this first. ' +
+        'hooks.problem is set when the hooks froze the phone (apps hang on their splash screen); set_hooks enabled false repairs it.',
+    },
     () =>
       guarded(async () => {
         const s = controller.session
@@ -297,7 +301,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           recentSetupLog: controller.setupLog.slice(-15),
           requests: s ? s.proxy.exchanges.size : 0,
           refusedTls: s ? s.proxy.tlsFailures.length : 0,
-          hooks: s?.device ? s.hooksState() : null,
+          hooks: s?.device ? { ...s.hooksState(), problem: await s.hookProblem().catch(() => null) } : null,
           recording: s?.recordingState() ?? null,
           networkExit: controller.upstream.state,
         })
@@ -422,10 +426,13 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   server.registerTool(
     'set_hooks',
     {
-      description: 'Turn launch hooks (Frida agent: unpinning, root and emulator hiding) on or off for apps started from now on.',
+      description:
+        'Turn launch hooks (Frida agent: unpinning, root and emulator hiding) on or off for apps started from now on. ' +
+        'Off also repairs a phone the hooks froze (status hooks.problem: zygote or an app stuck under frida-server, apps hang on ' +
+        'their splash screen): it stops frida-server, releases the stuck processes, restarts zygote if it stays stopped, and says what it did.',
       inputSchema: { enabled: z.boolean() },
     },
-    ({ enabled }) => guarded(() => text(session().setHooksEnabled(enabled))),
+    ({ enabled }) => guarded(async () => (enabled ? text(session().setHooksEnabled(true)) : text(await session().releaseHooks()))),
   )
 
   server.registerTool('screenshot', { description: 'A PNG of the phone screen. Coordinates in other tools are pixels of this image.' }, () =>

@@ -8,6 +8,7 @@ import { CAPTURE_PIN, LockKeeper } from './lock'
 import { capturePhoneFor, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
 import { fromHar } from './har'
 import { History, type HistoryFilter } from './history'
+import { describeStuck, findStuck, releaseStuck } from './hookhealth'
 import { sendReplay, type ReplayEdit } from './replay'
 import { ProtoSchema } from './schema'
 import { ensureSdk, findAdbOnly } from './sdk'
@@ -726,6 +727,31 @@ export class Session extends EventEmitter {
       this.recovering = false
       this.systemPid = ''
     }
+  }
+
+  /** What the hooks left frozen (zygote stopped, or a process frida-server holds), in words. Null when nothing, or no root to look. */
+  async hookProblem(): Promise<string | null> {
+    if (!this.rooted || !this.device) return null
+    return describeStuck(await findStuck(this.device))
+  }
+
+  /**
+   * Turn hooks off and undo what they may have frozen: stop the hook host and frida-server,
+   * then release zygote and app processes. Returns the problem found and what was done.
+   */
+  async releaseHooks(): Promise<{ problem: string | null; did: string[]; after: string | null }> {
+    const snapshot = this.setHooksEnabled(false)
+    const adb = this.requireAdb()
+    if (!this.rooted) return { problem: null, did: [snapshot.message || 'Hooks are off.'], after: null }
+    const stuck = await findStuck(adb)
+    if (!stuck.length) return { problem: null, did: ['Hooks are off. Nothing was frozen.'], after: null }
+    const problem = describeStuck(stuck)
+    this.log(`Hooks: ${problem}`)
+    await this.hooks?.stop()
+    const did = ['Stopped the hook host (ungated zygote).', ...(await releaseStuck(adb, stuck))]
+    for (const line of did) this.log(`Hooks: ${line}`)
+    this.emit('hooks-state', this.hooksState())
+    return { problem, did, after: describeStuck(await findStuck(adb)) }
   }
 
   hooksState(): HooksSnapshot {
