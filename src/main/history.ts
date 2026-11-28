@@ -4,6 +4,15 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Exchange, ExchangeSummary } from './proxy'
 import { summarize } from './proxy'
 
+/** Narrows a history search. `host` matches part of the host; `since` is ms epoch. */
+export interface HistoryFilter {
+  app?: string
+  host?: string
+  since?: number
+}
+
+const like = (text: string) => `%${text.replace(/[\\%_]/g, (char) => `\\${char}`)}%`
+
 interface StoredExchange extends Exchange {
   requestBytesB64?: string
   responseBytesB64?: string
@@ -89,12 +98,23 @@ export class History {
     return this.select('session_id = ?', [sessionId]).map(summarize)
   }
 
-  search(query: string): ExchangeSummary[] {
-    const needle = `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`
-    return this.select(
-      `? = '' OR host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR IFNULL(app, '') LIKE ? ESCAPE '\\'`,
-      [query, needle, needle, needle, needle],
-    ).map(summarize)
+  search(query: string, filter: HistoryFilter = {}): ExchangeSummary[] {
+    const needle = like(query)
+    let where = `(? = '' OR host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR IFNULL(app, '') LIKE ? ESCAPE '\\')`
+    const params: (string | number)[] = [query, needle, needle, needle, needle]
+    if (filter.app) {
+      where += ' AND app = ?'
+      params.push(filter.app)
+    }
+    if (filter.host) {
+      where += ` AND host LIKE ? ESCAPE '\\'`
+      params.push(like(filter.host))
+    }
+    if (filter.since !== undefined) {
+      where += ' AND started_at >= ?'
+      params.push(filter.since)
+    }
+    return this.select(where, params).map(summarize)
   }
 
   find(id: string): Exchange | null {

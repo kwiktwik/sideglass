@@ -11,6 +11,8 @@
  *                    e.g. SIDEGLASS_PHONE_1=usb:127.0.0.1:5555 for a Redroid container (root is detected).
  *                    The browser can switch it later (Settings), choosing from every device adb sees.
  *   SIDEGLASS_AUTOSTART=1  start each configured phone when the server starts
+ *   SIDEGLASS_FILES  folders (":"-separated) whose files MCP agents may name by path, such as a
+ *                    build artifacts folder. Uploads (POST /d/<n>/upload) always work.
  */
 import { timingSafeEqual } from 'node:crypto'
 import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs'
@@ -54,9 +56,10 @@ export function parsePhoneSpec(spec: string): { phone: PhoneMode; serial?: strin
   return { phone: kind, serial: kind === 'virtual' ? undefined : serial }
 }
 
+const fileDirs = (process.env.SIDEGLASS_FILES ?? '').split(':').filter(Boolean).map((dir) => resolve(dir))
 const slots = new Map<number, Slot>()
 for (let n = 1; n <= slotCount; n++) {
-  const slot = new Slot(n, home, `/d/${n}/`, (line) => log(`[phone ${n}] ${line}`))
+  const slot = new Slot(n, home, `/d/${n}/`, (line) => log(`[phone ${n}] ${line}`), fileDirs)
   const spec = process.env[`SIDEGLASS_PHONE_${n}`]
   if (spec) {
     const parsed = parsePhoneSpec(spec)

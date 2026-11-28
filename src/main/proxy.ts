@@ -90,14 +90,18 @@ async function bodyText(
 ): Promise<{ text?: string; size: number; bytes?: Buffer }> {
   const decoded = (await body.getDecodedBuffer().catch(() => undefined)) ?? body.buffer
   const presented = presentBody(decoded, contentType)
-  return { ...presented, bytes: keepBytes(decoded, contentType) }
+  return { ...presented, bytes: keepBytes(decoded, contentType, presented.text?.startsWith('<binary') ?? false) }
 }
 
-function keepBytes(buf: Buffer, type: string): Buffer | undefined {
+/**
+ * Raw bodies kept for decoding with a .proto: protobuf and gRPC, and smaller binary bodies of any
+ * type (many apps send protobuf as application/octet-stream).
+ */
+export function keepBytes(buf: Buffer, type: string, binary = false): Buffer | undefined {
   const kind = type.toLowerCase()
   if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return undefined
-  if (!kind.includes('grpc') && !kind.includes('protobuf')) return undefined
-  return buf
+  if (kind.includes('grpc') || kind.includes('protobuf')) return buf
+  return binary && buf.length <= 256 * 1024 ? buf : undefined
 }
 
 export function summarize(e: Exchange): ExchangeSummary {

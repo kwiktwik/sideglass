@@ -7,7 +7,7 @@ import { installSystemCa, loadOrCreateCa, type CaFiles } from './certificate'
 import { CAPTURE_PIN, LockKeeper } from './lock'
 import { capturePhoneFor, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
 import { fromHar } from './har'
-import { History } from './history'
+import { History, type HistoryFilter } from './history'
 import { sendReplay, type ReplayEdit } from './replay'
 import { ProtoSchema } from './schema'
 import { ensureSdk, findAdbOnly } from './sdk'
@@ -790,8 +790,8 @@ export class Session extends EventEmitter {
     return this.history?.list() ?? []
   }
 
-  searchSessions(query: string): ExchangeSummary[] {
-    return this.history?.search(query.trim()) ?? []
+  searchSessions(query: string, filter?: HistoryFilter): ExchangeSummary[] {
+    return this.history?.search(query.trim(), filter) ?? []
   }
 
   loadSession(id: string): ExchangeSummary[] {
