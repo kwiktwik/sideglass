@@ -1,14 +1,20 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { copyFile, rm } from 'node:fs/promises'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { promisify } from 'node:util'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { z } from 'zod'
 import type { Controller } from './controller'
 import { toHar } from './har'
-import { publicExchange, summarize, type Exchange } from './proxy'
+import { publicExchange, summarize, type Exchange, type ExchangeSummary } from './proxy'
+import { presentBody } from './protobody'
+import type { ProtoSchema } from './schema'
+import type { Upstream, UpstreamState } from '../shared'
 import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
@@ -17,7 +23,29 @@ import type { Adb } from './adb'
 /** Where an agent's recordings and HAR files go, and the link to fetch them (lab server only). */
 export interface ArtifactStore {
   save(name: string, write: (path: string) => Promise<void> | void): Promise<{ path: string; url?: string }>
+  /**
+   * Files an agent names (APKs, .proto, files to push), as paths on this machine. The desktop takes
+   * any absolute path; the lab takes an upload id or a path under its own upload and artifact folders.
+   */
+  localFiles(given: string[]): string[]
 }
+
+/** Absolute paths to existing files, as the desktop app's agents name them. */
+export function existingFiles(given: string[]): string[] {
+  return given.map((path) => {
+    if (!isAbsolute(path)) throw new Error(`Give an absolute path: ${path}`)
+    let file = false
+    try {
+      file = statSync(path).isFile()
+    } catch {
+      // Reported below.
+    }
+    if (!file) throw new Error(`No such file: ${path}`)
+    return path
+  })
+}
+
+const run = promisify(execFile)
 
 type Text = { type: 'text'; text: string }
 const text = (value: unknown): { content: Text[] } => ({
@@ -99,6 +127,50 @@ function clip(body: string | undefined, max: number): string | undefined {
   return `${body.slice(0, max)}\n… ${body.length - max} more characters (raise max_body to see them)`
 }
 
+/** One line per captured call, as list_requests and the history tools print them. */
+function requestLine(r: ExchangeSummary): string {
+  return `${r.id}  ${new Date(r.startedAt).toISOString().slice(11, 23)}  ${r.status ?? r.state}  ${r.method} ${r.url.slice(0, 160)}${
+    r.app ? `  [${r.app}]` : ''
+  }${r.durationMs !== undefined ? `  ${r.durationMs}ms` : ''}`
+}
+
+/** The network exit an agent asks for, in the form Settings keeps. A string is what is wrong with it. */
+export function upstreamFromTool(kind: 'off' | 'ssh' | 'socks' | 'http', target?: string): Upstream | string {
+  if (kind === 'off') return { kind: 'direct' }
+  const given = target?.trim()
+  if (!given) return kind === 'ssh' ? 'Give target as user@host[:port] or an ~/.ssh/config alias.' : 'Give target as host:port.'
+  if (kind === 'ssh') return { kind: 'ssh', target: given }
+  const scheme = kind === 'socks' ? 'socks5h' : 'http'
+  return { kind: 'proxy', url: /^[a-z0-9]+:\/\//i.test(given) ? given : `${scheme}://${given}` }
+}
+
+/** The exit as agents read it: state, and where traffic leaves from when it is up. */
+function exitReport(state: UpstreamState, configured: Upstream | undefined) {
+  return {
+    configured: configured ?? { kind: 'direct' },
+    state: state.state,
+    message: state.message,
+    exitIp: state.exit?.ip,
+    country: state.exit?.country,
+    city: state.exit?.city,
+    org: state.exit?.org,
+  }
+}
+
+/**
+ * Decode a kept body as protobuf: with a loaded type, else field numbers only. A body that was not
+ * kept as bytes (JSON, form, text) stays as captured.
+ */
+function protoBody(schema: ProtoSchema, bytes: Buffer | undefined, contentType: string, captured: string | undefined, typeName?: string): string | undefined {
+  if (!bytes) {
+    if (captured && !captured.startsWith('<binary')) return captured
+    return '(not kept as bytes: only protobuf, gRPC and binary bodies up to 256 KB are)'
+  }
+  if (typeName) return schema.decode(bytes, contentType, typeName)
+  const grpc = contentType.toLowerCase().includes('grpc')
+  return presentBody(bytes, grpc ? contentType : 'application/x-protobuf').text ?? '(empty)'
+}
+
 /** Everything an agent can do with one Sideglass phone, as MCP tools. */
 export function createMcpServer(controller: Controller, artifacts: ArtifactStore): McpServer {
   const server = new McpServer(
@@ -106,6 +178,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     {
       instructions:
         'Sideglass runs a rooted Android phone whose HTTP(S) traffic is captured. Typical loop: status → start_phone (if needed) → ' +
+        'set_network_exit (if the app must see another country) → ' +
         'install/launch an app → ui_tree or screenshot → tap/type → list_requests to see which API calls that caused → get_request for bodies. ' +
         'Coordinates are screen pixels, as in screenshot and ui_tree. Use it only on apps you build or are allowed to test.',
     },
@@ -378,12 +451,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           .filter((e) => q.since === undefined || e.startedAt >= q.since)
           .filter((e) => !hideGoogle || !google.test(e.host))
         const limit = Math.min(500, q.limit ?? 50)
-        const shown = rows.slice(-limit).map((e) => {
-          const r = summarize(e)
-          return `${r.id}  ${new Date(r.startedAt).toISOString().slice(11, 23)}  ${r.status ?? r.state}  ${r.method} ${r.url.slice(0, 160)}${
-            r.app ? `  [${r.app}]` : ''
-          }${r.durationMs !== undefined ? `  ${r.durationMs}ms` : ''}`
-        })
+        const shown = rows.slice(-limit).map((e) => requestLine(summarize(e)))
         return text(
           `${rows.length} matching${rows.length > limit ? `, last ${limit} shown` : ''}. Now: ${Date.now()}\n` +
             (shown.join('\n') || '(none yet: use the app, then ask again)'),
@@ -394,12 +462,21 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   server.registerTool(
     'get_request',
     {
-      description: 'One captured call with headers and bodies (JSON pretty-printed where possible).',
-      inputSchema: { id: z.string(), max_body: z.number().optional().describe('Characters per body, default 20000') },
+      description:
+        'One captured call (this session or saved history) with headers and bodies (JSON pretty-printed where possible). ' +
+        'decode: "proto" decodes protobuf, gRPC and binary bodies: with message_type (after load_proto) by that type, else as field numbers.',
+      inputSchema: {
+        id: z.string(),
+        max_body: z.number().optional().describe('Characters per body, default 20000'),
+        decode: z.enum(['proto']).optional(),
+        message_type: z.string().optional().describe('Fully qualified message type from load_proto, e.g. pkg.GetFeedResponse'),
+        side: z.enum(['request', 'response', 'both']).optional().describe('Which body message_type is for. Default response'),
+      },
     },
-    ({ id, max_body }) =>
+    ({ id, max_body, decode, message_type, side }) =>
       guarded(() => {
-        const found = session().getExchange(id)
+        const s = session()
+        const found = s.getExchange(id)
         if (!found) return fail('No such request in this session.')
         const e = publicExchange(found) as Omit<Exchange, 'requestBytes' | 'responseBytes'>
         const max = max_body ?? 20_000
@@ -410,6 +487,16 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           } catch {
             return body
           }
+        }
+        if (decode === 'proto') {
+          const which = side ?? 'response'
+          const requestType = String(found.requestHeaders['content-type'] ?? '')
+          const typed = (body: 'request' | 'response') => (which === 'both' || which === body ? message_type : undefined)
+          return text({
+            ...e,
+            requestBody: clip(protoBody(s.schema, found.requestBytes, requestType, e.requestBody, typed('request')), max),
+            responseBody: clip(protoBody(s.schema, found.responseBytes, found.contentType ?? '', e.responseBody, typed('response')), max),
+          })
         }
         return text({ ...e, requestBody: clip(pretty(e.requestBody), max), responseBody: clip(pretty(e.responseBody), max) })
       }),
@@ -593,6 +680,216 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       }),
   )
 
+  server.registerTool(
+    'network_exit',
+    { description: "Where the phone's captured traffic leaves the internet: off (this computer), an SSH tunnel or a proxy, and its exit IP and country." },
+    () => guarded(() => text(exitReport(controller.upstream.state, controller.settings().upstream))),
+  )
+
+  server.registerTool(
+    'set_network_exit',
+    {
+      description:
+        "Route the phone's captured traffic out through another machine, e.g. kind ssh to a box in India so apps see an Indian IP. " +
+        'ssh needs key-based login from the Sideglass computer. It fails closed: while the exit is down, requests fail instead of leaving ' +
+        'from this computer. Applies at once, no phone restart. Waits up to 20 s for the exit to come up, then reports its IP and country.',
+      inputSchema: {
+        kind: z.enum(['off', 'ssh', 'socks', 'http']),
+        target: z.string().optional().describe('ssh: user@host[:port] or an ~/.ssh/config alias. socks/http: host:port (or a full proxy URL)'),
+      },
+    },
+    ({ kind, target }) =>
+      guarded(async () => {
+        const next = upstreamFromTool(kind, target)
+        if (typeof next === 'string') return fail(next)
+        const result = (await controller.invoke('upstream:set', [next])) as { saved: boolean; state: UpstreamState }
+        if (!result.saved) return fail(result.state.message ?? 'That network exit cannot be used.')
+        const deadline = Date.now() + 20_000
+        const settled = () => {
+          const st = controller.upstream.state
+          return st.state === 'off' || st.state === 'error' || (st.state === 'up' && st.exit)
+        }
+        while (!settled() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250))
+        const report = exitReport(controller.upstream.state, controller.settings().upstream)
+        // Saved but not working (the tunnel is down or still connecting): an error, so callers that
+        // only check the error flag notice. Traffic fails closed meanwhile.
+        if (report.state !== (kind === 'off' ? 'off' : 'up')) {
+          return fail(`Saved, but the exit is ${report.state}${report.message ? `: ${report.message}` : ''}. Captured traffic fails until it is up.\n${JSON.stringify(report, null, 2)}`)
+        }
+        return text(report)
+      }),
+  )
+
+  server.registerTool(
+    'check_network_exit',
+    { description: 'Look up the exit IP and country again through the current network exit (ipinfo.io), e.g. after the remote network changed.' },
+    () =>
+      guarded(async () => {
+        const state = (await controller.invoke('upstream:check', [])) as UpstreamState
+        return text(exitReport(state, controller.settings().upstream))
+      }),
+  )
+
+  server.registerTool(
+    'install_apk',
+    {
+      description:
+        'Install APK files from the Sideglass machine. Several paths install together as one app (split APKs, adb install-multiple). ' +
+        'Desktop: absolute paths. Lab: upload each file first (POST /d/<n>/upload?name=base.apk with the bearer token; it returns {id}) ' +
+        'and pass the ids, or paths under the lab upload or SIDEGLASS_FILES folders. Replaces an installed copy signed with another key.',
+      inputSchema: { paths: z.array(z.string()).min(1).max(40) },
+    },
+    ({ paths }) => guarded(async () => text(await session().installApk(artifacts.localFiles(paths)))),
+  )
+
+  server.registerTool(
+    'install_from_device',
+    {
+      description: 'Copy an installed app (all its split APKs) from another device adb can see (list_devices) onto the capture phone.',
+      inputSchema: { serial: z.string().describe('adb serial of the device that has the app'), package: z.string() },
+    },
+    ({ serial, package: pkg }) => guarded(async () => text(await session().installFromUsb(serial, pkg))),
+  )
+
+  server.registerTool('list_sessions', { description: 'Saved capture sessions (newest first, up to 50), with how many calls each kept.' }, () =>
+    guarded(() =>
+      text(
+        session()
+          .sessions()
+          .map((r) => `${r.id}  ${new Date(r.startedAt).toISOString().slice(0, 19)}Z  ${r.count} calls`)
+          .join('\n') || 'No saved sessions.',
+      ),
+    ),
+  )
+
+  server.registerTool(
+    'search_history',
+    {
+      description:
+        'Search every saved session (not only this one) for calls whose URL, host, path or app contains query. Newest first, up to 400. ' +
+        'get_request opens any id it prints.',
+      inputSchema: {
+        query: z.string().describe('Empty matches everything'),
+        app: z.string().optional().describe('Exact app package'),
+        host: z.string().optional().describe('Part of the host'),
+        since: z.number().optional().describe('ms epoch'),
+      },
+    },
+    ({ query, app, host, since }) =>
+      guarded(() => {
+        const rows = session().searchSessions(query, { app, host, since })
+        return text(`${rows.length} matching\n${rows.map(requestLine).join('\n') || '(none)'}`)
+      }),
+  )
+
+  server.registerTool(
+    'load_session',
+    {
+      description: 'The calls one saved session kept (from list_sessions), newest first, up to 400. get_request opens any id it prints.',
+      inputSchema: { id: z.string() },
+    },
+    ({ id }) =>
+      guarded(() => {
+        const rows = session().loadSession(id)
+        return text(rows.length ? rows.map(requestLine).join('\n') : 'No calls in that session (or no such session).')
+      }),
+  )
+
+  server.registerTool(
+    'load_proto',
+    {
+      description:
+        'Load a .proto schema for this session, so get_request with decode "proto" and message_type decodes bodies by type. ' +
+        'Give path (desktop: absolute; lab: upload id or uploaded path) or the schema text as source. Imports must sit next to the file. Returns the message types.',
+      inputSchema: { path: z.string().optional(), source: z.string().max(2_000_000).optional() },
+    },
+    ({ path, source }) =>
+      guarded(() => {
+        const s = session()
+        if (source !== undefined) return text(s.schema.loadSource(source))
+        if (!path) return fail('Give path or source.')
+        return text(s.loadProto(artifacts.localFiles([path])[0]))
+      }),
+  )
+
+  server.registerTool(
+    'clone_app',
+    {
+      description:
+        'Install a copy of an installed app under a new package and launcher name, next to the original (two accounts side by side). ' +
+        'No root needed. Re-signing needs Java and the Android build tools on the Sideglass computer. Apps that check their own ' +
+        'signature or package name may refuse to run; the result then carries a warning. Takes a minute or more.',
+      inputSchema: {
+        package: z.string(),
+        new_package: z.string().describe('e.g. com.example.app.clone'),
+        label: z.string().optional().describe('Launcher name; default "<name> (clone)"'),
+      },
+    },
+    ({ package: pkg, new_package, label }) => guarded(async () => text(await session().cloneApp({ pkg, newPkg: new_package, label, open: false }))),
+  )
+
+  server.registerTool(
+    'export_code',
+    {
+      description:
+        'Pack the decompiled code of an app (run decompile first; needs Java) as a .tar.gz. Returns its path, or a download link on the lab.',
+      inputSchema: { package: z.string() },
+    },
+    ({ package: pkg }) =>
+      guarded(async () => {
+        const s = session()
+        const name = s.codeExportName(pkg)
+        let count = 0
+        const saved = await artifacts.save(`${name}.tar.gz`, async (target) => {
+          const work = await mkdtemp(join(tmpdir(), 'sg-code-'))
+          try {
+            count = await s.exportCode(pkg, join(work, name))
+            await run('tar', ['-czf', target, '-C', work, name], { timeout: 10 * 60_000 })
+          } finally {
+            await rm(work, { recursive: true, force: true })
+          }
+        })
+        return text({ ...saved, files: count })
+      }),
+  )
+
+  server.registerTool(
+    'watcher_status',
+    {
+      description:
+        'The API Watcher this Sideglass uses: a separate Cloudflare Worker you deploy that re-sends a captured request on an interval ' +
+        'and keeps a diff when the response changes. No root or Java needed.',
+    },
+    () => guarded(async () => text(await controller.invoke('watcher:status', []))),
+  )
+
+  server.registerTool(
+    'watcher_configure',
+    {
+      description: 'Set the API Watcher URL and token (checked against the watcher before saving). Leave token empty to keep the saved one for the same URL.',
+      inputSchema: { url: z.string(), token: z.string().optional() },
+    },
+    ({ url, token }) => guarded(async () => text(await controller.invoke('watcher:configure', [url, token ?? '']))),
+  )
+
+  server.registerTool(
+    'watch_request',
+    {
+      description:
+        'Hand a captured request (headers and body as captured, so its auth token too) to the API Watcher to re-send every N units ' +
+        'and diff the responses. At most every 10 seconds, at least every 30 days.',
+      inputSchema: {
+        id: z.string(),
+        name: z.string(),
+        every: z.number().int().positive(),
+        unit: z.enum(['sec', 'min', 'hr', 'day']),
+        ignore_keys: z.array(z.string()).optional().describe('Volatile JSON keys to ignore, e.g. timestamp'),
+      },
+    },
+    ({ id, name, every, unit, ignore_keys }) =>
+      guarded(async () => text(await controller.invoke('watcher:watch', [id, { name, every: { value: every, unit }, ignoreKeys: ignore_keys ?? [] }]))),
+  )
+
   return server
 }
 
@@ -657,6 +954,7 @@ export async function startMcpHttp(
       await write(path)
       return { path }
     },
+    localFiles: existingFiles,
   }
   const server = createServer((req, res) => {
     // Browsers can reach 127.0.0.1 too. A page cannot set Authorization without a preflight we never answer.

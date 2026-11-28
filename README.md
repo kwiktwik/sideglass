@@ -175,10 +175,27 @@ An agent can then drive the phone and read what it sent:
 | Group | Tools |
 |---|---|
 | Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
-| Apps | `list_apps`, `install_app` (Play link or F-Droid), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks` |
-| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request`, `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture` |
+| Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
+| Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
+| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
-| Code | `decompile`, `search_code`, `read_code`, `read_storage`, `send_sms` |
+| Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
+| API Watcher | `watcher_status`, `watcher_configure`, `watch_request` |
+
+Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the
+lab server, upload each file first and pass the id it returns, or a path under a folder listed in
+`SIDEGLASS_FILES`:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" --data-binary @base.apk "https://lab.example.com/d/1/upload?name=base.apk"
+# {"id":"3f2c…"}
+```
+
+`get_request` with `decode: "proto"` shows a protobuf, gRPC or binary body as field numbers, or by
+type with `message_type` after `load_proto`. Binary bodies of other content types are kept for this
+up to 256 KB. `clone_app` and `export_code` need Java on the Sideglass computer; none of these
+need more than the phone's existing root.
 
 Taps from an agent go through the same path as the window, so the timeline links them to the
 requests that followed.
@@ -202,6 +219,7 @@ SIDEGLASS_SLOTS=4 pnpm lab     # http://127.0.0.1:8790/
 | `SIDEGLASS_PHONE_<n>` | first-run phone of slot *n*: `virtual`, or `usb:<adb serial>` for any device adb sees, such as `usb:127.0.0.1:5555` for a Redroid container |
 | `SIDEGLASS_AUTOSTART` | `1` starts each configured phone with the server |
 | `SIDEGLASS_HIDE_DEVICES` | adb serials Sideglass never lists or touches, such as a CI phone: `127.0.0.1:5556` |
+| `SIDEGLASS_FILES` | `:`-separated folders whose files MCP agents may name by path (`install_apk`, `load_proto`), such as a build output folder. Uploads always work |
 
 - **Phones:** `/` lists them. Phone *n* is `/d/n/` in the browser and `/d/n/mcp` for agents. Each
   has its own AVD (`sideglass_play_api35_s<n>`), emulator port `5590 + 2n`, proxy port `8890 + n`

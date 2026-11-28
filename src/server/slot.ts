@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { basename, extname, join, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type WebSocket from 'ws'
 import { Controller, type Host } from '../main/controller'
@@ -94,6 +94,8 @@ export class Slot implements Host {
     /** URL path of this phone, such as /d/1/ */
     readonly base: string,
     private readonly log: (line: string) => void,
+    /** More folders whose files agents may name by path (SIDEGLASS_FILES), besides uploads and downloads. */
+    private readonly fileDirs: string[] = [],
   ) {
     this.dataDir = join(home, 'slots', String(slot))
     this.uploadsDir = join(this.dataDir, 'uploads')
@@ -242,6 +244,29 @@ export class Slot implements Host {
       await write(target.path)
       return { path: target.name, url: target.url }
     },
+    localFiles: (given) => given.map((item) => (FILE_ID.test(item) ? this.resolveFiles([item])[0] : this.allowedPath(item))),
+  }
+
+  /** A file an agent named by path: only inside this slot's uploads, downloads or SIDEGLASS_FILES. Links are followed first. */
+  private allowedPath(path: string): string {
+    let real: string
+    try {
+      real = realpathSync(path)
+      if (!statSync(real).isFile()) throw new Error('not a file')
+    } catch {
+      throw new Error(`No such file: ${path}. Upload it first (POST ${this.base}upload?name=<file>) and pass the id it returns.`)
+    }
+    const roots = [this.uploadsDir, this.downloadsDir, ...this.fileDirs].flatMap((dir) => {
+      try {
+        return [realpathSync(dir)]
+      } catch {
+        return []
+      }
+    })
+    if (!roots.some((root) => real.startsWith(root + sep))) {
+      throw new Error(`The lab only opens uploaded files. Upload it first (POST ${this.base}upload?name=<file>) and pass the id it returns.`)
+    }
+    return real
   }
 
   /** Drop uploads and downloads older than a day. */
