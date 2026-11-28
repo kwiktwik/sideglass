@@ -11,6 +11,7 @@ import type { Controller } from './controller'
 import { History } from './history'
 import { CHANGES_PHONE, createMcpServer, handleMcpRequest, existingFiles, otherDrivers, upstreamFromTool, type ArtifactStore } from './mcp'
 import { PhoneLease } from './lease'
+import { endpointSummary, pathTemplate } from './endpoints'
 import { keepBytes, type Exchange } from './proxy'
 import { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
@@ -318,4 +319,86 @@ test('over HTTP, the X-Sideglass-Owner header stands in for the owner argument',
   } finally {
     http.close()
   }
+})
+
+test('path templates collapse ids, numbers, uuids and tokens but keep route names', () => {
+  assert.equal(pathTemplate('/v1/users/48213/orders?page=2'), '/v1/users/{id}/orders')
+  assert.equal(pathTemplate('/v1/orders/3f2b9c1e-8a41-4c2b-9d1e-2b3c4d5e6f70'), '/v1/orders/{id}')
+  assert.equal(pathTemplate('/feed/5f0c7a1b2c3d4e5f6a7b8c9d/items'), '/feed/{id}/items')
+  assert.equal(pathTemplate('/s/aZ3kP9xQ2mL7vN4bR8tY1w'), '/s/{id}')
+  assert.equal(pathTemplate('/api/getUserProfileV2'), '/api/getUserProfileV2')
+  assert.equal(pathTemplate('/shop/order-48213'), '/shop/{id}')
+  assert.equal(pathTemplate('/'), '/')
+})
+
+test('endpoints groups calls with counts, statuses, first and last seen and an example', () => {
+  const row = (id: string, path: string, startedAt: number, status: number, over: Record<string, unknown> = {}) =>
+    ({ id, method: 'GET', host: 'api.kora.app', path, url: `https://api.kora.app${path}`, startedAt, status, state: 'done', app: 'com.kora', ...over }) as never
+  const rows = [
+    row('1', '/v1/products/11', 100, 200),
+    row('2', '/v1/products/12', 200, 404),
+    row('3', '/v1/products/13', 300, 200),
+    row('4', '/v1/cart', 150, 200, { method: 'POST' }),
+    row('5', '/v1/x', 50, 200, { host: 'www.googleapis.com' }),
+    row('6', '/v1/products/14', 400, 200, { app: 'com.other' }),
+  ]
+  const groups = endpointSummary(rows, { app: 'com.kora' })
+  assert.equal(groups.length, 2)
+  assert.deepEqual(
+    { ...groups[0], apps: undefined },
+    { method: 'GET', host: 'api.kora.app', path: '/v1/products/{id}', count: 3, statuses: { 200: 2, 404: 1 }, apps: undefined, firstSeen: 100, lastSeen: 300, exampleId: '3' },
+  )
+  assert.equal(groups[1].method, 'POST')
+  assert.equal(endpointSummary(rows, { hideGoogle: false }).length, 3)
+  assert.equal(endpointSummary(rows, { since: 250 }).reduce((n, g) => n + g.count, 0), 2)
+})
+
+const DUMP = `<?xml version="1.0"?><hierarchy rotation="0">
+<node text="Add to cart" resource-id="com.kora:id/add" class="android.widget.Button" clickable="true" bounds="[100,200][300,260]" />
+</hierarchy>`
+
+test('wait_for returns when the element appears or the request arrives, and times out otherwise', async () => {
+  let screen = '<hierarchy></hierarchy>'
+  const phone = fakePhone((cmd) => (cmd.startsWith('uiautomator dump') ? screen : ''))
+  const exchanges = phone.session.proxy.exchanges as Map<string, unknown>
+  const { call } = await connect(withSession(phone.session))
+  setTimeout(() => (screen = DUMP), 300)
+  const appeared = await call('wait_for', { element: 'add to cart', timeout_ms: 5_000 })
+  assert.equal(appeared.isError, false)
+  assert.match(JSON.parse(appeared.text).element, /Add to cart/)
+  const dumps = phone.commands.filter((c) => c.startsWith('uiautomator dump')).map((c) => c.split(' ')[2])
+  assert.equal(new Set(dumps).size, dumps.length, 'every dump uses its own file')
+
+  setTimeout(() => (screen = '<hierarchy></hierarchy>'), 300)
+  assert.match(JSON.parse((await call('wait_for', { element: 'Add to cart', gone: true, timeout_ms: 5_000 })).text).element, /gone/)
+
+  setTimeout(() => exchanges.set('r9', exchange('r9', { startedAt: Date.now(), url: 'https://api.kora.app/v1/checkout' })), 300)
+  assert.match(JSON.parse((await call('wait_for', { request_contains: '/checkout', timeout_ms: 5_000 })).text).request, /^r9 /)
+
+  const late = await call('wait_for', { request_contains: '/never', timeout_ms: 600 })
+  assert.equal(late.isError, true)
+  assert.match(late.text, /Timed out .* "\/never"/)
+})
+
+test('long_press, open_url, app_control and push_file send the right adb commands', async () => {
+  const phone = fakePhone((cmd) => (cmd.startsWith('uiautomator dump') ? DUMP : cmd.startsWith('pm clear') ? 'Success' : ''))
+  const pushed: string[][] = []
+  const session = { ...phone.session, device: { ...phone.session.device, exec: async (args: string[]) => (pushed.push(args), '') } }
+  const { call } = await connect(withSession(session), { localFiles: (g) => g.map((p) => `/uploads/${p}`) })
+
+  assert.equal((await call('long_press', { element: 'Add to cart' })).isError, false)
+  assert.ok(phone.commands.includes('input swipe 200 230 200 230 800'))
+
+  await call('open_url', { url: "kora://product/12?ref=a'b", package: 'com.kora' })
+  assert.ok(phone.commands.some((c) => c === `am start -W -a android.intent.action.VIEW -d 'kora://product/12?ref=a'\\''b' com.kora`))
+  assert.equal((await call('open_url', { url: 'no scheme' })).isError, true)
+
+  assert.match((await call('app_control', { package: 'com.kora', action: 'clear_data' })).text, /Wiped/)
+  await call('app_control', { package: 'com.kora', action: 'grant', permission: 'android.permission.CAMERA' })
+  assert.ok(phone.commands.includes('pm grant com.kora android.permission.CAMERA 2>&1'))
+  assert.equal((await call('app_control', { package: 'com.kora; reboot', action: 'force_stop' })).isError, true)
+  assert.equal((await call('app_control', { package: 'com.kora', action: 'grant', permission: 'x; reboot' })).isError, true)
+
+  assert.equal((await call('push_file', { path: 'items.csv' })).text, 'Pushed to /sdcard/Download/items.csv.')
+  assert.deepEqual(pushed[0], ['push', '/uploads/items.csv', '/sdcard/Download/items.csv'])
 })
