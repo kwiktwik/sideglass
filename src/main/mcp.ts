@@ -790,7 +790,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     'endpoints',
     {
       description:
-        'Every API endpoint the capture saw, grouped by method + host + path template (ids, numbers, uuids and tokens collapse to {id}), ' +
+        'Every API endpoint this live session captured (saved history is not grouped), grouped by method + host + path template (ids, numbers, uuids and tokens collapse to {id}), ' +
         'busiest first, with count, status codes, apps, first/last seen and an example request id for get_request. Start a report here.',
       inputSchema: {
         app: z.string().optional(),
@@ -802,6 +802,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       guarded(() => {
         const rows = [...session().proxy.exchanges.values()].map(summarize)
         const groups = endpointSummary(rows, { app, since, hideGoogle: hide_google })
+        const grouped = groups.reduce((n, g) => n + g.count, 0)
         const time = (ms: number) => new Date(ms).toISOString().slice(11, 19)
         const lines = groups.map(
           (g) =>
@@ -809,7 +810,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
               .map(([k, v]) => `${k}×${v}`)
               .join(' ')}]  ${time(g.firstSeen)}–${time(g.lastSeen)}  e.g. ${g.exampleId}${g.apps.length ? `  ${g.apps.join(',')}` : ''}`,
         )
-        return text(`${groups.length} endpoints from ${rows.length} captured calls\n${lines.join('\n') || '(none yet: use the app, then ask again)'}`)
+        return text(`${groups.length} endpoints from ${grouped} of ${rows.length} captured calls\n${lines.join('\n') || '(none yet: use the app, then ask again)'}`)
       }),
   )
 
@@ -900,7 +901,9 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         controller.note('capture', 'key', `Open ${url.slice(0, 80)} (agent)`)
         const out = await adb().shell(`am start -W -a android.intent.action.VIEW -d ${shellQuote(url)}${pkg ? ` ${pkg}` : ''}`, 30_000)
         await settle()
-        if (/Error|unable to resolve/i.test(out)) return fail(out.trim())
+        // With -W, am prints its failure lines to stdout. Match those lines only: a launch that worked
+        // still echoes the URL, which may contain "error" (oauth?error=…, /checkout/error).
+        if (/^Error:|^Error type \d+/m.test(out)) return fail(out.trim())
         return text(out.trim())
       }),
   )

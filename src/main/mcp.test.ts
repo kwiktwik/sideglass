@@ -475,3 +475,36 @@ test('set_network_exit is an error when the saved exit does not come up', async 
   assert.equal(result.isError, true)
   assert.match(result.text, /Saved, but the exit is error: Connection refused/)
 })
+
+test('open_url fails only on the lines am prints for a failure, not on "error" in the URL', async () => {
+  const ok = `Starting: Intent { act=android.intent.action.VIEW dat=https://app.kora/oauth?error=access_denied pkg=com.kora }
+Status: ok
+LaunchState: COLD
+Activity: com.kora/.auth.ErrorActivity
+TotalTime: 412
+Complete`
+  const failed = `Starting: Intent { act=android.intent.action.VIEW dat=kora://nowhere }
+Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW dat=kora://nowhere flg=0x10000000 }`
+  let answer = ok
+  const phone = fakePhone((cmd) => (cmd.startsWith('am start') ? answer : ''))
+  const { call } = await connect(withSession(phone.session))
+  assert.equal((await call('open_url', { url: 'https://app.kora/oauth?error=access_denied' })).isError, false)
+  answer = ok.replace('https://app.kora/oauth?error=access_denied', 'kora://checkout/error')
+  assert.equal((await call('open_url', { url: 'kora://checkout/error' })).isError, false)
+  answer = failed
+  const result = await call('open_url', { url: 'kora://nowhere' })
+  assert.equal(result.isError, true)
+  assert.match(result.text, /unable to resolve/)
+  answer = 'Starting: Intent { dat=kora://x }\nError type 3\nError: Activity class {com.kora/.Missing} does not exist.'
+  assert.equal((await call('open_url', { url: 'kora://x' })).isError, true)
+})
+
+test('the endpoints header counts only the calls it grouped', async () => {
+  const exchanges = new Map([
+    ['a', exchange('a', { app: 'com.kora' })],
+    ['b', exchange('b', { app: 'com.other' })],
+    ['c', exchange('c', { host: 'www.googleapis.com', url: 'https://www.googleapis.com/x', path: '/x' })],
+  ])
+  const { call } = await connect(withSession({ proxy: { exchanges } }))
+  assert.match((await call('endpoints', { app: 'com.kora' })).text, /^1 endpoints from 1 of 3 captured calls/)
+})
