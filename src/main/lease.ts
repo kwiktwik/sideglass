@@ -14,7 +14,7 @@ export class PhoneLease {
     return this.holder ? { heldBy: this.holder.owner, expiresAt: this.holder.expiresAt } : null
   }
 
-  /** Claim or renew. Throws when someone else holds it. */
+  /** Claim or renew for ttlSeconds (10 s to 4 h). Throws when someone else holds it. */
   claim(owner: string, ttlSeconds: number): { heldBy: string; expiresAt: number } {
     const name = owner.trim()
     if (!name) throw new Error('Give owner: a name other agents will see, such as your agent or issue name.')
@@ -25,11 +25,14 @@ export class PhoneLease {
     return { heldBy: name, expiresAt: this.holder.expiresAt }
   }
 
-  /** Let go. Only the holder may, unless `force` (for a holder that is gone). Returns whether it was held. */
-  release(owner: string | undefined, force = false): boolean {
+  /**
+   * Let go. Only the holder may: a holder that crashed loses the claim when its time runs out.
+   * Returns whether it was held.
+   */
+  release(owner: string | undefined): boolean {
     const held = this.current()
     if (!held) return false
-    if (!force && held.heldBy !== owner?.trim()) throw new Error(`${this.busy(held)} Only they can release it (or use force when they are gone).`)
+    if (held.heldBy !== owner?.trim()) throw new Error(`${this.busy(held)} Only they can release it; otherwise it ends by itself when that time runs out.`)
     this.holder = null
     return true
   }
