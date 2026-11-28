@@ -162,6 +162,8 @@ export function DeviceScreen({ device, className }: { device: Device; className?
   }
 
   const onKey = (e: React.KeyboardEvent, action: 'down' | 'up') => {
+    // ⌘ shortcuts belong to this computer; main drops them too (keys.ts isHostShortcut).
+    if (e.key === 'Meta' || e.key === 'OS' || (action === 'down' && e.metaKey)) return
     e.preventDefault()
     const event: KeyEvent = {
       action,

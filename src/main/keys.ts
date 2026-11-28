@@ -59,8 +59,6 @@ const codeNames: Record<string, keyof typeof AndroidKeyCode> = {
   ShiftRight: 'ShiftRight',
   AltLeft: 'AltLeft',
   AltRight: 'AltRight',
-  MetaLeft: 'MetaLeft',
-  MetaRight: 'MetaRight',
   NumpadDivide: 'NumpadDivide',
   NumpadMultiply: 'NumpadMultiply',
   NumpadSubtract: 'NumpadSubtract',
@@ -75,6 +73,16 @@ export function isTypingKey(code: string, key: string, mods: { ctrl: boolean; al
   return !structural.has(code)
 }
 
+/**
+ * ⌘ (Meta) and keys pressed with it are this computer's shortcuts (⌘-Tab, ⌘-C).
+ * Android opens the all-apps drawer on a lone Meta press, so neither goes to the phone.
+ * Releases are still sent for other keys: one pressed before ⌘ must not stay down on the phone.
+ */
+export function isHostShortcut(event: { action: 'down' | 'up'; code: string; meta: boolean }): boolean {
+  if (event.code === 'MetaLeft' || event.code === 'MetaRight' || event.code === 'OSLeft' || event.code === 'OSRight') return true
+  return event.action === 'down' && event.meta
+}
+
 export function androidKeyCode(code: string): KeyCode | undefined {
   const fixed = codeNames[code]
   if (fixed) return AndroidKeyCode[fixed]
@@ -84,11 +92,10 @@ export function androidKeyCode(code: string): KeyCode | undefined {
   return undefined
 }
 
-export function metaState(mod: { alt: boolean; shift: boolean; ctrl: boolean; meta: boolean }): number {
+export function metaState(mod: { alt: boolean; shift: boolean; ctrl: boolean }): number {
   let state: number = AndroidKeyEventMeta.None
   if (mod.alt) state |= AndroidKeyEventMeta.Alt
   if (mod.shift) state |= AndroidKeyEventMeta.Shift
   if (mod.ctrl) state |= AndroidKeyEventMeta.Ctrl
-  if (mod.meta) state |= AndroidKeyEventMeta.Meta
   return state
 }

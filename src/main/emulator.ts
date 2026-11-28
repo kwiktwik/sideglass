@@ -1,6 +1,8 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, arch } from 'node:os'
+import { getServers } from 'node:dns'
+import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Adb } from './adb'
@@ -328,9 +330,29 @@ export async function startEmulator(
   else if (coldBoot) args.push('-no-snapshot-load')
   // A snapshot would restore a boot that already happened. Userdata (sign-in, apps) stays.
   if (proxyPort) args.push('-no-snapshot-save', '-writable-system', '-http-proxy', `http://127.0.0.1:${proxyPort}`)
+  args.push('-dns-server', phoneDnsServers(getServers()))
   const child = await bootEmulator(sdk, spec, log, args)
   log(`${serial} booted`)
   return { serial, process: child, adb: new Adb(sdk.adb, serial), coldBoot }
+}
+
+/**
+ * The host's own resolvers first, then public ones. The emulator otherwise uses only the host's,
+ * and a VPN's resolver often does not answer it, which leaves the phone with no DNS. Keeping the
+ * host's first preserves internal names and networks that block outside DNS. Emulators before
+ * 36.6.4 query only the first address, so loopback and 100.64.0.0/10 (Tailscale, CGNAT VPN
+ * resolvers the emulator cannot reach) are dropped, and the last of the 4 accepted slots always
+ * holds a public resolver.
+ */
+export function phoneDnsServers(host: string[]): string {
+  const own = host.filter((ip) => isIPv4(ip) && !ip.startsWith('127.') && !isCgnat(ip)).slice(0, 3)
+  return [...new Set([...own, '8.8.8.8', '1.1.1.1'])].slice(0, 4).join(',')
+}
+
+/** 100.64.0.0/10: second octet 64–127. */
+function isCgnat(ip: string): boolean {
+  const [a, b] = ip.split('.').map(Number)
+  return a === 100 && b >= 64 && b <= 127
 }
 
 /** Retry when the previous qemu still holds the console port after adb has dropped it. */

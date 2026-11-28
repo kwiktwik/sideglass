@@ -19,7 +19,7 @@ import {
 import { PushReadableStream } from '@yume-chan/stream-extra'
 import type { KeyEvent, ScreenMode, VideoPacket } from '../shared'
 import type { Adb } from './adb'
-import { androidKeyCode, isTypingKey, metaState } from './keys'
+import { androidKeyCode, isHostShortcut, isTypingKey, metaState } from './keys'
 import { Screen } from './screen'
 
 /**
@@ -244,7 +244,7 @@ export class Mirror extends EventEmitter {
   async keyEvent(event: KeyEvent): Promise<void> {
     // Still live behind the screenshots shown for a secure window, so typing a PIN works.
     const controller = this.mode === 'video' || this.secureShown ? this.controller : undefined
-    if (!controller) return
+    if (!controller || isHostShortcut(event)) return
     if (event.action === 'down' && isTypingKey(event.code, event.key, event)) {
       await controller.injectText(event.key)
       return
