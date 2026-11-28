@@ -174,10 +174,10 @@ An agent can then drive the phone and read what it sent:
 
 | Group | Tools |
 |---|---|
-| Phone | `status`, `claim_phone`, `release_phone`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
+| Phone | `status`, `claim_phone`, `release_phone`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `long_press`, `swipe`, `type_text`, `press_key`, `open_url` (deep links), `push_file`, `wait_for` (an element appears or goes, or a request arrives) |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
-| Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
-| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `app_control` (force stop, clear data, grant or revoke a permission), `set_hooks`, `clone_app` |
+| Capture | `endpoints` (calls grouped by method, host and path template with `{id}`), `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
@@ -192,7 +192,7 @@ unclaimed phone works as before. The claim binds agents only: a person in the br
 use the phone. `status` also lists `otherInput`: test drivers such as Appium, Maestro, monkey or an
 instrumentation running on the phone outside Sideglass.
 
-Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the
+Files an agent hands over (`install_apk`, `load_proto`, `push_file`) are absolute paths on the desktop. On the
 lab server, upload each file first and pass the id it returns, or a path under a folder listed in
 `SIDEGLASS_FILES`:
 

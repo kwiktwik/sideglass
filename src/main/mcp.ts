@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
@@ -18,7 +18,9 @@ import type { Upstream, UpstreamState } from '../shared'
 import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
-import type { Adb } from './adb'
+import { shellQuote, type Adb } from './adb'
+import { endpointSummary, GOOGLE_HOST } from './endpoints'
+import { isPackageName } from './store/apk'
 
 /** Where an agent's recordings and HAR files go, and the link to fetch them (lab server only). */
 export interface ArtifactStore {
@@ -113,6 +115,13 @@ export function parseUiDump(xml: string): UiNode[] {
   return nodes
 }
 
+/** The element `query` names: an exact text, description or id first, else the first that contains it. Null when none; undefined when the screen could not be read. */
+export function findElement(nodes: UiNode[] | null, query: string): UiNode | null | undefined {
+  if (!nodes) return undefined
+  const q = query.toLowerCase()
+  return nodes.find((n) => [n.text, n.desc, n.id].some((v) => v.toLowerCase() === q)) ?? nodes.find((n) => `${n.text} ${n.desc} ${n.id}`.toLowerCase().includes(q)) ?? null
+}
+
 const centre = (n: UiNode) => ({ x: Math.round((n.bounds[0] + n.bounds[2]) / 2), y: Math.round((n.bounds[1] + n.bounds[3]) / 2) })
 
 function nodeLine(n: UiNode): string {
@@ -148,6 +157,10 @@ export const CHANGES_PHONE = new Set([
   'set_network_exit',
   'clear_capture',
   'rules',
+  'long_press',
+  'open_url',
+  'app_control',
+  'push_file',
 ])
 
 /** Test drivers someone else runs on the phone (Appium, Maestro, monkey, instrumentation), from `ps -A -o ARGS`. */
@@ -213,7 +226,8 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       instructions:
         'Sideglass runs a rooted Android phone whose HTTP(S) traffic is captured. Typical loop: status → claim_phone (on a shared phone) → start_phone (if needed) → ' +
         'set_network_exit (if the app must see another country) → ' +
-        'install/launch an app → ui_tree or screenshot → tap/type → list_requests to see which API calls that caused → get_request for bodies. ' +
+        'install/launch an app → ui_tree or screenshot → tap/type → wait_for (not sleep) → list_requests to see which API calls that caused → ' +
+        'get_request for bodies. endpoints summarises everything captured for a report. ' +
         'Coordinates are screen pixels, as in screenshot and ui_tree. release_phone when done. Use it only on apps you build or are allowed to test.',
     },
   )
@@ -253,7 +267,9 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     else await adb().shell(`input tap ${Math.round(x)} ${Math.round(y)}`)
   }
   const uiTree = async (): Promise<UiNode[]> => {
-    const out = await adb().shell('uiautomator dump /sdcard/sg-ui.xml >/dev/null 2>&1; cat /sdcard/sg-ui.xml; rm -f /sdcard/sg-ui.xml', 30_000)
+    // One file per call: two agents (or wait_for and ui_tree) dumping at once must not read each other's half-written file.
+    const file = `/sdcard/sg-ui-${randomBytes(6).toString('hex')}.xml`
+    const out = await adb().shell(`uiautomator dump ${file} >/dev/null 2>&1; cat ${file}; rm -f ${file}`, 30_000)
     if (!out.includes('<hierarchy')) throw new Error('The phone did not return its screen layout (a secure or animating screen?). Try screenshot.')
     return parseUiDump(out)
   }
@@ -448,10 +464,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     ({ x, y, element }) =>
       guarded(async () => {
         if (element) {
-          const q = element.toLowerCase()
-          const nodes = await uiTree()
-          const exact = nodes.find((n) => [n.text, n.desc, n.id].some((v) => v.toLowerCase() === q))
-          const found = exact ?? nodes.find((n) => `${n.text} ${n.desc} ${n.id}`.toLowerCase().includes(q))
+          const found = findElement(await uiTree(), element)
           if (!found) return fail(`No element matches "${element}". Call ui_tree to see what is on screen.`)
           const c = centre(found)
           await tap(c.x, c.y)
@@ -528,7 +541,6 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     (q) =>
       guarded(() => {
         const s = session()
-        const google = /(^|\.)(google|googleapis|gstatic|gvt\d|googleusercontent|doubleclick|google-analytics|app-measurement|firebaseinstallations\.googleapis)\.com$|(^|\.)android\.com$/
         const hideGoogle = q.hide_google ?? true
         const rows = [...s.proxy.exchanges.values()]
           .filter((e) => !q.contains || e.url.toLowerCase().includes(q.contains.toLowerCase()))
@@ -536,7 +548,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           .filter((e) => !q.method || e.method === q.method.toUpperCase())
           .filter((e) => q.status === undefined || e.status === q.status)
           .filter((e) => q.since === undefined || e.startedAt >= q.since)
-          .filter((e) => !hideGoogle || !google.test(e.host))
+          .filter((e) => !hideGoogle || !GOOGLE_HOST.test(e.host))
         const limit = Math.min(500, q.limit ?? 50)
         const shown = rows.slice(-limit).map((e) => requestLine(summarize(e)))
         return text(
@@ -768,7 +780,181 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   )
 
   server.registerTool(
+    'endpoints',
+    {
+      description:
+        'Every API endpoint this live session captured (saved history is not grouped), grouped by method + host + path template (ids, numbers, uuids and tokens collapse to {id}), ' +
+        'busiest first, with count, status codes, apps, first/last seen and an example request id for get_request. Start a report here.',
+      inputSchema: {
+        app: z.string().optional(),
+        since: z.number().optional().describe('ms epoch'),
+        hide_google: z.boolean().optional().describe('Hide Google and Android system hosts (default true)'),
+      },
+    },
+    ({ app, since, hide_google }) =>
+      guarded(() => {
+        const rows = [...session().proxy.exchanges.values()].map(summarize)
+        const groups = endpointSummary(rows, { app, since, hideGoogle: hide_google })
+        const grouped = groups.reduce((n, g) => n + g.count, 0)
+        const time = (ms: number) => new Date(ms).toISOString().slice(11, 19)
+        const lines = groups.map(
+          (g) =>
+            `${String(g.count).padStart(4)}  ${g.method} ${g.host}${g.path}  [${Object.entries(g.statuses)
+              .map(([k, v]) => `${k}×${v}`)
+              .join(' ')}]  ${time(g.firstSeen)}–${time(g.lastSeen)}  e.g. ${g.exampleId}${g.apps.length ? `  ${g.apps.join(',')}` : ''}`,
+        )
+        return text(`${groups.length} endpoints from ${grouped} of ${rows.length} captured calls\n${lines.join('\n') || '(none yet: use the app, then ask again)'}`)
+      }),
+  )
+
+  server.registerTool(
+    'wait_for',
+    {
+      description:
+        'Wait until an element appears (or with gone, disappears), and/or a request whose URL contains request_contains is captured. ' +
+        'Returns what matched, or an error at timeout. Use instead of sleeping and dumping the screen again.',
+      inputSchema: {
+        element: z.string().optional().describe('Text, description or resource id, as tap matches it'),
+        gone: z.boolean().optional().describe('Wait for element to disappear instead'),
+        request_contains: z.string().optional(),
+        since: z.number().optional().describe('For request_contains: count requests from this ms epoch. Default 3 s before this call'),
+        timeout_ms: z.number().optional().describe('Default 10000, max 120000'),
+      },
+    },
+    ({ element, gone, request_contains, since, timeout_ms }) =>
+      guarded(async () => {
+        if (!element && !request_contains) return fail('Give element, request_contains or both.')
+        const started = Date.now()
+        const from = since ?? started - 3_000
+        const deadline = started + Math.min(120_000, Math.max(0, timeout_ms ?? 10_000))
+        const needle = request_contains?.toLowerCase()
+        let uiDone = !element
+        let requestDone = !needle
+        const matched: Record<string, unknown> = {}
+        for (;;) {
+          if (!requestDone) {
+            const hit = [...session().proxy.exchanges.values()].find((e) => e.startedAt >= from && e.url.toLowerCase().includes(needle!))
+            if (hit) {
+              requestDone = true
+              matched.request = requestLine(summarize(hit))
+            }
+          }
+          if (!uiDone) {
+            const found = findElement(await uiTree().catch(() => null), element!)
+            if (found !== undefined && Boolean(found) !== Boolean(gone)) {
+              uiDone = true
+              matched.element = found ? nodeLine(found).trim() : `"${element}" is gone`
+            }
+          }
+          if (uiDone && requestDone) return text({ ...matched, waitedMs: Date.now() - started })
+          if (Date.now() >= deadline) {
+            const waiting = [!uiDone && `element "${element}" to ${gone ? 'disappear' : 'appear'}`, !requestDone && `a request containing "${request_contains}"`]
+            return fail(`Timed out after ${Date.now() - started} ms waiting for ${waiting.filter(Boolean).join(' and ')}.${Object.keys(matched).length ? ` Matched so far: ${JSON.stringify(matched)}` : ''}`)
+          }
+          await settle(500)
+        }
+      }),
+  )
+
+  server.registerTool(
+    'long_press',
+    {
+      description: 'Press and hold at a point (pixels) or on the element matching `element`, for ms (default 800).',
+      inputSchema: { x: z.number().optional(), y: z.number().optional(), element: z.string().optional(), ms: z.number().optional() },
+    },
+    ({ x, y, element, ms }) =>
+      guarded(async () => {
+        let point = x !== undefined && y !== undefined ? { x: Math.round(x), y: Math.round(y) } : null
+        let label = `${point?.x},${point?.y}`
+        if (element) {
+          const found = findElement(await uiTree(), element)
+          if (!found) return fail(`No element matches "${element}". Call ui_tree to see what is on screen.`)
+          point = centre(found)
+          label = nodeLine(found).trim()
+        }
+        if (!point) return fail('Give x and y, or element.')
+        const hold = Math.round(Math.min(10_000, Math.max(300, ms ?? 800)))
+        controller.note('capture', 'tap', `Long press at ${point.x},${point.y} (agent)`)
+        await adb().shell(`input swipe ${point.x} ${point.y} ${point.x} ${point.y} ${hold}`, hold + 10_000)
+        await settle()
+        return text(`Long-pressed ${label} for ${hold} ms`)
+      }),
+  )
+
+  server.registerTool(
+    'open_url',
+    {
+      description: 'Open a URL or deep link on the phone (am start -a VIEW -d <url>), optionally in one app.',
+      inputSchema: { url: z.string().max(4000), package: z.string().optional().describe('Only this app may handle it') },
+    },
+    ({ url, package: pkg }) =>
+      guarded(async () => {
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) return fail('Give a URL with a scheme, such as https://… or myapp://…')
+        if (pkg && !isPackageName(pkg)) return fail('That is not a package name.')
+        controller.note('capture', 'key', `Open ${url.slice(0, 80)} (agent)`)
+        const out = await adb().shell(`am start -W -a android.intent.action.VIEW -d ${shellQuote(url)}${pkg ? ` ${pkg}` : ''}`, 30_000)
+        await settle()
+        // With -W, am prints its failure lines to stdout. Match those lines only: a launch that worked
+        // still echoes the URL, which may contain "error" (oauth?error=…, /checkout/error).
+        if (/^Error:|^Error type \d+/m.test(out)) return fail(out.trim())
+        return text(out.trim())
+      }),
+  )
+
+  server.registerTool(
+    'app_control',
+    {
+      description:
+        'force_stop an app; clear_data WIPES the app’s local data (logins, databases, preferences, files: like a fresh install); ' +
+        'grant or revoke a runtime permission (e.g. android.permission.CAMERA).',
+      inputSchema: {
+        package: z.string(),
+        action: z.enum(['force_stop', 'clear_data', 'grant', 'revoke']),
+        permission: z.string().optional(),
+      },
+    },
+    ({ package: pkg, action, permission }) =>
+      guarded(async () => {
+        if (!isPackageName(pkg)) return fail('That is not a package name.')
+        if (action === 'force_stop') {
+          await adb().shell(`am force-stop ${pkg}`)
+          return text(`Stopped ${pkg}.`)
+        }
+        if (action === 'clear_data') {
+          const out = (await adb().shell(`pm clear ${pkg}`)).trim()
+          return /Success/.test(out) ? text(`Wiped the local data of ${pkg}.`) : fail(out || 'pm clear failed')
+        }
+        if (!permission || !/^[\w.]+$/.test(permission)) return fail('Give permission, such as android.permission.POST_NOTIFICATIONS.')
+        const out = (await adb().shell(`pm ${action} ${pkg} ${permission} 2>&1`)).trim()
+        if (out) return fail(out)
+        return text(`${action === 'grant' ? 'Granted' : 'Revoked'} ${permission} for ${pkg}.`)
+      }),
+  )
+
+  server.registerTool(
+    'push_file',
+    {
+      description:
+        'Copy a file onto the phone, e.g. a CSV to import. Desktop: absolute path. Lab: upload id (POST /d/<n>/upload) or uploaded path. ' +
+        'dest defaults to /sdcard/Download/<name>; the media scanner is told, so file pickers see it.',
+      inputSchema: { path: z.string(), dest: z.string().optional() },
+    },
+    ({ path, dest }) =>
+      guarded(async () => {
+        const [local] = artifacts.localFiles([path])
+        const target = dest ?? `/sdcard/Download/${basename(local)}`
+        if (!target.startsWith('/') || /[\n\r]/.test(target)) return fail('dest must be an absolute path on the phone.')
+        await adb().exec(['push', local, target], 300_000)
+        await adb()
+          .shell(`am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d ${shellQuote(`file://${target}`)} >/dev/null 2>&1`)
+          .catch(() => undefined)
+        return text(`Pushed to ${target}.`)
+      }),
+  )
+
+  server.registerTool(
     'network_exit',
+
     { description: "Where the phone's captured traffic leaves the internet: off (this computer), an SSH tunnel or a proxy, and its exit IP and country." },
     () => guarded(() => text(exitReport(controller.upstream.state, controller.settings().upstream))),
   )
