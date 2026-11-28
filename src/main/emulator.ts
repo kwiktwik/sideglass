@@ -292,11 +292,20 @@ export async function startEmulator(
 /**
  * The host's own resolvers first, then public ones. The emulator otherwise uses only the host's,
  * and a VPN's resolver often does not answer it, which leaves the phone with no DNS. Keeping the
- * host's first preserves internal names and networks that block outside DNS. At most 4 are accepted.
+ * host's first preserves internal names and networks that block outside DNS. Emulators before
+ * 36.6.4 query only the first address, so loopback and 100.64.0.0/10 (Tailscale, CGNAT VPN
+ * resolvers the emulator cannot reach) are dropped, and the last of the 4 accepted slots always
+ * holds a public resolver.
  */
 export function phoneDnsServers(host: string[]): string {
-  const own = host.filter((ip) => isIPv4(ip) && !ip.startsWith('127.'))
+  const own = host.filter((ip) => isIPv4(ip) && !ip.startsWith('127.') && !isCgnat(ip)).slice(0, 3)
   return [...new Set([...own, '8.8.8.8', '1.1.1.1'])].slice(0, 4).join(',')
+}
+
+/** 100.64.0.0/10: second octet 64–127. */
+function isCgnat(ip: string): boolean {
+  const [a, b] = ip.split('.').map(Number)
+  return a === 100 && b >= 64 && b <= 127
 }
 
 /** Retry when the previous qemu still holds the console port after adb has dropped it. */
