@@ -42,8 +42,8 @@ D1 made from the same migrations.
 
 Sign-in is our shared auth worker, `thecurio-auth` (kwiktwik/thecurious `apps/auth`), app `sideglass`, over the
 `AUTH` service binding (entrypoint `SideglassAuth`). Email magic link and Google only; there is no GitHub, and no
-OAuth client or sign-in token lives in this worker. Real sign-in needs thecurious#2968 deployed; until then sign-in
-answers 503, and tests use the in-memory `test/fake-auth.ts`.
+OAuth client or sign-in token lives in this worker. `thecurio-auth` with `SideglassAuth` is deployed; `wrangler dev`
+calls it through the remote binding. Tests use the in-memory `test/fake-auth.ts`.
 
 - **Magic link:** `createMagicLink` makes the token; this worker emails `/auth/magic#token=…` (Resend). **Google:**
   `POST /auth/google` sends the browser to `https://auth.kwiktwik.com/google/start?app=sideglass`, which returns to
