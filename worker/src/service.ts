@@ -567,7 +567,7 @@ export class CloudService {
       // A session for another workspace is answered as if it did not exist (X-01).
       if (notices.some((notice) => notice.workspaceId !== principal.workspace.id)) throw new CloudError(404, 'session', 'No such checkout session.')
       for (const notice of notices) {
-        if (!(await this.store.notices.has(notice.eventId))) await this.applyNotice(notice, principal.workspace)
+        await this.applyNotice(notice, principal.workspace)
       }
       confirmed = notices.length > 0
     }
@@ -581,10 +581,6 @@ export class CloudService {
     let applied = 0
     let ignored = 0
     for (const notice of notices) {
-      if (await this.store.notices.has(notice.eventId)) {
-        ignored++
-        continue
-      }
       // Invoices often carry only the customer and subscription. Match the workspace by those.
       const workspace =
         (notice.workspaceId ? await this.store.workspaces.byId(notice.workspaceId) : null) ??
@@ -596,21 +592,26 @@ export class CloudService {
         ignored++
         continue
       }
-      await this.applyNotice(notice, workspace)
+      // The insert is the replay check: the event id is the primary key, so a second delivery,
+      // even one that overlaps the first, stores nothing and applies nothing.
+      if (!(await this.applyNotice(notice, workspace))) {
+        ignored++
+        continue
+      }
       applied++
     }
     return { applied, ignored }
   }
 
-  private async applyNotice(notice: BillingNotice, workspace: Workspace): Promise<void> {
-    await this.store.notices.add({ ...notice, workspaceId: workspace.id })
-    if (notice.customerId && notice.occurredAt >= workspace.customerEventAt) {
-      workspace.customerId = notice.customerId
-      workspace.customerEventAt = notice.occurredAt
-    }
-    if (notice.subscriptionId) workspace.subscriptionId = notice.subscriptionId
-    await this.store.workspaces.put(workspace)
+  /**
+   * Stores the notice once (its event id is the primary key) and re-folds the workspace. The plan,
+   * customer and subscription all come from the fold of every stored notice in event time, so a late
+   * or replayed event cannot move them back. Returns false when the event was already stored.
+   */
+  private async applyNotice(notice: BillingNotice, workspace: Workspace): Promise<boolean> {
+    if (!(await this.store.notices.add({ ...notice, workspaceId: workspace.id }))) return false
     await this.reconcile(workspace)
+    return true
   }
 
   async capacity(principal: Principal) {
@@ -1606,17 +1607,16 @@ export class CloudService {
 
   private async reconcile(workspace: Workspace): Promise<BillingView> {
     const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
-    let changed = false
-    if (view.customerId && view.customerId !== workspace.customerId) {
-      workspace.customerId = view.customerId
-      changed = true
-    }
     await this.applyCapacity(workspace, view.plan)
-    if (workspace.appliedPlan !== view.plan) {
-      workspace.appliedPlan = view.plan
-      changed = true
+    const billing = {
+      customerId: view.customerId ?? workspace.customerId,
+      subscriptionId: view.subscriptionId ?? workspace.subscriptionId,
+      appliedPlan: view.plan,
     }
-    if (changed) await this.store.workspaces.put(workspace)
+    if (billing.customerId !== workspace.customerId || billing.subscriptionId !== workspace.subscriptionId || billing.appliedPlan !== workspace.appliedPlan) {
+      Object.assign(workspace, billing)
+      await this.store.workspaces.setBilling(workspace.id, billing)
+    }
     return view
   }
 
