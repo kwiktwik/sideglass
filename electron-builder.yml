@@ -63,4 +63,4 @@ linux:
     - AppImage
     - deb
   category: Development
-  maintainer: Sideglass contributors <138751239+kwik-twik@users.noreply.github.com>
+  maintainer: Sideglass <hello.kwiktwik@gmail.com>
