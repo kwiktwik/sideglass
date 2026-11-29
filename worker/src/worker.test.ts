@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { foldBilling, GRACE_MS, HmacBilling, type BillingProvider, type PortalFlow } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { diffListing, diffObfuscated, maskSecret } from './diff'
-import { handle } from './app'
+import { app, handle } from './app'
 import { LEGAL } from './legal'
 import { parsePlayListing } from './listing'
 import { d1Store } from './store'
@@ -16,7 +16,8 @@ import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
 import { parseStripeWebhook, stripeCancelAtPeriodEnd, stripeCheckout, stripeConfirmCheckout, stripePortal, type StripeConfig } from './stripe'
 import { assertPublicHost, dohResolver, isPublicAddress, makePublicFetch, publicFetch, publicFetcher } from './net'
-import { githubProvider, googleProvider } from './oauth'
+import { FakeAuth } from '../test/fake-auth'
+import { safeNext } from './service'
 import { CRONS, TICK_MS } from './tick'
 import { WatchAlarmCore, durableScheduler, type AlarmStorage } from './scheduler'
 import type { ExportBucket } from './service'
@@ -38,7 +39,7 @@ const databases = new WeakMap<CloudService, SqliteD1>()
 /** A service on a fresh migrated D1 (node:sqlite), as the Worker runs it on D1. */
 function testCloud(deps: Omit<CloudDeps, 'store'>): CloudService {
   const { d1, store } = testStore()
-  const cloud = new CloudService({ ...deps, store })
+  const cloud = new CloudService({ auth: new FakeAuth(deps.clock), ...deps, store })
   databases.set(cloud, d1)
   return cloud
 }
@@ -69,10 +70,7 @@ function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) 
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const billing = new HmacBilling(SECRET, 'https://billing.test')
-  const identities = new Map<string, { email: string; name: string | null }>([
-    ['google-ok', { email: 'ada@example.com', name: 'Ada' }],
-    ['github-ok', { email: 'grace@example.com', name: 'Grace' }],
-  ])
+  const auth = new FakeAuth(clock)
   const cloud = testCloud({
     mailer,
     billing,
@@ -85,33 +83,52 @@ function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) 
     resolve,
     hostRpm,
     enforcePlans: true,
-    oauth: {
-      google: {
-        authorizationUrl: (state) => `https://accounts.google.com/o/oauth2/v2/auth?state=${state}`,
-        exchange: async (code) => {
-          const found = identities.get(code)
-          if (!found) throw new Error('denied')
-          return { provider: 'google', subject: code, ...found }
-        },
-      },
-      github: {
-        authorizationUrl: (state) => `https://github.com/login/oauth/authorize?state=${state}`,
-        exchange: async (code) => {
-          const found = identities.get(code)
-          if (!found) throw new Error('denied')
-          return { provider: 'github', subject: code, ...found }
-        },
-      },
-    },
+    auth,
   })
-  return { cloud, mailer, clock, billing }
+  return { cloud, mailer, clock, billing, auth }
+}
+
+/** Opens an emailed magic link through thecurio-auth (the fake) with the policies accepted on the page. */
+async function consume(cloud: CloudService, token: string, accepted: unknown = legal): Promise<{ token: string; email: string; workspaceId: string }> {
+  const signedIn = await cloud.signIn({ provider: 'email', token }, accepted)
+  if (!signedIn.account) throw new Error('no account: the policies were not accepted')
+  return { token: signedIn.token, ...signedIn.account }
 }
 
 async function signUp(cloud: CloudService, mailer: Inbox, email: string) {
   await cloud.requestMagicLink({ email, legal })
   const token = /token=([0-9a-f]+)/.exec(mailer.sent.at(-1)?.text ?? '')?.[1]
   assert.ok(token)
-  return cloud.consumeMagicLink(token)
+  return consume(cloud, token)
+}
+
+type Call = (path: string, init?: RequestInit) => Promise<Response>
+
+/**
+ * Opens an emailed link as a browser does: the page loads without the credential (it is in the fragment),
+ * then its script posts it to POST /auth/session, which sets the session cookie.
+ */
+async function openLink(call: Call, url: string, extra: Record<string, string> = {}): Promise<{ status: number; cookie: string; next: string | null; setCookie: string }> {
+  const link = new URL(url)
+  assert.equal(link.search, '', 'the credential is never in the query string')
+  const page = await call(link.pathname)
+  assert.equal(page.status, 200)
+  assert.match(await page.text(), /<script src="\/assets\/signin\.js" defer><\/script>/)
+  const fragment = new URLSearchParams(link.hash.slice(1))
+  const token = fragment.get('token')
+  const code = fragment.get('thecurio_code')
+  const credential = token ? { provider: 'email', token } : { provider: 'web', code }
+  const res = await call('/auth/session', { method: 'POST', headers: { 'content-type': 'application/json', origin: link.origin, ...extra }, body: JSON.stringify({ credential, next: fragment.get('next') ?? '' }) })
+  const setCookie = res.headers.getSetCookie().join('\n')
+  const next = res.ok ? ((await res.json()) as { next: string }).next : null
+  const session = res.headers.getSetCookie().find((cookie) => /^(__Host-)?sg_session=./.test(cookie)) ?? ''
+  return { status: res.status, cookie: session.split(';')[0], next, setCookie }
+}
+
+function linkIn(mail: Mail | undefined): string {
+  const url = /https?:\/\/\S+/.exec(mail?.text ?? '')?.[0]
+  assert.ok(url, 'a link in the email')
+  return url
 }
 
 function listing(version: string, patch: Record<string, unknown> = {}) {
@@ -133,21 +150,33 @@ test('a new account reaches a personal workspace immediately, and sign-up stores
   assert.equal(me.entitlements.plan, 'free')
   const [user] = rows(cloud, 'users')
   assert.equal(rows(cloud, 'workspaces').filter((workspace) => workspace.owner_id === user.id).length, 1)
-  await assert.rejects(() => cloud.consumeMagicLink(/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? ''), /already used/)
+  await assert.rejects(() => consume(cloud, /token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? ''), /already used/)
+  // Keyed on thecurio-auth's user id, not the email.
+  assert.match(String(user.auth_user_id), /^[0-9a-f-]{36}$/)
 })
 
-test('Google and GitHub sign-in create an account only after the policies are accepted', async () => {
-  const { cloud } = setup()
-  await assert.rejects(() => cloud.finishOAuth({ provider: 'google', code: 'google-ok', state: 'missing' }), /expired/)
-  const started = await cloud.startOAuth({ provider: 'google', legal })
-  const state = new URL(started.url).searchParams.get('state')
-  const session = await cloud.finishOAuth({ provider: 'google', code: 'google-ok', state })
-  assert.equal(session.email, 'ada@example.com')
-  assert.equal((await cloud.me(session.token)).legal.aup, LEGAL.aup)
-  const again = await cloud.startOAuth({ provider: 'github' })
-  const githubState = new URL(again.url).searchParams.get('state')
-  // Existing address is not required to accept again. A brand-new GitHub email is.
-  await assert.rejects(() => cloud.finishOAuth({ provider: 'github', code: 'github-ok', state: githubState }), /Accept the terms/)
+test('Google sign-in through thecurio-auth makes the account only once the policies are accepted', async () => {
+  const { cloud, auth } = setup()
+  // Accepted on the sign-in page (kept in the browser across the trip to auth.kwiktwik.com).
+  const accepted = await cloud.signIn({ provider: 'web', code: auth.googleCode('ada@example.com', 'Ada') }, legal)
+  assert.equal(accepted.account?.email, 'ada@example.com')
+  assert.equal((await cloud.me(accepted.token)).legal.aup, LEGAL.aup)
+  assert.equal((await cloud.me(accepted.token)).name, 'Ada')
+  // An existing person is not asked again.
+  const again = await cloud.signIn({ provider: 'web', code: auth.googleCode('ada@example.com') })
+  assert.equal(again.account?.workspaceId, accepted.account?.workspaceId)
+  // A brand-new person without acceptance gets a session but no account, until they accept.
+  const fresh = await cloud.signIn({ provider: 'web', code: auth.googleCode('grace@example.com', 'Grace') })
+  assert.equal(fresh.account, null)
+  await assert.rejects(() => cloud.principalFromToken(fresh.token), /Accept the policies/)
+  await assert.rejects(() => cloud.acceptSignup(fresh.token, { ...legal, terms: '1999-01-01' }), /Accept the terms/)
+  const made = await cloud.acceptSignup(fresh.token, legal)
+  assert.equal(made.email, 'grace@example.com')
+  assert.equal((await cloud.principalFromToken(fresh.token)).workspace.id, made.workspaceId)
+  // A used Google code is refused by auth.
+  const code = auth.googleCode('ada@example.com')
+  await cloud.signIn({ provider: 'web', code })
+  await assert.rejects(() => cloud.signIn({ provider: 'web', code }), /already used/)
 })
 
 test('the desktop device-code flow returns one session token after approval', async () => {
@@ -484,8 +513,13 @@ test('the HTML sign-up refuses without acceptance, and the dashboard asks for a 
   assert.equal(rows(cloud, 'users').length, 0)
   const sent = await call('/login', form({ email: 'html@example.com', accept: 'yes', ...legal }))
   assert.equal(sent.status, 200)
-  const consumed = await call(`/auth/magic?token=${/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1]}`)
-  const cookie = consumed.headers.get('set-cookie') ?? ''
+  // The acceptance rides in a host-only cookie until the account exists.
+  const signup = (sent.headers.get('set-cookie') ?? '').split(';')[0]
+  assert.match(signup, /^__Host-sg_signup=/)
+  const opened = await openLink(call, linkIn(mailer.sent[0]), { cookie: signup })
+  assert.equal(opened.next, '/dashboard')
+  assert.match(opened.setCookie, /__Host-sg_signup=; .*Max-Age=0/, 'the signup cookie is cleared once used')
+  const cookie = opened.cookie
   const signedUp = (await cloud.store.users.byEmail('html@example.com'))!
   assert.equal(signedUp.legal.terms, LEGAL.terms)
   assert.doesNotMatch(await (await call('/dashboard', { headers: { cookie } })).text(), /action="\/dashboard\/legal"/)
@@ -507,11 +541,22 @@ test('HTML sign-in lands on a dashboard that shows the email', async () => {
   assert.equal(refused.status, 400)
   const sent = await call('/v1/auth/magic-link', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'page@example.com', legal }) })
   assert.equal(sent.status, 200)
-  const token = /token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1]
-  const consumed = await call(`/auth/magic?token=${token}`)
-  assert.equal(consumed.status, 303)
-  const cookie = consumed.headers.get('set-cookie') ?? ''
-  assert.match(cookie, /sg_session=/)
+  // Opened in another browser, with no signup cookie: the account is made after accepting there.
+  const opened = await openLink(call, linkIn(mailer.sent[0]))
+  assert.equal(opened.status, 200)
+  assert.equal(opened.next, '/welcome?next=%2Fdashboard')
+  // Over https the session is a __Host- cookie: Secure, host-only, Path=/, out of reach of scripts.
+  assert.match(opened.cookie, /^__Host-sg_session=/)
+  for (const flag of ['HttpOnly', 'Secure', 'Path=/', 'SameSite=Lax']) assert.ok(opened.setCookie.includes(flag), flag)
+  assert.doesNotMatch(opened.setCookie, /Domain=/i)
+  const cookie = opened.cookie
+  const early = await call('/dashboard', { headers: { cookie } })
+  assert.equal(early.status, 303)
+  assert.equal(early.headers.get('location'), '/welcome?next=%2Fdashboard')
+  assert.match(await (await call('/welcome?next=/dashboard')).text(), /Create account/)
+  const welcomed = await call('/welcome', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test', cookie }, body: new URLSearchParams({ accept: 'yes', ...legal, next: '/dashboard' }).toString() })
+  assert.equal(welcomed.status, 303)
+  assert.equal(welcomed.headers.get('location'), '/dashboard')
   const dashboard = await call('/dashboard', { headers: { cookie } })
   const html = await dashboard.text()
   assert.equal(dashboard.status, 200)
@@ -836,13 +881,14 @@ test('the store survives a restart on the same database and a share link is refu
   try {
     const first = testStore(file)
     const mailer = new Inbox()
-    const cloud = new CloudService({ store: first.store, mailer, masterKey: 'test-master-key', enforcePlans: true })
+    const auth = new FakeAuth()
+    const cloud = new CloudService({ store: first.store, mailer, masterKey: 'test-master-key', enforcePlans: true, auth })
     const session = await signUp(cloud, mailer, 'share@example.com')
     const who = await cloud.principalFromToken(session.token)
     await assert.rejects(() => cloud.createShare(who, { title: 'Capture', calls: [] }), /share link/)
     first.d1.close()
     const reopened = new SqliteD1(file)
-    const restored = new CloudService({ store: d1Store(reopened), masterKey: 'test-master-key' })
+    const restored = new CloudService({ store: d1Store(reopened), masterKey: 'test-master-key', auth })
     assert.equal((await restored.store.users.byEmail('share@example.com'))?.email, 'share@example.com')
     assert.equal((await restored.me(session.token)).email, 'share@example.com')
     reopened.close()
@@ -880,13 +926,11 @@ function stripeSetup() {
 test('without a mailer, email sign-in is refused instead of pretending a link was sent', async () => {
   const cloud = testCloud({ origin: 'https://cloud.test', masterKey: 'k' })
   await assert.rejects(() => cloud.requestMagicLink({ email: 'a@example.com', legal }), (error: Error & { status?: number }) => error.status === 503 && /not set up/.test(error.message))
-  assert.equal(rows(cloud, 'magic_links').length, 0)
   const response = await handle(new Request('https://cloud.test/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' }, body: 'email=a%40example.com&accept=yes' }), cloud)
   assert.equal(response.status, 503)
   assert.doesNotMatch(await response.text(), /Check your email/)
   const failing = testCloud({ origin: 'https://cloud.test', masterKey: 'k', mailer: { send: async () => { throw new Error('provider down') } } })
   await assert.rejects(() => failing.requestMagicLink({ email: 'a@example.com', legal }), /could not be sent/)
-  assert.equal(rows(failing, 'magic_links').length, 0)
 })
 
 test('Stripe invoices find the workspace, past_due starts the grace, and a canceled plan returns to Free', async () => {
@@ -1126,26 +1170,13 @@ test('app alerts and channel tests count against the hourly alert cap', async ()
   assert.equal(mailer.sent.length - before, max)
 })
 
-test('OAuth refuses an email the provider has not verified', async () => {
-  const google = googleProvider('id', 'secret', async (url) => {
-    if (String(url).includes('token')) return Response.json({ access_token: 'at' })
-    return Response.json({ sub: '1', email: 'victim@example.com', email_verified: false })
-  })
-  await assert.rejects(() => google.exchange('code', 'https://cloud.test/cb'), /not verified/)
-  const github = githubProvider('id', 'secret', async (url) => {
-    const href = String(url)
-    if (href.includes('access_token')) return Response.json({ access_token: 'at' })
-    if (href.endsWith('/user/emails')) return Response.json([{ email: 'me@example.com', primary: true, verified: true }, { email: 'victim@example.com', primary: false, verified: false }])
-    return Response.json({ id: 7, login: 'me', email: 'victim@example.com' })
-  })
-  assert.equal((await github.exchange('code', 'https://cloud.test/cb')).email, 'me@example.com')
-  const unverified = githubProvider('id', 'secret', async (url) => {
-    const href = String(url)
-    if (href.includes('access_token')) return Response.json({ access_token: 'at' })
-    if (href.endsWith('/user/emails')) return Response.json([{ email: 'victim@example.com', primary: true, verified: false }])
-    return Response.json({ id: 7, login: 'me', email: 'victim@example.com' })
-  })
-  await assert.rejects(() => unverified.exchange('code', 'https://cloud.test/cb'), /did not share/)
+test('an account needs a verified email from thecurio-auth', async () => {
+  const { cloud, auth } = setup()
+  // auth returns no email when the provider has not verified one.
+  const original = auth.openSession.bind(auth)
+  auth.openSession = async (credential) => ({ ...(await original(credential)), email: null })
+  await assert.rejects(() => cloud.signIn({ provider: 'web', code: auth.googleCode('victim@example.com') }, legal), /verified email/)
+  assert.equal(rows(cloud, 'users').length, 0)
 })
 
 test('the desktop token mints a one-time link to the watches page, which lists changes and adds alert channels', async () => {
@@ -1178,12 +1209,12 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   assert.equal(minted.status, 200)
   const link = new URL(((await minted.json()) as { url: string }).url)
   assert.equal(link.origin, 'https://cloud.test')
-  const landed = await call(`${link.pathname}${link.search}`)
-  assert.equal(landed.status, 303)
-  assert.equal(landed.headers.get('location'), '/dashboard/watches')
-  const cookie = (landed.headers.get('set-cookie') ?? '').split(';')[0]
-  assert.match(cookie, /^sg_session=/)
-  assert.equal((await call(`${link.pathname}${link.search}`)).status, 400, 'the link works once')
+  const landed = await openLink(call, link.toString())
+  assert.equal(landed.status, 200)
+  assert.equal(landed.next, '/dashboard/watches')
+  const cookie = landed.cookie
+  assert.match(cookie, /^__Host-sg_session=/)
+  assert.equal((await openLink(call, link.toString())).status, 400, 'the link works once')
 
   const page = await call('/dashboard/watches', { headers: { cookie } })
   const html = await page.text()
@@ -1225,37 +1256,33 @@ test('the desktop token mints a one-time link to the watches page, which lists c
 // --- single-use credentials when D1 round trips overlap (review round 1) ---
 
 /** A service on a D1 that waits on every statement, so two requests interleave as they would on real D1. */
-function slowSetup(exchanges?: { count: number }) {
+function slowSetup() {
   const { d1, store } = testStore(undefined, 15)
   const mailer = new Inbox()
-  const cloud = new CloudService({
-    store,
-    mailer,
-    masterKey: 'test-master-key',
-    origin: 'https://cloud.test',
-    oauth: {
-      google: {
-        authorizationUrl: (state) => `https://accounts.google.com/o/oauth2/v2/auth?state=${state}`,
-        exchange: async () => {
-          if (exchanges) exchanges.count++
-          return { provider: 'google', subject: 'g', email: 'race@example.com', name: null }
-        },
-      },
-    },
-  })
-  return { cloud, mailer, d1, store }
+  const auth = new FakeAuth()
+  const cloud = new CloudService({ store, mailer, masterKey: 'test-master-key', origin: 'https://cloud.test', auth })
+  return { cloud, mailer, d1, store, auth }
 }
 
-test('two overlapping uses of one magic link give one session', async () => {
-  const { cloud, mailer, d1 } = slowSetup()
-  await signUp(cloud, mailer, 'race@example.com')
-  await cloud.requestMagicLink({ email: 'race@example.com' })
+test('two first sign-ins at once make one account and one personal workspace', async () => {
+  const { cloud, mailer, d1, auth } = slowSetup()
+  // Two links for the same new email, opened together.
+  await cloud.requestMagicLink({ email: 'twice@example.com', legal })
+  await cloud.requestMagicLink({ email: 'twice@example.com', legal })
+  const [first, second] = mailer.sent.map((mail) => /token=([0-9a-f]+)/.exec(mail.text)?.[1] ?? '')
+  const [a, b] = await Promise.all([consume(cloud, first), consume(cloud, second)])
+  assert.equal(a.workspaceId, b.workspaceId)
+  assert.equal(d1.rows('users').length, 1)
+  assert.equal(d1.rows('workspaces').length, 1)
+  assert.equal(d1.rows('workspaces')[0].name, 'Personal')
+  // A link and Google for the same new email, at once; Google's name is kept whichever wins.
+  await cloud.requestMagicLink({ email: 'race@example.com', legal })
   const token = /token=([0-9a-f]+)/.exec(mailer.sent.at(-1)?.text ?? '')?.[1] ?? ''
-  const before = d1.rows('sessions').length
-  const results = await Promise.allSettled([cloud.consumeMagicLink(token), cloud.consumeMagicLink(token)])
-  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
-  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /already used/)
-  assert.equal(d1.rows('sessions').length, before + 1)
+  const [byLink, byGoogle] = await Promise.all([consume(cloud, token), cloud.signIn({ provider: 'web', code: auth.googleCode('race@example.com', 'Race') }, legal)])
+  assert.equal(byLink.workspaceId, byGoogle.account?.workspaceId)
+  assert.equal(d1.rows('users').filter((row) => row.email === 'race@example.com').length, 1)
+  assert.equal(d1.rows('users').find((row) => row.email === 'race@example.com')?.name, 'Race')
+  assert.equal(d1.rows('workspaces').length, 2)
 })
 
 test('two overlapping polls of an approved device code hand the session to one of them', async () => {
@@ -1278,16 +1305,6 @@ test('two overlapping approvals of one device code approve it once', async () =>
   // Only the winning approval stores a session; the loser leaves none behind.
   assert.equal(d1.rows('sessions').length, sessionsBefore + 1)
   assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'approved')
-})
-
-test('two overlapping OAuth callbacks with one state call the provider once', async () => {
-  const exchanges = { count: 0 }
-  const { cloud } = slowSetup(exchanges)
-  const started = await cloud.startOAuth({ provider: 'google', legal })
-  const state = new URL(started.url).searchParams.get('state')
-  const results = await Promise.allSettled([cloud.finishOAuth({ provider: 'google', code: 'c', state }), cloud.finishOAuth({ provider: 'google', code: 'c', state })])
-  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
-  assert.equal(exchanges.count, 1)
 })
 
 test('a tick on one service blocks a tick on another service over the same database, and frees it after', async () => {
@@ -1367,7 +1384,7 @@ function scheduledSetup(fetchImpl: typeof fetch = async () => new Response('{}')
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const { d1, store } = testStore()
-  const base = { mailer, clock, masterKey: 'test-master-key', adminToken: 'admin-secret', origin: 'https://cloud.test', fetch: fetchImpl, resolve: async () => ['93.184.216.34'], hostRpm: 100, enforcePlans: false }
+  const base = { mailer, clock, masterKey: 'test-master-key', adminToken: 'admin-secret', origin: 'https://cloud.test', fetch: fetchImpl, resolve: async () => ['93.184.216.34'], hostRpm: 100, enforcePlans: false, auth: new FakeAuth(clock) }
   const alarmCloud = new CloudService({ ...base, store })
   const objects = new Map<string, { storage: MemoryAlarmStorage; core: WatchAlarmCore }>()
   const object = (name: string) => {
@@ -1529,7 +1546,7 @@ test('an export is written to R2 and served by a signed link for 15 minutes', as
   assert.equal((await call(url.replace(/expires=\d+/, `expires=${expiresAt + 3_600_000}`))).status, 403)
   assert.equal((await call(url.replace(/exports\/ws_[^/]+/, 'exports/ws_other'))).status, 403)
   // The dashboard link redirects to a fresh signed link.
-  const html = await call('/account/export', { headers: { cookie: `sg_session=${session.token}` } })
+  const html = await call('/account/export', { headers: { cookie: `__Host-sg_session=${session.token}` } })
   assert.equal(html.status, 303)
   assert.match(html.headers.get('location') ?? '', /\/v1\/exports\//)
 
@@ -1843,7 +1860,7 @@ test('Stripe: deletion sets cancel_at_period_end, and a subscription Stripe no l
 test('the dashboard schedules a deletion, shows it, and Keep my account cancels it', async () => {
   const { cloud, mailer } = setup()
   const session = await signUp(cloud, mailer, 'web@example.com')
-  const cookie = `sg_session=${session.token}`
+  const cookie = `__Host-sg_session=${session.token}`
   const call = (path: string, init: RequestInit = {}) => handle(new Request(new URL(path, 'https://cloud.test'), init), cloud)
   const scheduled = await call('/account/delete', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(scheduled.status, 200)
@@ -2254,3 +2271,288 @@ test('the cron tick drops a workspace to Free when its grace runs out, with no r
   // Nobody read entitlements: the scheduled reconcile wrote Free on its own.
   assert.equal((await cloud.store.workspaces.byId(who.workspace.id))?.appliedPlan, 'free')
 })
+
+// --- P2-01: sign-in through thecurio-auth ---
+
+test('a new user goes from the sign-in page to the dashboard in a few requests', async () => {
+  const { cloud, mailer } = setup()
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const started = Date.now()
+  const page = await (await call('/login')).text()
+  assert.match(page, /Email me a sign-in link/)
+  assert.match(page, /Continue with Google/)
+  assert.doesNotMatch(page, /GitHub/i)
+  const sent = await call('/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test' }, body: new URLSearchParams({ email: 'new@example.com', accept: 'yes', ...legal }).toString() })
+  assert.equal(sent.status, 200)
+  assert.match(mailer.sent[0].subject, /Create your Sideglass Cloud account/)
+  assert.match(linkIn(mailer.sent[0]), /^https:\/\/cloud\.test\/auth\/magic#token=[0-9a-f]+$/)
+  const opened = await openLink(call, linkIn(mailer.sent[0]), { cookie: (sent.headers.get('set-cookie') ?? '').split(';')[0] })
+  assert.equal(opened.next, '/dashboard')
+  const dashboard = await call(opened.next ?? '', { headers: { cookie: opened.cookie } })
+  assert.equal(dashboard.status, 200)
+  assert.match(await dashboard.text(), /new@example\.com/)
+  assert.ok(Date.now() - started < 60_000, 'well inside the one-minute target')
+  const me = (await (await call('/v1/me', { headers: { cookie: opened.cookie } })).json()) as { workspaceId: string }
+  assert.equal((await cloud.store.workspaces.byId(me.workspaceId))?.name, 'Personal')
+})
+
+test('Google goes through auth.kwiktwik.com and comes back with a code in the fragment', async () => {
+  const { cloud, auth } = setup()
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const started = await call('/auth/google', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test' }, body: new URLSearchParams({ accept: 'yes', ...legal, next: '/dashboard/watches' }).toString() })
+  assert.equal(started.status, 303)
+  const google = new URL(started.headers.get('location') ?? '')
+  assert.equal(google.origin + google.pathname, 'https://auth.kwiktwik.com/google/start')
+  assert.equal(google.searchParams.get('app'), 'sideglass')
+  assert.equal(google.searchParams.get('return'), 'https://cloud.test/auth/callback')
+  const signup = (started.headers.get('set-cookie') ?? '').split(';')[0]
+  // auth.kwiktwik.com sends the browser back to /auth/callback#thecurio_code=…
+  const back = await openLink(call, `https://cloud.test/auth/callback#thecurio_code=${auth.googleCode('ada@example.com', 'Ada')}`, { cookie: signup })
+  assert.equal(back.status, 200)
+  assert.equal(back.next, '/dashboard/watches')
+  assert.equal((await cloud.principalFromToken(back.cookie.split('=').slice(1).join('='))).user.name, 'Ada')
+  // No Google OAuth client lives here: the worker only ever called auth.
+  assert.deepEqual([...new Set(auth.calls)].sort(), ['openSession:web', 'readSession', 'refreshSession'].filter((call) => auth.calls.includes(call)).sort())
+  const script = await call('/assets/signin.js')
+  assert.match(script.headers.get('content-type') ?? '', /javascript/)
+  const js = await script.text()
+  assert.match(js, /history\.replaceState\(null, '', location\.pathname\)/)
+  assert.match(js, /thecurio_code/)
+  assert.match(js, /next\.origin === location\.origin/)
+})
+
+test('sign-out revokes the thecurio-auth session; a near-expiry session is slid', async () => {
+  const { cloud, mailer, auth, clock } = setup()
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const session = await signUp(cloud, mailer, 'out@example.com')
+  const cookie = `__Host-sg_session=${session.token}`
+  assert.equal((await call('/v1/me', { headers: { cookie } })).status, 200)
+  assert.equal(auth.calls.includes('refreshSession'), false, 'a fresh session is not refreshed')
+  clock.t += 20 * 86_400_000
+  const slid = await call('/dashboard', { headers: { cookie } })
+  assert.equal(slid.status, 200)
+  assert.match(slid.headers.get('set-cookie') ?? '', /^__Host-sg_session=.*Max-Age=\d+/)
+  assert.ok(auth.calls.includes('refreshSession'))
+  const out = await call('/logout', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
+  assert.equal(out.status, 303)
+  assert.match(out.headers.get('set-cookie') ?? '', /^__Host-sg_session=; .*Max-Age=0/)
+  assert.ok(auth.calls.includes('revokeSession'))
+  assert.equal((await call('/v1/me', { headers: { cookie } })).status, 401)
+})
+
+test('a next path that would leave the site is replaced by /dashboard', async () => {
+  const offsite = ['/\t/evil.example/phish', '/\n/evil.example', '/\r/evil.example', '//evil.example', '///evil.example', '/\\evil.example', 'https://evil.example', '/.//evil.example/phish', '/%2e//evil.example/phish', '/foo/..//evil.example/phish']
+  for (const next of offsite) {
+    const safe = safeNext(next)
+    assert.equal(new URL(safe, 'https://cloud.test/auth/magic').origin, 'https://cloud.test', JSON.stringify(next))
+    assert.ok(!safe.startsWith('//'), safe)
+  }
+  assert.equal(safeNext('/dashboard/watches?tab=1'), '/dashboard/watches?tab=1')
+  // Through the whole flow too: a link asked for with a bad next lands on the site.
+  const { cloud, mailer } = setup()
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  await cloud.requestMagicLink({ email: 'next@example.com', legal, next: '/.//evil.example/phish' })
+  const opened = await openLink(call, linkIn(mailer.sent[0]))
+  assert.equal(opened.next, '/welcome?next=%2Fdashboard')
+})
+
+test('another site cannot sign a visitor in or act with their cookie', async () => {
+  const { cloud, mailer } = setup()
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  // Login CSRF: posting the attacker's own link token from another page.
+  await cloud.requestMagicLink({ email: 'attacker@example.com', legal })
+  const token = new URLSearchParams(new URL(linkIn(mailer.sent.at(-1))).hash.slice(1)).get('token') ?? ''
+  const post = (headers: Record<string, string>) => call('/auth/session', { method: 'POST', headers, body: JSON.stringify({ credential: { provider: 'email', token } }) })
+  const attempts: Record<string, string>[] = [
+    { 'content-type': 'text/plain', origin: 'https://evil.example' },
+    { 'content-type': 'application/json', origin: 'https://evil.example' },
+    { 'content-type': 'text/plain', 'sec-fetch-site': 'cross-site' },
+    { 'content-type': 'text/plain' },
+  ]
+  for (const headers of attempts) {
+    const res = await post(headers)
+    assert.ok(res.status === 403 || res.status === 415, `${JSON.stringify(headers)} answered ${res.status}`)
+    assert.equal(res.headers.get('set-cookie'), null)
+  }
+  assert.equal((await post({ 'content-type': 'application/json', origin: 'https://cloud.test' })).status, 200, 'the link was not used up')
+  // CSRF with the visitor's cookie.
+  const victim = await signUp(cloud, mailer, 'victim@example.com')
+  const cookie = `__Host-sg_session=${victim.token}`
+  const form = { 'content-type': 'application/x-www-form-urlencoded', cookie }
+  assert.equal((await call('/dashboard/tokens', { method: 'POST', headers: { ...form, origin: 'https://evil.example' }, body: 'name=stolen' })).status, 403)
+  assert.equal((await call('/dashboard/tokens', { method: 'POST', headers: { ...form, 'sec-fetch-site': 'cross-site' }, body: 'name=stolen' })).status, 403)
+  const who = await cloud.principalFromToken(victim.token)
+  assert.equal((await cloud.listTokens(who)).length, 0)
+  // Bearer API calls carry no cookie: no Origin rule.
+  const api = await cloud.createToken(who, 'ci')
+  assert.equal((await call('/v1/workspaces/current/tokens', { headers: { authorization: `Bearer ${api.token}`, origin: 'https://ci.example' } })).status, 200)
+  // Plain http (wrangler dev): no __Host- prefix, no Secure.
+  await cloud.requestMagicLink({ email: 'dev@example.com', legal })
+  const devToken = new URLSearchParams(new URL(linkIn(mailer.sent.at(-1))).hash.slice(1)).get('token')
+  const local = await handle(new Request('http://localhost:8787/auth/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential: { provider: 'email', token: devToken } }) }), cloud)
+  const setCookie = local.headers.getSetCookie().join('\n')
+  assert.match(setCookie, /^sg_session=/m)
+  assert.doesNotMatch(setCookie.split('\n')[0], /Secure/)
+})
+
+test('without thecurio-auth there is no sign-in, and no GitHub anywhere', async () => {
+  const { store } = testStore()
+  const bare = new CloudService({ store, mailer: new Inbox(), masterKey: 'k', origin: 'https://cloud.test' })
+  const page = await (await handle(new Request('https://cloud.test/login'), bare)).text()
+  assert.doesNotMatch(page, /Continue with Google|Email me a sign-in link/)
+  assert.match(page, /not set up/)
+  await assert.rejects(() => bare.requestMagicLink({ email: 'a@example.com', legal }), (error: Error & { status?: number }) => error.status === 503)
+  assert.equal((await handle(new Request('https://cloud.test/auth/google', { method: 'POST' }), bare)).status, 503)
+  assert.ok(!app.routes.some((route) => /github|oauth/i.test(route.path)))
+})
+
+/**
+ * X-01: every route of the Worker, and how it is kept to one workspace. A route that is not listed fails the
+ * first assertion, so a new route cannot ship without saying how it is isolated.
+ * - public: no account (sign-in itself, policies, the share link whose id is its key)
+ * - admin / system: the admin token, the billing signature, the cron secret or a signed export link
+ * - signed-in: the caller's own account or the workspace of its session or token
+ * - by-id: names an object by id; run below as workspace B with workspace A's ids
+ */
+type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app'; form?: true }
+const ROUTES: Record<string, Isolation> = {
+  'GET /': 'public',
+  'GET /login': 'public',
+  'POST /login': 'public',
+  'POST /auth/google': 'public',
+  'GET /auth/magic': 'public',
+  'GET /auth/callback': 'public',
+  'GET /assets/signin.js': 'public',
+  'POST /auth/session': 'public',
+  'GET /welcome': 'public',
+  // Needs the thecurio-auth session cookie; makes only that person's account.
+  'POST /welcome': 'public',
+  'GET /device': 'public',
+  'POST /device/approve': 'public',
+  'POST /logout': 'public',
+  'GET /legal/terms': 'public',
+  'GET /legal/privacy': 'public',
+  'GET /legal/acceptable-use': 'public',
+  'GET /s/:id': 'public',
+  'POST /v1/auth/magic-link': 'public',
+  'POST /v1/auth/device': 'public',
+  'POST /v1/auth/device/token': 'public',
+  'POST /v1/auth/device/approve': 'public',
+  'POST /v1/auth/sign-out': 'public',
+  'POST /v1/block-requests': 'public',
+  // The empty admin sign-in form; everything behind it needs the admin token.
+  'GET /admin': 'public',
+  'POST /admin/lookup': 'admin',
+  'POST /admin/suspend': 'admin',
+  'POST /admin/unsuspend': 'admin',
+  'GET /v1/admin/workspaces': 'admin',
+  'POST /v1/admin/workspaces/:id/suspend': 'admin',
+  'POST /v1/admin/workspaces/:id/unsuspend': 'admin',
+  'GET /v1/admin/audit': 'admin',
+  'GET /v1/admin/plans': 'admin',
+  'PUT /v1/admin/plans': 'admin',
+  'PUT /v1/admin/sdk-fingerprints': 'admin',
+  'POST /v1/admin/block-hosts': 'admin',
+  'GET /v1/admin/block-requests': 'admin',
+  'ALL /v1/admin/*': 'admin',
+  'POST /v1/billing/webhook': 'system',
+  'POST /v1/cron/tick': 'system',
+  'GET /v1/exports/:workspace/:file': 'system',
+  'GET /v1/me': 'signed-in',
+  'POST /v1/auth/web-link': 'signed-in',
+  'GET /dashboard': 'signed-in',
+  'GET /dashboard/watches': 'signed-in',
+  'POST /dashboard/legal': 'signed-in',
+  'POST /dashboard/channels': 'signed-in',
+  'POST /dashboard/tokens': 'signed-in',
+  'GET /account/export': 'signed-in',
+  'POST /account/delete': 'signed-in',
+  'POST /account/delete/cancel': 'signed-in',
+  'POST /v1/account/deletion': 'signed-in',
+  'DELETE /v1/account/deletion': 'signed-in',
+  'GET /v1/account/export': 'signed-in',
+  'POST /v1/account/legal': 'signed-in',
+  'GET /v1/workspaces/current/entitlements': 'signed-in',
+  'GET /v1/workspaces/current/tokens': 'signed-in',
+  'POST /v1/workspaces/current/tokens': 'signed-in',
+  'POST /v1/workspaces/current/billing/checkout': 'signed-in',
+  'POST /v1/workspaces/current/billing/portal': 'signed-in',
+  'GET /v1/workspaces/current/capacity': 'signed-in',
+  'POST /v1/workspaces/current/capacity': 'signed-in',
+  'GET /v1/workspaces/current/apps': 'signed-in',
+  'POST /v1/workspaces/current/apps': 'signed-in',
+  'POST /v1/workspaces/current/analyses': 'signed-in',
+  'GET /v1/workspaces/current/analyses': 'signed-in',
+  'GET /v1/workspaces/current/watches': 'signed-in',
+  'POST /v1/workspaces/current/watches': 'signed-in',
+  'GET /v1/workspaces/current/changes': 'signed-in',
+  'GET /v1/workspaces/current/channels': 'signed-in',
+  'POST /v1/workspaces/current/channels': 'signed-in',
+  'GET /v1/workspaces/current/rules': 'signed-in',
+  'PUT /v1/workspaces/current/rules': 'signed-in',
+  'POST /v1/workspaces/current/shares': 'signed-in',
+  'DELETE /v1/workspaces/current/tokens/:id': { byId: 'token' },
+  'GET /v1/workspaces/current/apps/:id': { byId: 'app' },
+  'GET /dashboard/apps/:id': { byId: 'app' },
+  'GET /v1/workspaces/current/watches/:id': { byId: 'watch' },
+  'DELETE /v1/workspaces/current/watches/:id': { byId: 'watch' },
+  'POST /v1/workspaces/current/watches/:id/resume': { byId: 'watch' },
+  'GET /v1/workspaces/current/watches/:id/runs': { byId: 'watch' },
+  'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
+  'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
+  'POST /dashboard/channels/remove': { byId: 'channel', form: true },
+  'POST /dashboard/channels/test': { byId: 'channel', form: true },
+  'POST /dashboard/tokens/revoke': { byId: 'token', form: true },
+}
+
+test('X-01: every route is listed, needs its credential, and workspace B cannot reach workspace A by id', async () => {
+  const served = [...new Set(app.routes.map((route) => `${route.method} ${route.path}`))].filter((route) => route !== 'ALL /*').sort()
+  assert.deepEqual(served, Object.keys(ROUTES).sort(), 'list each new route in ROUTES with how it is isolated')
+
+  const { cloud, mailer } = setup(async (url) => {
+    if (String(url).includes('play.google.com')) return new Response(listing('1.0.0'), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+  })
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const concrete = (route: string, id: string) => route.replace(':id', id).replace(':workspace', 'ws_x').replace(':file', 'f.json')
+
+  for (const [route, rule] of Object.entries(ROUTES)) {
+    if (rule === 'public' || route.startsWith('ALL ')) continue
+    const [method, path] = route.split(' ')
+    const res = await call(concrete(path, 'x_1'), { method, headers: { 'content-type': 'application/json' }, body: method === 'GET' ? undefined : '{}' })
+    const toLogin = res.status === 303 && (res.headers.get('location') ?? '').startsWith('/login')
+    assert.ok(res.status >= 400 || toLogin, `${route} answered ${res.status} without credentials`)
+  }
+
+  const a = await signUp(cloud, mailer, 'alice@a.example')
+  const b = await signUp(cloud, mailer, 'bob@b.example')
+  const whoA = await cloud.principalFromToken(a.token)
+  assert.notEqual(whoA.workspace.id, b.workspaceId)
+  const ids = {
+    watch: (await cloud.createWatch(whoA, { name: 'alice-watch', request: { method: 'GET', url: 'https://api.example.com/a', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })).id,
+    token: (await cloud.createToken(whoA, 'alice-token')).id,
+    channel: (await cloud.addChannel(whoA, { kind: 'email', target: 'alice-alerts@a.example' })).id,
+    app: (await cloud.addApp(whoA, 'com.demo.app')).id,
+  }
+  const aToken = await cloud.createToken(whoA, 'alice-check')
+  const cookieB = `__Host-sg_session=${b.token}`
+
+  for (const [route, rule] of Object.entries(ROUTES)) {
+    if (typeof rule !== 'object') continue
+    const [method, path] = route.split(' ')
+    const id = ids[rule.byId]
+    const res = rule.form
+      ? await call(path, { method, headers: { cookie: cookieB, origin: 'https://cloud.test', 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${id}` })
+      : await call(concrete(path, id), { method, headers: { cookie: cookieB, origin: 'https://cloud.test', 'content-type': 'application/json' }, body: method === 'GET' ? undefined : '{}' })
+    const text = await res.text()
+    if (!rule.form) assert.ok(res.status >= 400, `${route} as B on A's ${rule.byId} answered ${res.status}`)
+    for (const secret of ['alice-watch', 'alice-token', 'alice-alerts', 'com.demo.app']) assert.ok(!text.includes(secret), `${route} showed A's ${secret} to B`)
+  }
+
+  assert.equal((await cloud.getWatch(whoA, ids.watch)).name, 'alice-watch')
+  assert.ok((await cloud.listTokens(whoA)).some((token) => token.id === ids.token))
+  assert.ok((await cloud.listChannels(whoA)).some((channel) => channel.id === ids.channel))
+  assert.ok((await cloud.listApps(whoA)).some((tracked) => tracked.id === ids.app))
+  assert.ok(await cloud.principalFromAuthorization(`Bearer ${aToken.token}`, null))
+})
+

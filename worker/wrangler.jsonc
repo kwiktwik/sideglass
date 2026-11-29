@@ -27,6 +27,9 @@
     "producers": [{ "binding": "DELETION_QUEUE", "queue": "sideglass-worker-deletion" }],
     "consumers": [{ "queue": "sideglass-worker-deletion", "max_batch_size": 10, "max_retries": 5 }]
   },
+  // Sign-in, the person and browser sessions: thecurio-auth (kwiktwik/thecurious apps/auth), app `sideglass`.
+  // Needs thecurious#2968 deployed for the SideglassAuth entrypoint; until then sign-in answers 503.
+  "services": [{ "binding": "AUTH", "service": "thecurio-auth", "entrypoint": "SideglassAuth" }],
   // One WatchAlarm per watch (keyed workspaceId:watchId). Its alarm runs the watch.
   "durable_objects": { "bindings": [{ "name": "WATCH_ALARM", "class_name": "WatchAlarm" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WatchAlarm"] }],

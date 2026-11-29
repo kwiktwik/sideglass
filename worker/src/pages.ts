@@ -38,23 +38,63 @@ ${body}
 </html>`
 }
 
-export function signInPage(error = '', next = ''): string {
+/** Sign-in goes through thecurio-auth: an email magic link, and Google. There is no GitHub sign-in. */
+export function signInPage(error = '', next = '', options = { email: true, google: true }): string {
   const keep = next ? `<input type="hidden" name="next" value="${escapeHtml(next)}">` : ''
+  const accept = `<label class="row"><input type="checkbox" name="accept" value="yes" required> I accept the <a href="/legal/terms">terms</a>, <a href="/legal/privacy">privacy policy</a>, and <a href="/legal/acceptable-use">acceptable use policy</a>.</label><input type="hidden" name="terms" value="${LEGAL.terms}"><input type="hidden" name="privacy" value="${LEGAL.privacy}"><input type="hidden" name="aup" value="${LEGAL.aup}">${keep}`
+  const email = options.email
+    ? `<form method="post" action="/login"><label>Email <input name="email" type="email" required autocomplete="email"></label>${accept}<button type="submit">Email me a sign-in link</button></form>`
+    : ''
+  const google = options.google ? `<form method="post" action="/auth/google">${accept}<button type="submit">Continue with Google</button></form>` : ''
   return page(
     'Sign in',
     `<h1>Sign in</h1>
     <p>A personal workspace is created with a new account. The desktop app keeps working if you never sign in.</p>
     ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
-    <form method="post" action="/login">
-      <label>Email <input name="email" type="email" required autocomplete="email"></label>
-      <label class="row"><input type="checkbox" name="accept" value="yes" required> I accept the <a href="/legal/terms">terms</a>, <a href="/legal/privacy">privacy policy</a>, and <a href="/legal/acceptable-use">acceptable use policy</a>.</label>
-      <input type="hidden" name="terms" value="${LEGAL.terms}">
-      <input type="hidden" name="privacy" value="${LEGAL.privacy}">
-      <input type="hidden" name="aup" value="${LEGAL.aup}">${keep}
-      <button type="submit">Email me a sign-in link</button>
-    </form>
-    <form method="post" action="/auth/google"><label class="row"><input type="checkbox" name="accept" value="yes" required> I accept the terms, privacy policy, and acceptable use policy.</label><input type="hidden" name="terms" value="${LEGAL.terms}"><input type="hidden" name="privacy" value="${LEGAL.privacy}"><input type="hidden" name="aup" value="${LEGAL.aup}">${keep}<button type="submit">Continue with Google</button></form>
-    <form method="post" action="/auth/github"><label class="row"><input type="checkbox" name="accept" value="yes" required> I accept the terms, privacy policy, and acceptable use policy.</label><input type="hidden" name="terms" value="${LEGAL.terms}"><input type="hidden" name="privacy" value="${LEGAL.privacy}"><input type="hidden" name="aup" value="${LEGAL.aup}">${keep}<button type="submit">Continue with GitHub</button></form>`,
+    ${email || google ? `${email}${google}` : '<p class="error">Sign-in is not set up on this server yet.</p>'}`,
+  )
+}
+
+/**
+ * Finishes a magic link (`/auth/magic#token=…`) or a Google sign-in (`/auth/callback#thecurio_code=…`).
+ * The credential is in the fragment; /assets/signin.js posts it to POST /auth/session.
+ */
+export function signInFinishPage(): string {
+  return page(
+    'Signing in',
+    `<h1>Signing in…</h1><p id="status" role="status"></p><noscript><p class="error">Turn on JavaScript to finish signing in.</p></noscript><p><a href="/login">Back to sign-in</a></p><script src="/assets/signin.js" defer></script>`,
+  )
+}
+
+/** Removes the credential from the address bar, swaps it for the session cookie, and follows `next` on this site only. */
+export const SIGNIN_JS = `(() => {
+  const status = document.getElementById('status')
+  const say = (text) => { status.textContent = text }
+  const params = new URLSearchParams(location.hash.slice(1))
+  history.replaceState(null, '', location.pathname)
+  const token = params.get('token')
+  const code = params.get('thecurio_code')
+  const credential = token ? { provider: 'email', token } : code ? { provider: 'web', code } : null
+  if (!credential) return say(params.get('thecurio_error') === 'cancelled' ? 'Sign-in was cancelled.' : 'This sign-in link is not complete. Start again.')
+  fetch('/auth/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential, next: params.get('next') || '' }), credentials: 'same-origin' })
+    .then(async (res) => {
+      const body = await res.json().catch(() => ({}))
+      if (res.ok && typeof body.next === 'string') {
+        const next = new URL(body.next, location.origin)
+        return location.replace(next.origin === location.origin ? next.href : '/dashboard')
+      }
+      say(body.error || 'This sign-in link has expired or was already used. Ask for a new one.')
+    })
+    .catch(() => say('Could not reach Sideglass Cloud. Try again.'))
+})()
+`
+
+/** Signed in, but there is no account yet: accepting the policies makes it, with its personal workspace. */
+export function welcomePage(next: string): string {
+  return page(
+    'Create your account',
+    `<h1>Create your account</h1><p>Accept the policies to finish. A personal workspace is created with the account.</p>
+    <form method="post" action="/welcome"><label class="row"><input type="checkbox" name="accept" value="yes" required> I accept the <a href="/legal/terms">terms</a>, <a href="/legal/privacy">privacy policy</a>, and <a href="/legal/acceptable-use">acceptable use policy</a>.</label><input type="hidden" name="terms" value="${LEGAL.terms}"><input type="hidden" name="privacy" value="${LEGAL.privacy}"><input type="hidden" name="aup" value="${LEGAL.aup}"><input type="hidden" name="next" value="${escapeHtml(next)}"><button type="submit">Create account</button></form>`,
   )
 }
 

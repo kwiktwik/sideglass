@@ -8,6 +8,7 @@ import { handle } from '../../worker/src/app'
 import { LEGAL } from '../../worker/src/legal'
 import { CloudService, type Mail } from '../../worker/src/service'
 import { testStore } from '../../worker/test/d1-sqlite'
+import { FakeAuth } from '../../worker/test/fake-auth'
 import { beginDeviceSignIn, chooseActive, clearAccount, cloudDashboardUrl, cloudOrigin, dismissPrompt, loadAccount, openWatchesUrl, pollDeviceSignIn, readAccount, readCapacity, saveAccount, signOutAccount, visiblePrompts } from './account'
 import { promptToShow } from './prompts'
 import type { TokenCipher as Cipher } from './watcher'
@@ -33,10 +34,11 @@ test('device sign-in stores the token in the keychain file, and sign-out deletes
     billing: new HmacBilling('secret'),
     masterKey: 'test-master',
     origin: 'https://cloud.test',
+    auth: new FakeAuth(),
   })
   await cloud.requestMagicLink({ email: 'desk@example.com', legal: { ...LEGAL } })
   const magic = /token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? ''
-  const owner = await cloud.consumeMagicLink(magic)
+  const owner = await cloud.signIn({ provider: 'email', token: magic }, { ...LEGAL })
   const fetcher: typeof fetch = async (url, init) => handle(new Request(String(url), init), cloud)
   const dir = mkdtempSync(join(tmpdir(), 'sg-account-'))
   const file = join(dir, 'account.json')
@@ -89,12 +91,13 @@ test('after a downgrade the account panel lists paused watches and apps and keep
     clock,
     masterKey: 'test-master',
     origin: 'https://cloud.test',
+    auth: new FakeAuth(clock),
     enforcePlans: true,
     resolve: async () => ['93.184.216.34'],
     fetch: async () => new Response(JSON.stringify({ version: '1.0.0', updatedAt: '2026-05-01', changelog: '', description: 'An app', rating: 4, screenshots: [], price: 'USD 0', iapMin: null, iapMax: null })),
   })
   await cloud.requestMagicLink({ email: 'down@example.com', legal: { ...LEGAL } })
-  const session = await cloud.consumeMagicLink(/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? '')
+  const session = await cloud.signIn({ provider: 'email', token: /token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? '' }, { ...LEGAL })
   const who = await cloud.principalFromToken(session.token)
   const notice = async (body: Record<string, unknown>) => {
     const text = JSON.stringify({ workspaceId: who.workspace.id, customerId: 'cus', ...body })

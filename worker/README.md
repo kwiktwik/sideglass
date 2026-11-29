@@ -38,10 +38,36 @@ pnpm worker                                     # wrangler dev on http://localho
 Tests: `pnpm test` at the root (or `pnpm --dir worker test`) runs `src/worker.test.ts` against an in-memory
 D1 made from the same migrations.
 
+## Sign-in (P2-01)
+
+Sign-in is our shared auth worker, `thecurio-auth` (kwiktwik/thecurious `apps/auth`), app `sideglass`, over the
+`AUTH` service binding (entrypoint `SideglassAuth`). Email magic link and Google only; there is no GitHub, and no
+OAuth client or sign-in token lives in this worker. Real sign-in needs thecurious#2968 deployed; until then sign-in
+answers 503, and tests use the in-memory `test/fake-auth.ts`.
+
+- **Magic link:** `createMagicLink` makes the token; this worker emails `/auth/magic#token=…` (Resend). **Google:**
+  `POST /auth/google` sends the browser to `https://auth.kwiktwik.com/google/start?app=sideglass`, which returns to
+  `/auth/callback#thecurio_code=…`. Both credentials ride in the URL fragment, which no server or log sees; the page
+  script (`/assets/signin.js`) posts it to `POST /auth/session`, which calls `openSession` (`email` or `web`).
+- **Accounts** are keyed on auth's user id (`users.auth_user_id`, unique; the same person in every KwikTwik app).
+  The account and its personal workspace are created in one D1 batch; two first sign-ins at once end on one account.
+  A new person accepts the policies on the sign-in page (kept in the `__Host-sg_signup` cookie for 30 minutes) or,
+  from another browser, on `/welcome`.
+- **Browser session:** the auth session token in `__Host-sg_session` (Secure, host-only, `Path=/`, HttpOnly,
+  SameSite=Lax; `sg_session` on plain-http `wrangler dev`). Each request checks it with `readSession`, slides it
+  with `refreshSession` inside its last 15 days, and `/logout` calls `revokeSession`.
+- **Desktop:** the device-code flow still ends with a Sideglass `sg_sess_` token, and workspace API tokens stay
+  `sg_live_`. `/v1/auth/web-link` gets a one-time auth magic link for the account's email.
+- A request that changes something with the session cookie, or `POST /auth/session`, is refused (403) when its
+  `Origin` is another site or it sends `Sec-Fetch-Site: cross-site`; `POST /auth/session` takes JSON only.
+- X-01: `worker.test.ts` lists every route with how it is isolated and fails on a route that is not listed; each
+  route that takes an object id is run as workspace B against workspace A's ids.
+
 ## Bindings
 
 | Binding | What |
 |---|---|
+| `AUTH` | Service binding to `thecurio-auth`, entrypoint `SideglassAuth`: sign-in and browser sessions |
 | `DB` | D1 `sideglass-worker-db` (`a5751a7a-d81e-47e6-8e4f-5a95941f9e40`), every record |
 | `WATCH_ALARM` | Durable Object class `WatchAlarm` (SQLite-backed, migration `v1`), one per watch, keyed `workspaceId:watchId`. Its alarm runs the watch at `nextRunAt`, so intervals below a minute work (the fastest is 10 s). Runs and changes still go to D1 (`watch_runs`, `change_events`). Creating, resuming or rescheduling a watch sets the alarm; pausing (auth failures, the block list, a plan downgrade or capacity choice), suspending, deleting it or the account clears it. Per-host caps hold across objects because they are in D1: the per-minute ceiling (a slot is taken in one statement, so simultaneous alarms cannot all pass it), backoff on 429 and 5xx, and the pause after three 401 or 403 answers |
 | `DELETION_QUEUE` | Queue `sideglass-worker-deletion`. The hourly cron sends `{ userId }` for each account past its deletion date; `queue()` in the same Worker deletes the workspaces, the R2 exports and the watch alarms, emails the confirmation, and only then removes the user row. A failed email fails the message, so the queue retries it (5 times) and the retry can still reach the address; a cancelled deletion is skipped |
@@ -88,7 +114,6 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 | `STRIPE_PORTAL_CONFIGURATION` | Optional Customer Portal configuration id (`bpc_…`). Unset uses the account default. The configuration must allow plan switching between the Pro and Team prices, cancel **at period end**, invoice history, and payment-method update |
 
 Billing flow (P2-05): the dashboard buttons and `POST /v1/workspaces/current/billing/portal` (`{"flow": "plan" | "cancel" | "payment_method" | "invoices"}`) open a fresh hosted page each time. Stripe Checkout returns to `/dashboard/billing/return?session_id=…`, which reads the session back and applies the plan before the webhook arrives (`POST /v1/workspaces/current/billing/confirm` does the same for API clients). A workspace that already pays is sent to the portal's plan change instead of a second checkout. A portal cancel keeps the plan until the period end. Webhook events to enable: `checkout.session.completed`, `customer.subscription.created|updated|deleted|paused`, `invoice.paid`, `invoice.payment_failed`.
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Optional. Email magic link works without them once mail is set up |
 | `SIDEGLASS_BILLING` | `on` enforces Free, Pro, and Team limits. Unset or `off` includes every feature. The same switch is `ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts` |
 
 Watches and alert webhooks only call public addresses. A Worker cannot see the address its socket connects to, so the host is resolved over DNS-over-HTTPS (`cloudflare-dns.com`, A and AAAA) when the watch or webhook is saved and again right before every call, and refused when any answer is loopback, private, link-local, CGNAT, unique-local, multicast, documentation or the metadata address (IPv4 inside IPv6 included). Every request goes out with `redirect: 'manual'`. A watch follows up to five redirects, and each hop gets the same rules as the saved host before it is sent: the address check, the block list, that host's backoff and its per-minute cap. A hop to another origin, or from https to http, goes without the body and without credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, `X-Api-Key`, `X-Auth-Token`, `Api-Key`). An alert webhook never follows a redirect.
