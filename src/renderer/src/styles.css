@@ -332,3 +332,5 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .update-settings { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .update-settings p { margin: 0; }
 .update-notes pre { white-space: pre-wrap; font: inherit; font-size: 12px; max-height: 200px; overflow: auto; margin: 6px 0 0; }
+.notif .tl-head { cursor: default; }
+.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }

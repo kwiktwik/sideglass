@@ -579,6 +579,35 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       }),
   )
 
+  server.registerTool(
+    'notifications',
+    {
+      description:
+        'Notifications the phone showed since the session started (push and local), with app, channel, title, text and the request that came just before each.',
+      inputSchema: { package: z.string().optional(), limit: z.number().optional().describe('Default 50') },
+    },
+    ({ package: pkg, limit }) =>
+      guarded(() => {
+        const s = session()
+        const rows = (s.notifications?.entries ?? []).filter((n) => !pkg || n.app === pkg).slice(-(limit ?? 50))
+        return text(
+          rows.map((n) => {
+            const req = n.requestId ? s.proxy.exchanges.get(n.requestId) : undefined
+            return {
+              at: new Date(n.at).toISOString(),
+              app: n.app,
+              channel: n.channel,
+              title: n.title,
+              text: n.text,
+              updates: n.updates,
+              after_request: req ? `${req.id} ${req.method} ${req.url.slice(0, 120)}` : undefined,
+              after_input: n.inputId ? s.timeline.inputs.find((i) => i.id === n.inputId)?.label : undefined,
+            }
+          }),
+        )
+      }),
+  )
+
   server.registerTool('refused_tls', { description: 'Hosts that refused the Sideglass certificate, which usually means certificate pinning.' }, () =>
     guarded(() => {
       const counts = new Map<string, { app?: string; cause: string; n: number }>()

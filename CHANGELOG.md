@@ -10,6 +10,8 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Notifications tab and Timeline events: every notification the test phone shows (app, channel, title, text, time), found by polling `dumpsys notification` each second, with updates to the same notification merged and each linked to the request just before it and the input before that. MCP tool `notifications`.
+- Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `cloud/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud watches page (`/dashboard/watches`): every watch with its last check and the JSON fields or text lines each change touched, plus alert channels (email, Slack, webhook) you can add, test, and remove. **Watchers** in the desktop app opens it signed in, through a one-time link (`POST /v1/auth/web-link`, two minutes, session tokens only) minted from the saved account token.
 - Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud accounts: email magic link, Google and GitHub, a personal workspace, device-code sign-in from the desktop (token in the OS keychain, sign-out revokes it), workspace API tokens, entitlements, hosted checkout and billing portal, webhooks with a seven-day grace period, downgrade that pauses rather than deletes, versioned terms, deletion with an email, and an admin suspend that stops watches and cloud phones. The desktop app still runs with no account and no network, and Settings shows the last known plan when offline.

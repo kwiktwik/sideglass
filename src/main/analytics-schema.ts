@@ -49,6 +49,7 @@ export type ErrorArea = (typeof ERROR_AREAS)[number]
 export const FEATURES = [
   'tab_requests',
   'tab_timeline',
+  'tab_notifications',
   'tab_logs',
   'tab_refused',
   'tab_storage',

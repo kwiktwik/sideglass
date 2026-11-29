@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { Device, ExchangeSummary, LogLine, PhoneInput, Progress, Settings, TlsFailure } from '../../shared'
+import type { Device, ExchangeSummary, LogLine, NotificationEntry, PhoneInput, Progress, Settings, TlsFailure } from '../../shared'
 import { DeviceSwitch, PhoneChoice, SettingsDialog } from './PhoneChoice'
 import { Phone } from './Phone'
 import { Requests } from './Requests'
@@ -9,12 +9,13 @@ import { Setup } from './Setup'
 import { Storage } from './Storage'
 import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
+import { Notifications } from './Notifications'
 import { WatchersButton } from './Watch'
 import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
 import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
-type Tab = 'requests' | 'timeline' | 'logs' | 'refused' | 'storage' | 'code'
+type Tab = 'requests' | 'timeline' | 'notifications' | 'logs' | 'refused' | 'storage' | 'code'
 
 export function App() {
   const [progress, setProgress] = useState<Record<string, Progress>>({})
@@ -23,6 +24,7 @@ export function App() {
   const [refused, setRefused] = useState<TlsFailure[]>([])
   const [logs, setLogs] = useState<LogLine[]>([])
   const [inputs, setInputs] = useState<PhoneInput[]>([])
+  const [notes, setNotes] = useState<NotificationEntry[]>([])
   const [tab, setTab] = useState<Tab>('requests')
   const [appPid, setAppPid] = useState<number | null>(null)
   const [focusApp, setFocusApp] = useState<string | null>(null)
@@ -47,6 +49,7 @@ export function App() {
     setRefused([])
     setLogs([])
     setInputs([])
+    setNotes([])
     setAppPid(null)
     setFocusApp(null)
     setActiveDevice('capture')
@@ -75,6 +78,15 @@ export function App() {
         }),
       ),
       window.api.on('logcat', (lines) => setLogs((prev) => [...prev, ...lines].slice(-5000))),
+      window.api.on('notification', (n) =>
+        setNotes((prev) => {
+          const index = prev.findIndex((row) => row.id === n.id)
+          if (index === -1) return [...prev, n].slice(-1000)
+          const next = prev.slice()
+          next[index] = n
+          return next
+        }),
+      ),
       window.api.on('input', (input) =>
         setInputs((prev) => {
           const index = prev.findIndex((row) => row.id === input.id)
@@ -145,6 +157,9 @@ export function App() {
           <button className={tab === 'timeline' ? 'on' : ''} onClick={() => setTab('timeline')}>
             Timeline <span className="count">{inputs.length}</span>
           </button>
+          <button className={tab === 'notifications' ? 'on' : ''} onClick={() => setTab('notifications')}>
+            Notifications <span className="count">{notes.length}</span>
+          </button>
           <button className={tab === 'logs' ? 'on' : ''} onClick={() => setTab('logs')}>
             Logs
           </button>
@@ -168,6 +183,7 @@ export function App() {
               setRefused([])
               setLogs([])
               setInputs([])
+              setNotes([])
             }}
           >
             Clear
@@ -203,7 +219,8 @@ export function App() {
             }}
           />
         )}
-        {tab === 'timeline' && <Timeline inputs={inputs} requests={list} />}
+        {tab === 'timeline' && <Timeline inputs={inputs} requests={list} notifications={notes} />}
+        {tab === 'notifications' && <Notifications list={notes} requests={list} />}
         {tab === 'logs' && <Logs lines={logs} pid={appPid} />}
         {tab === 'refused' && <Refused list={refused} onUnpin={(pkg) => setUnpinRequest({ pkg, n: Date.now() })} />}
         {tab === 'storage' && <Storage pkg={focusApp} />}

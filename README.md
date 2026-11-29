@@ -41,6 +41,9 @@ left; the phone is on the right, and you click and drag on it to use it.
   "hide Google system traffic" switch.
 - **Timeline:** each tap, swipe, key and typed text, opened to the requests that followed within
   two seconds. Export HAR keeps that timeline in `_sideglass`.
+- **Notifications:** every notification the phone shows, push or scheduled, with app, channel, title and text, in
+  its own tab and in the Timeline. Each is linked to the latest request from that app in the 30 seconds before it. Read
+  from the phone's notification list once a second; what is showing at start is skipped.
 - **Refused TLS:** hosts that rejected our certificate, which usually means certificate
   pinning. On the rooted virtual phone, **Unpin** (or **Retry with unpinning**) restarts
   that app under Frida so those calls can be read.
@@ -215,7 +218,7 @@ An agent can then drive the phone and read what it sent:
 | Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
-| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
