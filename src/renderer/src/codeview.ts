@@ -149,3 +149,17 @@ export function buildTree(files: string[]): TreeNode[] {
   }
   return toNodes(root, '')
 }
+
+/** The viewer mounts a row per line. A Unity outline runs to hundreds of thousands, so the window shows the start. */
+export const MAX_NATIVE_LINES = 20_000
+
+/** [text] cut to [max] lines, saying where the rest is. */
+export function capLines(text: string, max = MAX_NATIVE_LINES): string {
+  let at = -1
+  for (let i = 0; i < max; i++) {
+    at = text.indexOf('\n', at + 1)
+    if (at < 0) return text
+  }
+  const rest = text.slice(at + 1).split('\n').length
+  return `${text.slice(0, at)}\n\n// … ${rest.toLocaleString()} more lines. An agent can page them with the read_native_code MCP tool (from_line, lines).`
+}

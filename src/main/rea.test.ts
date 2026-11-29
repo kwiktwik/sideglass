@@ -11,6 +11,7 @@ import {
   functionsFromProcedures,
   hermesStrings,
   il2cppText,
+  methodAddresses,
   managedText,
   managedType,
   reaErrorMessage,
@@ -95,9 +96,14 @@ test('il2cppText groups methods under their types and namespaces', () => {
     ],
     [
       { name: '.ctor', declaring_type: 0, index: 0 },
-      { name: 'Jump', declaring_type: 0, index: 1, address: '0x1a2b' },
+      { name: 'Jump', declaring_type: 0, index: 1 },
       { name: 'Reset', declaring_type: 1, index: 2 },
     ],
+    methodAddresses([
+      { index: 0, state: 'no-body', address: null },
+      { index: 1, state: 'code', address: '0x1a2b', rva: '0x1a2b' },
+      { index: 2, state: 'unknown', address: null },
+    ]),
   )
   assert.match(text, /namespace Game \{/)
   assert.match(text, /class Player \{\n {4}\.ctor\(\)\n {4}Jump\(\) {2}\/\/ 0x1a2b/)
@@ -153,6 +159,10 @@ class FakeRea implements ReaApi {
   serverVersion = '6.10.1'
   calls: string[] = []
   engine = true
+  /** Arguments of each inspect_il2cpp_metadata call. */
+  il2cppArgs: Record<string, unknown>[] = []
+  /** Make a call with binary_path fail, as REA does for a binary it cannot link. */
+  linkFails = false
   async status(): Promise<ReaStatus> {
     return { installed: true, running: true, version: this.serverVersion, engines: ['Ghidra'], message: '' }
   }
@@ -161,10 +171,24 @@ class FakeRea implements ReaApi {
     if (name === 'inspect_native_exports') return { provider: { name: 'REA PE/ELF export table reader' }, normalized_result: { exports: [{ name: 'JNI_OnLoad', value: '0x10', type: 'function' }] } }
     if (name === 'inspect_il2cpp_metadata') {
       assert.equal(typeof args.path, 'string')
+      this.il2cppArgs.push(args)
+      if (args.binary_architecture !== undefined) throw new Error('binary_architecture arm64 was selected, but the file is not a universal Mach-O; omit binary_architecture.')
+      if (args.binary_path && this.linkFails) throw new Error('IL2CPP binary registration was not found')
       return { provider: { name: 'REA IL2CPP' }, normalized_result: { parent_evidence_id: 'ev_1', summary: { metadata_version: 24, counts: { types: 1, methods: 3 } }, limitations: ['names only'] } }
     }
     if (name === 'inspect_analysis_view') {
       const view = args.view as { collection: string; offset: number }
+      if (view.collection === 'method_addresses')
+        return {
+          normalized_result: {
+            items: [
+              { index: 0, state: 'code', address: '0x7a1000', rva: '0x7a1000' },
+              { index: 1, state: 'no-body', address: null, rva: null },
+              { index: 2, state: 'code', address: '0x7a2000', rva: '0x7a2000' },
+            ],
+            coverage: { next_offset: null, exhausted: true },
+          },
+        }
       if (view.collection === 'types') return { normalized_result: { items: [{ name: 'Player', namespace: 'Game', method_start: 0, method_count: 3, declaring_type: -1, index: 0 }], coverage: { next_offset: null, exhausted: true } } }
       // Methods come in two pages.
       if (view.offset === 0) return { normalized_result: { items: [{ name: 'Jump', index: 0 }, { name: 'Run', index: 1 }], coverage: { next_offset: 2, exhausted: false } } }
@@ -246,6 +270,46 @@ test('NativeCode pages IL2CPP types and methods into C#-like text', async () => 
     assert.match(text, /Unity IL2CPP metadata v24: 1 types, 3 methods\./)
     assert.match(text, /namespace Game \{\n {2}class Player \{\n {4}Jump\(\)\n {4}Run\(\)\n {4}Die\(\)/)
     assert.match(view.header, /\/\/ - names only/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('NativeCode links an arm64 libil2cpp.so without binary_architecture and prints its method addresses', async () => {
+  const { app, root } = appWith([
+    { name: 'assets/bin/Data/Managed/Metadata/global-metadata.dat', data: 'meta' },
+    { name: 'lib/arm64-v8a/libil2cpp.so', data: 'ELF' },
+  ])
+  try {
+    const rea = new FakeRea()
+    const view = await new NativeCode(rea).view(app, 'native/lib/arm64-v8a/libil2cpp.so')
+    assert.equal(rea.il2cppArgs.length, 1)
+    assert.match(String(rea.il2cppArgs[0].binary_path), /libil2cpp\.so$/)
+    assert.equal('binary_architecture' in rea.il2cppArgs[0], false, 'a thin ELF must not name a Mach-O slice')
+    const text = view.kind === 'text' ? view.text : ''
+    assert.match(text, /linked to lib\/arm64-v8a\/libil2cpp\.so \(2 method addresses\)/)
+    assert.match(text, /class Player \{\n {4}Jump\(\) {2}\/\/ 0x7a1000\n {4}Run\(\)\n {4}Die\(\) {2}\/\/ 0x7a2000/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('NativeCode falls back to IL2CPP names when linking fails, and tries again next time', async () => {
+  const { app, root } = appWith([
+    { name: 'assets/bin/Data/Managed/Metadata/global-metadata.dat', data: 'meta' },
+    { name: 'lib/arm64-v8a/libil2cpp.so', data: 'ELF' },
+  ])
+  try {
+    const rea = new FakeRea()
+    rea.linkFails = true
+    const native = new NativeCode(rea)
+    const first = await native.view(app, 'native/unity/global-metadata.dat')
+    const text = first.kind === 'text' ? first.text : ''
+    assert.match(text, /Names only: REA could not link lib\/arm64-v8a\/libil2cpp\.so: IL2CPP binary registration was not found/)
+    assert.doesNotMatch(text, /0x7a1000/)
+    rea.linkFails = false
+    const second = await native.view(app, 'native/unity/global-metadata.dat')
+    assert.match(second.kind === 'text' ? second.text : '', /Jump\(\) {2}\/\/ 0x7a1000/, 'the names-only fallback was not cached')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

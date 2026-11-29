@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CodeIndex, CodeProgress, CodeSearch, NativeFunction, NativeView, ReaStatus } from '../../shared'
 import { pendingCodeSearch } from './codequery'
-import { buildTree, classPathFor, highlightJava, type TreeNode } from './codeview'
+import { buildTree, capLines, classPathFor, highlightJava, type TreeNode } from './codeview'
 
 /** Ask the Code tab to search, e.g. from "Find in code" on a request. */
 export interface CodeRequest {
@@ -18,6 +18,8 @@ interface OpenFile {
   native?: string
   /** Highlight as C-like code (pseudocode, IL2CPP and .NET outlines). */
   clike?: boolean
+  /** The function this pseudocode is of. */
+  fn?: string
 }
 
 interface NativeOpen {
@@ -178,18 +180,20 @@ export function Code({ focusApp, request, onTimeline }: { focusApp: string | nul
   }
 
   const openNative = useCallback(
-    async (path: string) => {
+    /** [restore]: a file taken off the Back stack, shown again once the view is loaded (and not stacked again). */
+    async (path: string, restore?: OpenFile) => {
       if (!index) return
       const current = fileRef.current
-      if (current && current.path !== path) setBack((stack) => [...stack.slice(-50), current])
+      if (!restore && current && current.path !== path) setBack((stack) => [...stack.slice(-50), current])
       setFile(null)
       setNative({ path, view: null, loading: true, error: '', fn: '' })
       if (!rea) void window.api.reaStatus().then(setRea, () => undefined)
       try {
         const view = await window.api.nativeView(index.pkg, path)
         if (nativeRef.current?.path !== path) return
-        setNative({ path, view, loading: false, error: '', fn: '' })
-        if (view.kind === 'text') setFile({ path, text: `${view.header}\n${view.text}`, native: path, clike: !path.endsWith('.bundle') })
+        setNative({ path, view, loading: false, error: '', fn: restore?.fn ?? '' })
+        if (restore) setFile(restore)
+        else if (view.kind === 'text') setFile({ path, text: capLines(`${view.header}\n${view.text}`), native: path, clike: !path.endsWith('.bundle') })
       } catch (reason) {
         if (nativeRef.current?.path === path) setNative({ path, view: null, loading: false, error: errorText(reason), fn: '' })
       }
@@ -206,7 +210,7 @@ export function Code({ focusApp, request, onTimeline }: { focusApp: string | nul
       try {
         const text = await window.api.nativePseudocode(index.pkg, current.path, name)
         if (nativeRef.current?.path !== current.path || nativeRef.current.fn !== name) return
-        setFile({ path: `${current.path} › ${name}`, text, native: current.path, clike: true })
+        setFile({ path: `${current.path} › ${name}`, text, native: current.path, clike: true, fn: name })
       } catch (reason) {
         if (nativeRef.current?.path === current.path) setNative((prev) => (prev ? { ...prev, error: errorText(reason), fn: '' } : prev))
       }
@@ -433,8 +437,11 @@ export function Code({ focusApp, request, onTimeline }: { focusApp: string | nul
                       const previous = back[back.length - 1]
                       setBack((stack) => stack.slice(0, -1))
                       if (previous?.native) {
-                        if (nativeRef.current?.path !== previous.native) void openNative(previous.native)
-                        else setFile(previous)
+                        if (nativeRef.current?.path !== previous.native) void openNative(previous.native, previous)
+                        else {
+                          setNative((prev) => (prev ? { ...prev, fn: previous.fn ?? '' } : prev))
+                          setFile(previous)
+                        }
                       } else if (previous) void open(previous.path, previous.line, false)
                     }}
                   >
