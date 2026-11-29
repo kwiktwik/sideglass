@@ -46,6 +46,7 @@ const CHANNELS: Record<string, string> = {
   addRule: 'rule:add',
   removeRule: 'rule:remove',
   decodeSchema: 'proto:decode',
+  wsFrames: 'ws:frames',
   sessions: 'history:list',
   searchSessions: 'history:search',
   loadSession: 'history:load',

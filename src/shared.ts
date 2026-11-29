@@ -1,5 +1,6 @@
 import type { LogLine } from './main/logcat'
 import type { PhoneInput } from './main/timeline'
+import type { WsFrame } from './main/ws-frames'
 import type { ExchangeSummary, Exchange, TlsFailure } from './main/proxy'
 import type { ProxyRule } from './main/rules'
 import type { ReplayEdit } from './main/replay'
@@ -25,6 +26,7 @@ export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
+export type WsFrameView = Omit<WsFrame, 'bytes'>
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
 export interface SaveResult {
@@ -193,6 +195,7 @@ export interface Api {
   removeRule(id: string): Promise<ProxyRule[]>
   loadProto(): Promise<string[]>
   decodeSchema(id: string, side: 'request' | 'response', typeName: string): Promise<string>
+  wsFrames(id: string, messageType?: string): Promise<WsFrameView[]>
   sessions(): Promise<SavedSession[]>
   searchSessions(query: string): Promise<ExchangeSummary[]>
   loadSession(id: string): Promise<ExchangeSummary[]>

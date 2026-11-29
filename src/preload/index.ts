@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld('api', {
   removeRule: invoke('rule:remove'),
   loadProto: invoke('proto:load'),
   decodeSchema: invoke('proto:decode'),
+  wsFrames: invoke('ws:frames'),
   sessions: invoke('history:list'),
   searchSessions: invoke('history:search'),
   loadSession: invoke('history:load'),

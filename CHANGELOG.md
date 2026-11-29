@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- WebSocket frame capture (T-4): each connection now shows as a request, and its **Messages** tab lists every frame with direction, time, size and decoded body (JSON pretty-printed, binary as protobuf field numbers or by type with a loaded `.proto`). Handles masking, fragmentation, ping/pong, close and permessage-deflate; the newest 500 frames per connection are kept for the live session. New MCP tool `ws_frames`.
 - Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `cloud/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud accounts: email magic link, Google and GitHub, a personal workspace, device-code sign-in from the desktop (token in the OS keychain, sign-out revokes it), workspace API tokens, entitlements, hosted checkout and billing portal, webhooks with a seven-day grace period, downgrade that pauses rather than deletes, versioned terms, deletion with an email, and an admin suspend that stops watches and cloud phones. The desktop app still runs with no account and no network, and Settings shows the last known plan when offline.
 - Tracked Play apps with listing snapshots and one change event per changed field, APK fact extraction and version diffs (obfuscated renames dropped, secrets masked), multi-tenant cloud watches with plan limits, host safety caps, encrypted credentials, alert channels, and a weekly digest that cites each change.
