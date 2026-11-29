@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Screen-flow map (T-2): a Screens tab and `screen_map` MCP tool. Each screen the app shows becomes one node (same activity and layout, text ignored) with its screenshot, UI tree and the calls it made; the taps between screens are the edges, in order. Saved with the session, exports as PNG and JSON.
 - Notifications tab and Timeline events: every notification the test phone shows (app, channel, title, text, time), found by polling `dumpsys notification` each second, with updates to the same notification merged and each linked to the request just before it and the input before that. MCP tool `notifications`.
 - Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `cloud/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud watches page (`/dashboard/watches`): every watch with its last check and the JSON fields or text lines each change touched, plus alert channels (email, Slack, webhook) you can add, test, and remove. **Watchers** in the desktop app opens it signed in, through a one-time link (`POST /v1/auth/web-link`, two minutes, session tokens only) minted from the saved account token.

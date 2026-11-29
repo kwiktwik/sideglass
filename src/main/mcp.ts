@@ -19,6 +19,8 @@ import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
 import type { Adb } from './adb'
+import { describeMap } from './screen-map'
+import { parseUiDump, type UiNode } from './ui-dump'
 
 /** Where an agent's recordings and HAR files go, and the link to fetch them (lab server only). */
 export interface ArtifactStore {
@@ -80,38 +82,7 @@ const KEYS: Record<string, number> = {
   VOLUME_DOWN: 25,
 }
 
-export interface UiNode {
-  text: string
-  desc: string
-  id: string
-  cls: string
-  clickable: boolean
-  bounds: [number, number, number, number]
-}
-
-/** Parse a `uiautomator dump`: only nodes with something to say or something to tap. */
-export function parseUiDump(xml: string): UiNode[] {
-  const nodes: UiNode[] = []
-  const attr = (tag: string, name: string) => {
-    const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag)
-    return m ? m[1].replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : ''
-  }
-  for (const match of xml.matchAll(/<node\b[^>]*>/g)) {
-    const tag = match[0]
-    const b = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/.exec(attr(tag, 'bounds'))
-    if (!b) continue
-    const node: UiNode = {
-      text: attr(tag, 'text'),
-      desc: attr(tag, 'content-desc'),
-      id: attr(tag, 'resource-id'),
-      cls: attr(tag, 'class').replace(/^android\.(widget|view)\./, ''),
-      clickable: attr(tag, 'clickable') === 'true',
-      bounds: [Number(b[1]), Number(b[2]), Number(b[3]), Number(b[4])],
-    }
-    if (node.text || node.desc || node.clickable || node.id) nodes.push(node)
-  }
-  return nodes
-}
+export { parseUiDump, type UiNode }
 
 const centre = (n: UiNode) => ({ x: Math.round((n.bounds[0] + n.bounds[2]) / 2), y: Math.round((n.bounds[1] + n.bounds[3]) / 2) })
 
@@ -576,6 +547,47 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           inputs.map((i) => `${new Date(i.at).toISOString().slice(11, 19)} ${i.label}\n${(byInput.get(i.id) ?? []).map((l) => `    ${l}`).join('\n')}`).join('\n') ||
             'No input yet.',
         )
+      }),
+  )
+
+  server.registerTool(
+    'screen_map',
+    {
+      description:
+        'The screens visited this session as a graph: each screen once (same activity and layout, text ignored), the taps that moved between them in order, ' +
+        'and for each screen its screenshot, UI tree and the requests it made. Screens are added after every tap, swipe or key, and on action "capture". ' +
+        'Actions: show (default, the outline), capture (look at the phone now), screen (one screen: needs id; returns its screenshot, elements and calls), ' +
+        'export (the whole map as JSON; the PNG export is in the window).',
+      inputSchema: {
+        action: z.enum(['show', 'capture', 'screen', 'export']).optional(),
+        id: z.string().optional().describe('Screen id from show, for action "screen"'),
+        session: z.string().optional().describe('A saved session id, to read its map instead of this one'),
+      },
+    },
+    ({ action, id, session: saved }) =>
+      guarded(async () => {
+        const s = session()
+        if (action === 'capture') {
+          const seen = await s.captureScreen()
+          if (!seen.node) return fail('The phone did not return its screen layout (a secure or animating screen?). Try again, or use screenshot.')
+          return text(`${seen.changed ? 'New screen or move recorded' : 'Same screen as before'}: ${seen.node}`)
+        }
+        if (action === 'screen') {
+          if (!id) return fail('Give the screen id from screen_map.')
+          const found = s.screenMapNode(id, saved)
+          if (!found) return fail(`No screen "${id}". Call screen_map to list them.`)
+          const header = `${found.node.id}  ${found.node.activity}\n${found.node.ui.map(nodeLine).join('\n') || 'No elements.'}\n\nCalls (${found.requests.length}):\n${found.requests.map(requestLine).join('\n') || 'none'}`
+          const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [{ type: 'text', text: header }]
+          if (found.shot) content.push({ type: 'image', data: found.shot, mimeType: 'image/png' })
+          return { content }
+        }
+        if (action === 'export') {
+          const doc = JSON.stringify(s.exportScreenMap(saved), null, 2)
+          return text(await artifacts.save(`screen-map-${Date.now()}.json`, (path) => writeFileSync(path, doc)))
+        }
+        const data = s.screenMapData(saved)
+        const calls = new Map(data.nodes.map((n) => [n.id, n.requestIds.length]))
+        return text(describeMap(data, (n) => calls.get(n.id) ?? 0))
       }),
   )
 

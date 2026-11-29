@@ -234,6 +234,7 @@ export class Controller {
     current.on('hooks-log', (l) => send('hooks-log', l))
     current.on('hooks-state', (s) => send('hooks-state', s))
     current.on('app-refusal', (r) => send('app-refusal', r))
+    current.on('screen-map', (map) => send('screen-map', map))
     current.on('code-progress', (p) => send('code-progress', p))
     this.exchangeBatch?.discard()
     const batch = new Batcher<ExchangeSummary>((items) => send('exchanges', items))
@@ -269,6 +270,7 @@ export class Controller {
     if (!this.session) return null
     const input = this.session.timeline.add({ device, kind, label })
     this.host.send('input', input)
+    if (device === 'capture') this.session.screenMapSoon()
     return input.id
   }
 
@@ -480,6 +482,23 @@ export class Controller {
       'record:stop': () => this.saveRecording(),
       'sms:send': (device: Device, from: string, text: string) => req().sendSms(device, from, text),
       'har:export': () => this.exportHar(),
+      'screenmap:get': (sessionId?: string) => req().screenMapData(sessionId),
+      'screenmap:node': (id: string, sessionId?: string) => req().screenMapNode(String(id), sessionId),
+      'screenmap:sessions': () => req().screenMapSessions(),
+      'screenmap:capture': () => req().captureScreen(),
+      'screenmap:export-json': (sessionId?: string) => {
+        const doc = JSON.stringify(req().exportScreenMap(sessionId), null, 2)
+        return host.saveFile({ title: 'Export screen map', defaultName: `screen-map-${Date.now()}.json`, filterName: 'JSON', extensions: ['json'] }, (path) =>
+          writeFileSync(path, doc),
+        )
+      },
+      // The window draws the graph, so it sends the PNG bytes and the main process writes them where the user picks.
+      'screenmap:save-png': (png: Uint8Array) => {
+        if (!(png instanceof Uint8Array) || png.length < 8 || png.length > 50_000_000) throw new Error('That is not a PNG')
+        return host.saveFile({ title: 'Export screen map', defaultName: `screen-map-${Date.now()}.png`, filterName: 'PNG', extensions: ['png'] }, (path) =>
+          writeFileSync(path, png),
+        )
+      },
       'calls:save': async (ids: unknown, format: unknown, layout: unknown) => {
         const request = parseSaveRequest(ids, format, layout)
         const current = req()

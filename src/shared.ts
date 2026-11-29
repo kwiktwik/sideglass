@@ -1,5 +1,6 @@
 import type { LogLine } from './main/logcat'
 import type { PhoneInput } from './main/timeline'
+import type { ScreenMapData, ScreenNode } from './main/screen-map'
 import type { NotificationEntry } from './main/notifications'
 import type { ExchangeSummary, Exchange, TlsFailure } from './main/proxy'
 import type { ProxyRule } from './main/rules'
@@ -26,6 +27,7 @@ export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
+export type { ScreenMapData, ScreenNode }
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, NotificationEntry, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
 export interface SaveResult {
@@ -210,6 +212,17 @@ export interface Api {
   exportCode(pkg: string): Promise<{ path: string; count: number } | null>
   sendSms(device: Device, from: string, text: string): Promise<void>
   exportHar(): Promise<string | null>
+  /** The screens this session visited (or a saved session's), and the taps between them. */
+  screenMap(sessionId?: string): Promise<ScreenMapData>
+  /** One screen: its screenshot (base64 PNG), the elements it had and the calls it made. */
+  screenMapNode(id: string, sessionId?: string): Promise<{ node: ScreenNode; shot: string | null; requests: ExchangeSummary[] } | null>
+  /** Sessions with a saved screen map, newest first. */
+  screenMapSessions(): Promise<string[]>
+  /** Look at the phone now and add the screen to the map. */
+  captureScreenMap(): Promise<{ changed: boolean; node: string | null }>
+  exportScreenMapJson(sessionId?: string): Promise<string | null>
+  /** Save a PNG the window drew of the map. */
+  saveScreenMapPng(png: Uint8Array): Promise<string | null>
   /**
    * Write the given requests to a file the user picks.
    * `each` asks for a folder and writes one file per request. Cancelled dialogs return null.
@@ -270,6 +283,7 @@ export interface Api {
   on(channel: 'play-stage', cb: (stage: { stage: 'needs-user' | 'installing' | 'copying' | 'done'; message: string }) => void): () => void
   on(channel: 'logcat', cb: (lines: LogLine[]) => void): () => void
   on(channel: 'input', cb: (input: PhoneInput) => void): () => void
+  on(channel: 'screen-map', cb: (map: ScreenMapData) => void): () => void
   on(channel: 'notification', cb: (n: NotificationEntry) => void): () => void
   on(channel: 'hooks-log', cb: (line: string) => void): () => void
   on(channel: 'hooks-state', cb: (snapshot: HooksSnapshot) => void): () => void
