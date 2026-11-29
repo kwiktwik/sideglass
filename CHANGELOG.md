@@ -32,6 +32,10 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
   file and line only; never the message, function names, paths or anything captured. Native
   crash dumps stay on the computer. Release builds upload source maps for readable stacks.
 - CI runs on Windows too.
+- Setup failures name the cause and the fix: no virtualisation (BIOS VT-x/AMD-V, Windows
+  Hypervisor Platform, KVM), not enough disk space (how much, on which disk; checked before the
+  SDK and system image downloads), no Java (install a JDK 17+, set `JAVA_HOME`) and a blocked
+  SDK download (the `dl.google.com` URL to allow). The analytics `error_class` matches the message.
 - README: a GIF and screenshots of Requests, Timeline, Code and the phone, and
   `scripts/readme-shots.mts` to make them again without a phone or a display.
 - Website in `website/` (Cloudflare Pages): download buttons that pick the installer for the

@@ -2,10 +2,23 @@ import { EventEmitter } from 'node:events'
 import { existsSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { generateSPKIFingerprint } from 'mockttp'
+import { arch } from 'node:os'
 import { join } from 'node:path'
 import { installSystemCa, loadOrCreateCa, type CaFiles } from './certificate'
 import { CAPTURE_PIN, LockKeeper } from './lock'
-import { capturePhoneFor, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
+import {
+  capturePhoneFor,
+  ensureAvd,
+  IMAGE_ABI,
+  ramdiskOf,
+  sdkVersion,
+  startEmulator,
+  stopEmulator,
+  virtualPhoneUnsupported,
+  type RunningEmulator,
+} from './emulator'
+import { explainSetupFailure, virtualizationError } from './setup-errors'
+import type { ErrorClass } from './analytics-schema'
 import { fromHar } from './har'
 import { compareSessionCalls } from './compare-sessions'
 import { History, type HistoryFilter } from './history'
@@ -69,6 +82,10 @@ export interface Progress {
   step: StepId
   state: 'running' | 'done' | 'failed'
   message: string
+  /** Failed only: the analytics class of the cause, so the window and `setup_step_failed` agree. */
+  errorClass?: ErrorClass
+  /** Failed only: what to do about it, one to three steps for this OS. Empty for an unknown cause. */
+  fix?: string[]
 }
 
 /** Everything one capture session needs, set up in order with progress for the UI. */
@@ -137,8 +154,8 @@ export class Session extends EventEmitter {
   /** Rooted mode: adbd was not root before we started, so it goes back to normal on stop. */
   private unrootOnStop = false
 
-  private progress(step: StepId, state: Progress['state'], message: string): void {
-    this.emit('progress', { step, state, message } satisfies Progress)
+  private progress(step: StepId, state: Progress['state'], message: string, failure?: Pick<Progress, 'errorClass' | 'fix'>): void {
+    this.emit('progress', { step, state, message, ...failure } satisfies Progress)
   }
 
   private log = (line: string): void => {
@@ -152,7 +169,8 @@ export class Session extends EventEmitter {
       this.progress(step, 'done', label)
       return out
     } catch (error) {
-      this.progress(step, 'failed', `${label}: ${(error as Error).message}`)
+      const why = explainSetupFailure(error)
+      this.progress(step, 'failed', `${label}: ${why.message}`, { errorClass: why.errorClass, fix: why.fix })
       throw error
     }
   }
@@ -205,7 +223,12 @@ export class Session extends EventEmitter {
   }
 
   private async startVirtual(sdk: Sdk, ca: CaFiles, port: number): Promise<Adb> {
-    await this.step('avd', 'Preparing virtual phone', () => ensureAvd(sdk, this.phone, this.log))
+    await this.step('avd', 'Preparing virtual phone', async () => {
+      // Checked when the phone is chosen too, but KVM access can change after (a group removed, a reboot without VT-x).
+      const why = virtualPhoneUnsupported()
+      if (why) throw virtualizationError(process.platform, why, arch())
+      await ensureAvd(sdk, this.phone, this.log)
+    })
     const stock = ramdiskOf(sdk, this.phone)
     const cachedFile = existsSync(stock) ? cachedRamdiskPath(this.dataDir, stock) : ''
     const cached = cachedFile && ramdiskUsable(cachedFile) ? cachedFile : ''
