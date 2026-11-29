@@ -763,20 +763,24 @@ export class Session extends EventEmitter {
       const png = await adb.execBuffer(['exec-out', 'screencap', '-p'], 20_000).catch(() => undefined)
       const seen = this.screens.observe({ at, activity: parseResumedActivity(resumed), xml, png }, this.timeline.inputs)
       if (!seen) return { changed: false, node: null }
-      if (seen.changed) {
-        try {
-          this.screens.callsOf(seen.node, this.proxy.exchanges.values())
-          this.screens.save(this.screenMapDir(this.screenMapId))
-        } catch (error) {
-          this.log(`Could not save the screen map: ${(error as Error).message}`)
-        }
-        this.emit('screen-map', this.screenMapData())
-      }
+      this.saveScreenMap()
+      if (seen.changed) this.emit('screen-map', this.screenMapData())
       return { changed: seen.changed, node: seen.node.id }
     }
     const next = this.screenChain.then(run, run)
     this.screenChain = next.catch(() => undefined)
     return next
+  }
+
+  /** Write the map with every screen's calls and the latest screenshots. */
+  private saveScreenMap(): void {
+    if (!this.screens.nodes.size) return
+    try {
+      this.screens.refreshCalls(this.proxy.exchanges.values())
+      this.screens.save(this.screenMapDir(this.screenMapId))
+    } catch (error) {
+      this.log(`Could not save the screen map: ${(error as Error).message}`)
+    }
   }
 
   /** After a tap, swipe or key: look once the screen has settled, and again for a slow transition. */
@@ -832,10 +836,13 @@ export class Session extends EventEmitter {
     }
   }
 
-  /** Sessions that have a saved screen map, newest first. */
+  /** Earlier sessions that have a saved screen map, newest first. This session's own map is already on screen. */
   screenMapSessions(): string[] {
     try {
-      return readdirSync(join(this.dataDir, 'screenmaps')).sort().reverse()
+      return readdirSync(join(this.dataDir, 'screenmaps'))
+        .filter((id) => id !== this.screenMapId)
+        .sort()
+        .reverse()
     } catch {
       return []
     }
@@ -1048,6 +1055,7 @@ export class Session extends EventEmitter {
   private async finishStop(): Promise<void> {
     this.screenTimers.forEach(clearTimeout)
     this.screenTimers = []
+    this.saveScreenMap()
     // Before the emulator goes: a recording left running would keep its file open.
     await this.recorder?.discard().catch(() => undefined)
     this.recorder = null

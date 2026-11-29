@@ -118,7 +118,7 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
         <button disabled={!data.nodes.length} onClick={() => void window.api.exportScreenMapJson(session)}>
           Export JSON
         </button>
-        {saved.length > 1 && (
+        {saved.length > 0 && (
           <select value={session ?? ''} onChange={(e) => setSession(e.target.value || undefined)} title="Open the map of an earlier session">
             <option value="">This session</option>
             {saved.map((id) => (

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { PhoneInput } from './timeline'
@@ -80,11 +81,14 @@ export class ScreenMap {
   /** Screenshots by node id. They stay out of [nodes] so the list sent to the window stays small. */
   readonly shots = new Map<string, Buffer>()
   private current: string | null = null
+  /** Screenshots changed since the last [save]. */
+  private readonly dirty = new Set<string>()
   private seq = 0
 
-  /** Ids are the hash of activity and structure, so the same screen gets the same id in every session. */
+  /** Ids come from the full activity name and the structure, so the same screen gets the same id in every session and two packages' `MainActivity` stay apart. */
   static nodeId(activity: string, hash: string): string {
-    return `${activityLabel(activity)}-${hash}`.replace(/[^\w.-]/g, '_')
+    const key = createHash('sha1').update(`${activity}\n${hash}`).digest('hex').slice(0, 12)
+    return `${activityLabel(activity)}-${key}`.replace(/[^\w.-]/g, '_')
   }
 
   get currentId(): string | null {
@@ -109,7 +113,10 @@ export class ScreenMap {
     }
     node.lastAt = snap.at
     node.ui = parseUiDump(snap.xml)
-    if (snap.png && snap.png.length > 0) this.shots.set(id, snap.png)
+    if (snap.png && snap.png.length > 0) {
+      this.shots.set(id, snap.png)
+      this.dirty.add(id)
+    }
     if (!moved) return { node, changed: false }
 
     const previous = this.current ? this.nodes.get(this.current) : undefined
@@ -130,7 +137,8 @@ export class ScreenMap {
   /** The last input made while the phone was on [previous], the one that most likely moved it. Taps beat keys and typing. */
   private causeOf(inputs: readonly PhoneInput[], previous: ScreenNode, at: number): PhoneInput | undefined {
     const since = previous.visits[previous.visits.length - 1]?.from ?? 0
-    const within = inputs.filter((i) => i.device === 'capture' && i.at <= at && i.at >= since)
+    // Strictly after the visit opened: the tap that opened this screen did not also leave it.
+    const within = inputs.filter((i) => i.device === 'capture' && i.at <= at && i.at > since)
     for (const kinds of [['tap'], ['key'], ['swipe', 'scroll', 'text']]) {
       const hit = within.filter((i) => kinds.includes(i.kind)).pop()
       if (hit) return hit
@@ -152,6 +160,12 @@ export class ScreenMap {
     return node.requestIds
   }
 
+  /** Fill in every screen's calls from [requests], so a save keeps them all. */
+  refreshCalls(requests: Iterable<{ id: string; startedAt: number }>, now = Date.now()): void {
+    const list = [...requests]
+    for (const node of this.nodes.values()) this.callsOf(node, list, now)
+  }
+
   data(): ScreenMapData {
     return { nodes: [...this.nodes.values()], edges: [...this.edges] }
   }
@@ -160,6 +174,7 @@ export class ScreenMap {
     this.nodes.clear()
     this.edges.length = 0
     this.shots.clear()
+    this.dirty.clear()
     this.current = null
     this.seq = 0
   }
@@ -168,7 +183,11 @@ export class ScreenMap {
   save(dir: string): void {
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'map.json'), JSON.stringify({ version: 1, ...this.data() }))
-    for (const [id, png] of this.shots) writeFileSync(join(dir, `${id}.png`), png)
+    for (const id of this.dirty) {
+      const png = this.shots.get(id)
+      if (png) writeFileSync(join(dir, `${id}.png`), png)
+    }
+    this.dirty.clear()
   }
 
   /** Read back what [save] wrote. A missing or damaged folder gives an empty map. */

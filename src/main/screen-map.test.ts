@@ -117,3 +117,40 @@ test('describeMap lists screens then moves', () => {
   assert.match(out, /2 screens, 1 move/)
   assert.match(out, /1\. A → B/)
 })
+
+test('same class name in different packages stays two screens', () => {
+  const map = new ScreenMap()
+  map.observe({ at: 1, activity: 'com.a/.ui.MainActivity', xml: welcome() })
+  const second = map.observe({ at: 2, activity: 'com.b/.feature.MainActivity', xml: welcome() })
+  assert.equal(second?.changed, true)
+  assert.equal(map.nodes.size, 2)
+  assert.equal(map.edges.length, 1)
+})
+
+test('the tap that opened a screen is not the cause of leaving it', () => {
+  const map = new ScreenMap()
+  const inputs = [tap('open', 2000)]
+  map.observe({ at: 1000, activity: 'a/.A', xml: welcome() }, inputs)
+  map.observe({ at: 2500, activity: 'a/.B', xml: plans }, inputs)
+  map.observe({ at: 9000, activity: 'a/.C', xml: dump(node('android.widget.TextView', 'id/c', '')) }, inputs)
+  assert.equal(map.edges[0].inputId, 'open')
+  assert.equal(map.edges[1].inputId, undefined)
+  assert.match(map.edges[1].label, /by itself/)
+})
+
+test('a saved map keeps calls from every screen, including the one still open', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-map-'))
+  try {
+    const map = new ScreenMap()
+    const inputs = [tap('t1', 2000)]
+    map.observe({ at: 1000, activity: 'a/.A', xml: welcome() }, inputs)
+    map.observe({ at: 3000, activity: 'a/.B', xml: plans }, inputs)
+    map.refreshCalls([{ id: 'splash', startedAt: 500 }, { id: 'sitting', startedAt: 8000 }], 10_000)
+    map.save(dir)
+    const [a, b] = [...ScreenMap.load(dir).nodes.values()]
+    assert.deepEqual(a.requestIds, ['splash'])
+    assert.deepEqual(b.requestIds, ['sitting'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
