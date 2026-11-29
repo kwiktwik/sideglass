@@ -1581,3 +1581,38 @@ test('the cron route runs every job, old exports and the host window included', 
   assert.equal(bucket.objects.size, 0)
   assert.equal(rows(cloud, 'host_hits').length, 0)
 })
+
+// --- review round 2: one delivery per schedule, backoff on the host that answered ---
+
+test('a schedule delivered twice runs once, while different schedules run side by side', async () => {
+  // A D1 that waits on every statement, so the two deliveries overlap as they would on Workers.
+  const { store } = testStore(undefined, 10)
+  const cloud = new CloudService({ store, masterKey: 'test-master-key', enforcePlans: false })
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  const [a, b, hourly] = await Promise.all([cloud.cron(CRONS.minute, now), cloud.cron(CRONS.minute, now), cloud.cron(CRONS.hourly, now)])
+  assert.deepEqual([a.skipped, b.skipped].sort(), [false, true])
+  assert.equal(hourly.skipped, false)
+  // The lease is released when the run ends, so the next minute runs.
+  assert.equal((await cloud.cron(CRONS.minute, now + 60_000)).skipped, false)
+  // A digest delivery that finds the weekly lease held does nothing.
+  assert.equal(await store.locks.claim(`cron:${CRONS.weekly}`, Date.now(), Date.now() + 60_000), true)
+  assert.deepEqual(await cloud.cron(CRONS.weekly, now), { skipped: true })
+})
+
+test('a 429 after a redirect backs off the host that answered, not the saved one', async () => {
+  const requested: string[] = []
+  const { cloud, mailer, clock } = scheduledSetup(async (input) => {
+    const url = new URL(String(input))
+    requested.push(url.hostname)
+    if (url.hostname === 'api.example.com') return new Response(null, { status: 302, headers: { location: 'https://cdn.example.net/data' } })
+    return new Response('slow down', { status: 429 })
+  })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'backoff@example.com')).token)
+  const { id } = await cloud.createWatch(who, { name: 'r', request: { method: 'GET', url: 'https://api.example.com/r', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await patchWatch(cloud, who.workspace.id, id, { nextRunAt: clock.t })
+  await cloud.runDue(clock.t)
+  assert.deepEqual(requested, ['api.example.com', 'cdn.example.net'])
+  assert.ok(((await cloud.store.hosts.backoff('cdn.example.net'))?.until ?? 0) > clock.t)
+  assert.equal(await cloud.store.hosts.backoff('api.example.com'), null)
+  assert.ok((await watchRow(cloud, who.workspace.id, id)).nextRunAt > clock.t)
+})

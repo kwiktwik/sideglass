@@ -1103,9 +1103,10 @@ export class CloudService {
    * A watch's redirect leaves its saved host. The new host gets the same rules before it is
    * called: the block list, its backoff, and its per-minute cap (a slot is taken for it).
    */
-  private hopGuard(watch: Watch, now: number): HopGuard {
+  private hopGuard(watch: Watch, now: number, last: { host: string }): HopGuard {
     return async (url) => {
       const host = url.hostname.toLowerCase()
+      last.host = host
       if (await this.blocked(host)) throw new TypeError(`${watch.host} redirected to ${host}, which is on the Sideglass block list. The redirect was not followed.`)
       const backoff = await this.store.hosts.backoff(host)
       if (backoff && backoff.until > now) throw new TypeError(`${watch.host} redirected to ${host}, which is backing off after errors. The redirect was not followed.`)
@@ -1284,8 +1285,9 @@ export class CloudService {
   async tick(now = this.now()): Promise<{ skipped: boolean }> {
     // The cron and the cron route can both call tick. A tick that is still running is not doubled.
     if (this.ticking) return { skipped: true }
-    // Every cron delivery and the cron route build their own service, so the single flight is a D1 lease.
-    // It expires after TICK_LEASE_MS, so a run that died does not block the next one.
+    // The manual cron route builds a service per request, so the single flight is a D1 lease (the
+    // Cron Triggers take their own, per schedule, in cron()). It expires after TICK_LEASE_MS, so a
+    // run that died does not block the next one.
     const started = Date.now()
     if (!(await this.store.locks.claim('tick', started, started + TICK_LEASE_MS))) return { skipped: true }
     this.ticking = this.runJobs(['billing', 'purge', 'listings', 'watches', 'hosts', 'held alerts', 'runs', 'exports', 'digest'], now)
@@ -1298,12 +1300,31 @@ export class CloudService {
     return { skipped: false }
   }
 
-  /** One Cron Trigger (see CRONS in tick.ts). Watches run on their own alarms, not here. */
-  async cron(schedule: string, now = this.now()): Promise<void> {
-    if (schedule === CRONS.minute) await this.runJobs(['listings', 'held alerts', 'hosts', 'alarms'], now)
-    else if (schedule === CRONS.hourly) await this.runJobs(['billing', 'purge', 'runs', 'exports'], now)
-    else if (schedule === CRONS.weekly) await this.runJobs(['digest'], now)
-    else console.error(`no jobs for cron ${schedule}`)
+  /**
+   * One Cron Trigger (see CRONS in tick.ts). Watches run on their own alarms, not here.
+   * Cloudflare can deliver the same schedule twice, and listings and the digest check then
+   * write, so each schedule holds its own D1 lease: a second delivery is skipped. Different
+   * schedules (minute, hourly, weekly) still run side by side.
+   */
+  async cron(schedule: string, now = this.now()): Promise<{ skipped: boolean }> {
+    const jobs: Job[] | undefined = {
+      [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms'] as Job[],
+      [CRONS.hourly]: ['billing', 'purge', 'runs', 'exports'] as Job[],
+      [CRONS.weekly]: ['digest'] as Job[],
+    }[schedule]
+    if (!jobs) {
+      console.error(`no jobs for cron ${schedule}`)
+      return { skipped: true }
+    }
+    const lock = `cron:${schedule}`
+    const started = Date.now()
+    if (!(await this.store.locks.claim(lock, started, started + TICK_LEASE_MS))) return { skipped: true }
+    try {
+      await this.runJobs(jobs, now)
+    } finally {
+      await this.store.locks.release(lock, started + TICK_LEASE_MS)
+    }
+    return { skipped: false }
   }
 
   private async runJobs(names: Job[], now: number): Promise<void> {
@@ -1538,8 +1559,10 @@ export class CloudService {
     }
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
+    // The host that sent the final response; hopGuard moves it along each redirect.
+    const answered = { host: watch.host }
     try {
-      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now))
+      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
@@ -1549,8 +1572,9 @@ export class CloudService {
     const bytes = text.length
     if (response.status === 429 || response.status >= 500) {
       const until = now + Math.min(3600_000, 60_000 * 2)
-      const current = await this.store.hosts.backoff(watch.host)
-      await this.store.hosts.putBackoff({ host: watch.host, until: current ? Math.max(current.until, until) : until })
+      // Back off the host that answered, which after a redirect is not the saved one.
+      const current = await this.store.hosts.backoff(answered.host)
+      await this.store.hosts.putBackoff({ host: answered.host, until: current ? Math.max(current.until, until) : until })
       watch.nextRunAt = until
       await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null)
       return
