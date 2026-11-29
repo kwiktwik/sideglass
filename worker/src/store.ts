@@ -62,6 +62,8 @@ export interface Store {
     /** Scheduled: every workspace. */
     all(): Promise<Workspace[]>
     put(workspace: Workspace): Promise<void>
+    /** Billing webhooks: writes only the billing columns, so a webhook never overwrites a concurrent edit to the rest of the row. */
+    setBilling(id: string, billing: Pick<Workspace, 'customerId' | 'subscriptionId' | 'appliedPlan'>): Promise<void>
   }
   sessions: {
     byHash(tokenHash: string): Promise<Session | null>
@@ -103,9 +105,9 @@ export interface Store {
     put(token: ApiToken): Promise<void>
   }
   notices: {
-    has(eventId: string): Promise<boolean>
     list(workspaceId: string): Promise<BillingNotice[]>
-    add(notice: BillingNotice): Promise<void>
+    /** Stores a notice once, keyed by the provider's event id. False when that event is already stored, so of two overlapping deliveries only one applies. */
+    add(notice: BillingNotice): Promise<boolean>
   }
   choices: {
     get(workspaceId: string): Promise<CapacityChoice | null>
@@ -303,6 +305,12 @@ export function d1Store(binding: D1Database): Store {
       bySubscription: async (subscriptionId) => first(await db.select().from(t.workspaces).where(eq(t.workspaces.subscriptionId, subscriptionId)).limit(1)),
       all: () => db.select().from(t.workspaces).orderBy(asc(t.workspaces.createdAt)),
       put: (workspace) => upsert(t.workspaces, workspace, t.workspaces.id),
+      setBilling: async (id, billing) => {
+        await db
+          .update(t.workspaces)
+          .set({ customerId: billing.customerId, subscriptionId: billing.subscriptionId, appliedPlan: billing.appliedPlan })
+          .where(eq(t.workspaces.id, id))
+      },
     },
 
     sessions: {
@@ -380,11 +388,9 @@ export function d1Store(binding: D1Database): Store {
     },
 
     notices: {
-      has: async (eventId) => (await db.select({ id: t.billingNotices.eventId }).from(t.billingNotices).where(eq(t.billingNotices.eventId, eventId))).length > 0,
       list: (workspaceId) => db.select().from(t.billingNotices).where(eq(t.billingNotices.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
-      add: async (notice) => {
-        await db.insert(t.billingNotices).values(rowFor(t.billingNotices, notice)).onConflictDoNothing()
-      },
+      add: async (notice) =>
+        (await db.insert(t.billingNotices).values(rowFor(t.billingNotices, notice)).onConflictDoNothing().returning({ id: t.billingNotices.eventId })).length > 0,
     },
 
     choices: {

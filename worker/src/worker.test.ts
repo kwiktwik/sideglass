@@ -2100,3 +2100,157 @@ test('the dashboard buttons open a fresh hosted page each time', async () => {
   const bad = await post('/dashboard/billing/checkout', 'plan=free')
   assert.equal(bad.status, 400)
 })
+
+// --- P2-06: replayed, reordered and overlapping billing webhooks ---
+
+/** A small seeded PRNG (mulberry32), so a failing order can be replayed from its seed. */
+function seeded(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const DAY = 86_400_000
+
+/** Full subscription lives: checkout, renewals, a plan change, failures, recovery, cancellation. Times are offsets from the start. */
+const LIVES: { name: string; events: (ws: string) => Record<string, unknown>[]; expect: { at: number; plan: string; status: string }[] }[] = [
+  {
+    name: 'checkout, renew, upgrade, fail, recover, fail, cancel',
+    // Checks run after every event has arrived. A cancel during grace ends the grace; the plan runs to the period end.
+    events: (ws) => [
+      { id: 'evt_1', occurredAt: 0, type: 'checkout.completed', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a', plan: 'pro', periodEnd: 30 * DAY },
+      { id: 'evt_2', occurredAt: 30 * DAY, type: 'payment.recovered', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a', periodEnd: 60 * DAY },
+      { id: 'evt_3', occurredAt: 40 * DAY, type: 'plan.changed', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a', plan: 'team', periodEnd: 60 * DAY },
+      { id: 'evt_4', occurredAt: 60 * DAY, type: 'payment.failed', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a' },
+      // Stripe's retry and the past_due update that follow keep the first grace window.
+      { id: 'evt_5', occurredAt: 63 * DAY, type: 'payment.failed', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a' },
+      { id: 'evt_6', occurredAt: 65 * DAY, type: 'payment.recovered', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a', periodEnd: 90 * DAY },
+      { id: 'evt_7', occurredAt: 90 * DAY, type: 'payment.failed', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a' },
+      { id: 'evt_8', occurredAt: 92 * DAY, type: 'subscription.canceled', workspaceId: ws, customerId: 'cus_a', subscriptionId: 'sub_a', periodEnd: 92 * DAY },
+    ],
+    expect: [
+      { at: 91 * DAY, plan: 'team', status: 'canceled' },
+      { at: 92 * DAY, plan: 'free', status: 'active' },
+    ],
+  },
+  {
+    name: 'checkout, renew, fail, and the grace runs out',
+    events: (ws) => [
+      { id: 'evt_1', occurredAt: 0, type: 'checkout.completed', workspaceId: ws, customerId: 'cus_b', subscriptionId: 'sub_b', plan: 'pro', periodEnd: 30 * DAY },
+      { id: 'evt_2', occurredAt: 30 * DAY, type: 'payment.recovered', workspaceId: ws, customerId: 'cus_b', subscriptionId: 'sub_b', periodEnd: 60 * DAY },
+      { id: 'evt_3', occurredAt: 60 * DAY, type: 'payment.failed', workspaceId: ws, customerId: 'cus_b', subscriptionId: 'sub_b' },
+      { id: 'evt_4', occurredAt: 62 * DAY, type: 'payment.failed', workspaceId: ws, customerId: 'cus_b', subscriptionId: 'sub_b' },
+    ],
+    expect: [
+      { at: 67 * DAY - 1, plan: 'pro', status: 'grace' },
+      { at: 67 * DAY, plan: 'free', status: 'active' },
+    ],
+  },
+  {
+    name: 'checkout, fail, recover, upgrade on a new subscription id',
+    events: (ws) => [
+      { id: 'evt_1', occurredAt: 0, type: 'checkout.completed', workspaceId: ws, customerId: 'cus_c', subscriptionId: 'sub_c1', plan: 'pro', periodEnd: 30 * DAY },
+      { id: 'evt_2', occurredAt: 30 * DAY, type: 'payment.failed', workspaceId: ws, customerId: 'cus_c', subscriptionId: 'sub_c1' },
+      { id: 'evt_3', occurredAt: 33 * DAY, type: 'payment.recovered', workspaceId: ws, customerId: 'cus_c', subscriptionId: 'sub_c1', periodEnd: 60 * DAY },
+      { id: 'evt_4', occurredAt: 45 * DAY, type: 'checkout.completed', workspaceId: ws, customerId: 'cus_c', subscriptionId: 'sub_c2', plan: 'team', periodEnd: 75 * DAY },
+    ],
+    expect: [
+      { at: 50 * DAY, plan: 'team', status: 'active' },
+      // Recovered and then re-bought: no grace is left to run out.
+      { at: 74 * DAY, plan: 'team', status: 'active' },
+    ],
+  },
+]
+
+/** Delivers a life's events in the given order to a fresh service, then reads the plan and the stored workspace at each check time. */
+async function deliver(life: (typeof LIVES)[number], order: (events: Record<string, unknown>[]) => Record<string, unknown>[]) {
+  const { cloud, mailer, clock, billing } = setup()
+  const session = await signUp(cloud, mailer, 'life@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const start = clock.t
+  const events = life.events(who.workspace.id).map((event) => ({
+    ...event,
+    occurredAt: start + (event.occurredAt as number),
+    ...(typeof event.periodEnd === 'number' ? { periodEnd: start + event.periodEnd } : {}),
+  }))
+  let applied = 0
+  for (const event of order(events)) {
+    const body = JSON.stringify(event)
+    applied += (await cloud.ingestWebhook(body, await billing.sign(body))).applied
+  }
+  const seen = []
+  for (const check of life.expect) {
+    clock.t = start + check.at
+    const view = await cloud.entitlements(who)
+    const row = await cloud.store.workspaces.byId(who.workspace.id)
+    seen.push({ plan: view.plan, status: view.status, periodEnd: view.periodEnd, graceUntil: view.graceUntil, row: [row?.appliedPlan, row?.customerId, row?.subscriptionId] })
+  }
+  return { applied, seen, stored: rows(cloud, 'billing_notices').length, start }
+}
+
+test('replayed and shuffled webhooks over whole subscription lives leave the same plan as in-order delivery', async () => {
+  for (const life of LIVES) {
+    const inOrder = await deliver(life, (events) => events)
+    assert.equal(inOrder.applied, life.events('ws').length, life.name)
+    assert.deepEqual(
+      inOrder.seen.map(({ plan, status }) => ({ plan, status })),
+      life.expect.map(({ plan, status }) => ({ plan, status })),
+      life.name,
+    )
+    for (let seed = 1; seed <= 12; seed++) {
+      const random = seeded(seed * 7919 + life.name.length)
+      const shuffled = await deliver(life, (events) => {
+        // Every event at least once, some two or three times, in a random order.
+        const copies = events.flatMap((event) => Array.from({ length: 1 + Math.floor(random() * 3) }, () => event))
+        for (let i = copies.length - 1; i > 0; i--) {
+          const j = Math.floor(random() * (i + 1))
+          ;[copies[i], copies[j]] = [copies[j], copies[i]]
+        }
+        return copies
+      })
+      assert.equal(shuffled.applied, inOrder.applied, `${life.name}, seed ${seed}: each event applies once`)
+      assert.equal(shuffled.stored, inOrder.stored, `${life.name}, seed ${seed}`)
+      assert.deepEqual(shuffled.seen, inOrder.seen, `${life.name}, seed ${seed}`)
+    }
+  }
+})
+
+test('two overlapping deliveries of one webhook apply it once', async () => {
+  const { cloud, mailer } = slowSetup()
+  const billing = new HmacBilling(SECRET)
+  const raced = new CloudService({ store: cloud.store, mailer, masterKey: 'test-master-key', origin: 'https://cloud.test', billing, enforcePlans: true })
+  const session = await signUp(raced, mailer, 'race-pay@example.com')
+  const who = await raced.principalFromToken(session.token)
+  const body = JSON.stringify({ id: 'evt_race', occurredAt: Date.now(), type: 'checkout.completed', workspaceId: who.workspace.id, customerId: 'cus_r', subscriptionId: 'sub_r', plan: 'pro', periodEnd: Date.now() + 30 * DAY })
+  const signature = await billing.sign(body)
+  const results = await Promise.all([raced.ingestWebhook(body, signature), raced.ingestWebhook(body, signature)])
+  assert.deepEqual(results.map((result) => result.applied).sort(), [0, 1])
+  assert.deepEqual(results.map((result) => result.ignored).sort(), [0, 1])
+  assert.equal((await raced.entitlements(who)).plan, 'pro')
+})
+
+test('the cron tick drops a workspace to Free when its grace runs out, with no request from the user', async () => {
+  const { cloud, mailer, clock, billing } = setup()
+  const session = await signUp(cloud, mailer, 'tick-grace@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const send = async (event: Record<string, unknown>) => {
+    const body = JSON.stringify(event)
+    await cloud.ingestWebhook(body, await billing.sign(body))
+  }
+  await send({ id: 'evt_buy', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, customerId: 'cus_t', subscriptionId: 'sub_t', plan: 'pro', periodEnd: clock.t + 30 * DAY })
+  const failedAt = clock.t + 30 * DAY
+  await send({ id: 'evt_fail', occurredAt: failedAt, type: 'payment.failed', workspaceId: who.workspace.id, customerId: 'cus_t' })
+  assert.equal((await cloud.store.workspaces.byId(who.workspace.id))?.appliedPlan, 'pro')
+  clock.t = failedAt + GRACE_MS - 1
+  await cloud.tick(clock.t)
+  assert.equal((await cloud.store.workspaces.byId(who.workspace.id))?.appliedPlan, 'pro')
+  clock.t = failedAt + GRACE_MS
+  await cloud.tick(clock.t)
+  // Nobody read entitlements: the scheduled reconcile wrote Free on its own.
+  assert.equal((await cloud.store.workspaces.byId(who.workspace.id))?.appliedPlan, 'free')
+})
