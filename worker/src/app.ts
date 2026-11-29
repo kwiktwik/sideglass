@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
-import { appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, signInPage, watchesPage } from './pages'
+import { adminSignInPage, adminWorkspacePage, appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, signInPage, watchesPage } from './pages'
 import type { CloudService, Principal } from './service'
 
 /** HTTP API and the small dashboard. JSON under /v1. HTML everywhere else. */
@@ -149,32 +149,44 @@ app.get('/dashboard/watches', async (c) => {
   return html(await watchesBoard(cloudOf(c), who, { notice: NOTICES[c.req.query('done') ?? ''] }))
 })
 
-// --- admin: its own token, never a principal ---
+// --- admin: its own token, never a principal. Every action goes to the audit log (P2-12) ---
 
-app.get('/admin', () => html(page('Admin', '<form method="post" action="/admin/lookup"><label>Email or workspace id <input name="q"></label><button>Look up</button></form>')))
+app.get('/admin', () => admin(adminSignInPage()))
 app.post('/admin/lookup', async (c) => {
   const form = await formOf(c.req.raw)
-  const found = await cloudOf(c).adminLookup(form.token ?? c.req.header('x-admin-token') ?? '', form.q ?? '')
-  return html(page('Workspace', `<h1>${escape(found.email)}</h1><p>${escape(found.entitlements.planName)} · ${found.entitlements.usage.watches} watches · ${found.entitlements.usage.trackedApps} apps</p><p>${found.suspendedAt ? 'Suspended' : 'Active'}</p><form method="post" action="/admin/suspend"><input type="hidden" name="token" value="${escape(form.token ?? '')}"><input type="hidden" name="id" value="${escape(found.workspaceId)}"><label>Reason <input name="reason"></label><button>Suspend</button></form>`))
+  const signedIn = adminForm(form)
+  return admin(adminWorkspacePage(await cloudOf(c).adminLookup(signedIn.token, form.q ?? '', signedIn.actor), signedIn))
 })
 app.post('/admin/suspend', async (c) => {
   const form = await formOf(c.req.raw)
-  await cloudOf(c).suspend(form.token ?? '', form.id ?? '', form.reason ?? '')
-  return html(page('Suspended', '<p>Watches and cloud phones stop on the next check, within a minute.</p>'))
+  const signedIn = adminForm(form)
+  await cloudOf(c).suspend(signedIn.token, form.id ?? '', form.reason ?? '', signedIn.actor)
+  const found = await cloudOf(c).adminLookup(signedIn.token, form.id ?? '', signedIn.actor)
+  return admin(adminWorkspacePage(found, signedIn, 'Suspended. Its paid actions are refused now; watches and cloud phones stop on the next tick, within a minute.'))
+})
+app.post('/admin/unsuspend', async (c) => {
+  const form = await formOf(c.req.raw)
+  const signedIn = adminForm(form)
+  await cloudOf(c).unsuspend(signedIn.token, form.id ?? '', signedIn.actor, form.reason ?? '')
+  const found = await cloudOf(c).adminLookup(signedIn.token, form.id ?? '', signedIn.actor)
+  return admin(adminWorkspacePage(found, signedIn, 'Suspension lifted. Watches resume on the next tick.'))
 })
 
 const adminToken = (c: C) => bearer(c) || c.req.header('x-admin-token') || ''
-app.get('/v1/admin/workspaces', async (c) => json(await cloudOf(c).adminLookup(adminToken(c), c.req.query('q') ?? '')))
-app.post('/v1/admin/workspaces/:id/suspend', async (c) => json(await cloudOf(c).suspend(adminToken(c), c.req.param('id'), (await body(c, bodies.reason)).reason)))
-app.post('/v1/admin/workspaces/:id/unsuspend', async (c) => json(await cloudOf(c).unsuspend(adminToken(c), c.req.param('id'))))
+/** Who is acting, for the audit log. The admin token is shared, so callers name themselves. */
+const adminActor = (c: C) => c.req.header('x-admin-actor') ?? ''
+app.get('/v1/admin/workspaces', async (c) => json(await cloudOf(c).adminLookup(adminToken(c), c.req.query('q') ?? '', adminActor(c))))
+app.post('/v1/admin/workspaces/:id/suspend', async (c) => json(await cloudOf(c).suspend(adminToken(c), c.req.param('id'), (await body(c, bodies.reason)).reason, adminActor(c))))
+app.post('/v1/admin/workspaces/:id/unsuspend', async (c) => json(await cloudOf(c).unsuspend(adminToken(c), c.req.param('id'), adminActor(c), (await body(c, bodies.reason)).reason)))
+app.get('/v1/admin/audit', async (c) => json({ actions: await cloudOf(c).adminActions(adminToken(c), c.req.query('workspace')) }))
 app.get('/v1/admin/plans', async (c) => json(await cloudOf(c).listPlans(adminToken(c))))
-app.put('/v1/admin/plans', async (c) => json(await cloudOf(c).setPlans(adminToken(c), await body(c, bodies.any))))
-app.put('/v1/admin/sdk-fingerprints', async (c) => json(await cloudOf(c).setFingerprints(adminToken(c), await body(c, bodies.any))))
+app.put('/v1/admin/plans', async (c) => json(await cloudOf(c).setPlans(adminToken(c), await body(c, bodies.any), adminActor(c))))
+app.put('/v1/admin/sdk-fingerprints', async (c) => json(await cloudOf(c).setFingerprints(adminToken(c), await body(c, bodies.any), adminActor(c))))
 app.post('/v1/admin/block-hosts', async (c) => {
   const { host, note } = await body(c, bodies.block)
-  return json(await cloudOf(c).addBlock(adminToken(c), host, note))
+  return json(await cloudOf(c).addBlock(adminToken(c), host, note, adminActor(c)))
 })
-app.get('/v1/admin/block-requests', async (c) => json({ requests: await cloudOf(c).listBlockRequests(adminToken(c)) }))
+app.get('/v1/admin/block-requests', async (c) => json({ requests: await cloudOf(c).listBlockRequests(adminToken(c), adminActor(c)) }))
 app.all('/v1/admin/*', () => {
   throw new CloudError(404, 'route', 'No such admin route.')
 })
@@ -356,6 +368,19 @@ function html(value: string, status = 200, extra?: string): Response {
   const headers = new Headers({ 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; img-src https:" })
   if (extra) headers.append('set-cookie', extra)
   return new Response(value, { status, headers })
+}
+
+/** Admin pages carry the admin token in their forms: never cached, never indexed. */
+function admin(value: string): Response {
+  const response = html(value)
+  response.headers.set('cache-control', 'no-store')
+  response.headers.set('x-robots-tag', 'noindex')
+  response.headers.set('referrer-policy', 'no-referrer')
+  return response
+}
+
+function adminForm(form: Record<string, string>): { token: string; actor: string } {
+  return { token: form.token ?? '', actor: form.actor ?? '' }
 }
 
 function redirect(location: string, cookie?: string): Response {

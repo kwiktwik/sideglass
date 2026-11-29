@@ -310,3 +310,17 @@ export interface ShareLink {
   createdAt: number
   calls: { method: string; host: string; template: string }[]
 }
+
+/** One thing staff did through an admin route. Kept when the workspace is deleted. */
+export interface AdminAction {
+  id: string
+  at: number
+  /** Who did it, as they named themselves on the console or in `x-admin-actor`. */
+  actor: string
+  action: AdminActionKind
+  workspaceId: string | null
+  /** The reason, or what changed. Never a token or the search text. */
+  detail: string
+}
+
+export type AdminActionKind = 'workspace.lookup' | 'workspace.suspend' | 'workspace.unsuspend' | 'plans.set' | 'fingerprints.set' | 'block.add' | 'block-requests.list'

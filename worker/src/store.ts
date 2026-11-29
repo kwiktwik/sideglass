@@ -2,6 +2,7 @@ import { and, asc, desc, eq, getTableColumns, gt, gte, isNull, lt, lte, or, sql,
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1'
 import type { SQLiteTable } from 'drizzle-orm/sqlite-core'
 import type {
+  AdminAction,
   AlertChannel,
   AlertRule,
   AlertSend,
@@ -209,6 +210,12 @@ export interface Store {
     list(): Promise<BlockRequest[]>
     countByEmail(email: string): Promise<number>
     add(request: BlockRequest): Promise<void>
+  }
+  /** The admin audit log. Append-only: there is no update or delete. */
+  adminActions: {
+    add(action: AdminAction): Promise<void>
+    /** Newest first; one workspace's entries when `workspaceId` is given. */
+    list(query: { workspaceId?: string; limit: number }): Promise<AdminAction[]>
   }
   /** Deletes the workspace and every row it owns. */
   eraseWorkspace(workspaceId: string): Promise<void>
@@ -563,6 +570,17 @@ export function d1Store(binding: D1Database): Store {
       add: async (request) => {
         await db.insert(t.blockRequests).values(rowFor(t.blockRequests, request))
       },
+    },
+
+    adminActions: {
+      add: async (action) => {
+        await db.insert(t.adminActions).values(rowFor(t.adminActions, action))
+      },
+      list: ({ workspaceId, limit }) =>
+        db.select().from(t.adminActions)
+          .where(workspaceId === undefined ? undefined : eq(t.adminActions.workspaceId, workspaceId))
+          .orderBy(desc(t.adminActions.at), desc(sql`rowid`))
+          .limit(limit),
     },
 
     eraseWorkspace: async (workspaceId) => {
