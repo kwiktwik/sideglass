@@ -14,6 +14,7 @@ import { toHar } from './har'
 import { publicExchange, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { presentBody } from './protobody'
 import { presentFrames } from './ws-frames'
+import { CONFIG_DECODERS, EVENT_DECODERS } from './sdk-events'
 import type { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
 import { virtualPhoneUnsupported } from './emulator'
@@ -532,6 +533,58 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           closeReason: e.closeReason,
           totalFrames: e.frameCount ?? 0,
           frames: frames.map((f) => ({ ...f, body: clip(f.body, max) })),
+        })
+      }),
+  )
+
+  server.registerTool(
+    'analytics_events',
+    {
+      description:
+        `Analytics events the app's SDKs sent, decoded from captured calls, oldest first: SDK, event name (with Firebase shorthand like _vs spelled out), time, properties, user properties and the request id. ` +
+        `SDKs: ${EVENT_DECODERS.map((d) => d.sdk).join(', ')}. A row with a note could not be fully read (for example an encrypted body).`,
+      inputSchema: {
+        sdk: z.enum(EVENT_DECODERS.map((d) => d.sdk) as [string, ...string[]]).optional(),
+        package: z.string().optional().describe('Only events from this app'),
+        name: z.string().optional().describe('Only events whose name or readable name contains this'),
+        limit: z.number().optional().describe('Newest N events, default 200'),
+        session: z.string().optional().describe('A saved session id from list_sessions, to read it instead of this one'),
+      },
+    },
+    ({ sdk, package: pkg, name, limit, session: saved }) =>
+      guarded(() => {
+        const needle = name?.toLowerCase()
+        const rows = session()
+          .sdkEvents({ session: saved, sdk, app: pkg })
+          .filter((e) => !needle || e.name.toLowerCase().includes(needle) || e.label?.toLowerCase().includes(needle))
+        const shown = rows.slice(-Math.min(2000, limit ?? 200))
+        if (!shown.length) return text(`No analytics events from ${EVENT_DECODERS.map((d) => d.label).join(', ')} in ${saved ? 'that session' : 'this session'} yet.`)
+        return text({ total: rows.length, events: shown.map((e) => ({ ...e, at: new Date(e.at).toISOString() })) })
+      }),
+  )
+
+  server.registerTool(
+    'remote_config',
+    {
+      description:
+        'Remote-config and feature-flag values the app was served, decoded from captured fetches: the latest value of each key, every A/B experiment, rollout or flag variant assigned, and each fetch (state, key count, request id). ' +
+        `Sources: ${CONFIG_DECODERS.map((d) => d.source).join(', ')}. Firebase NO_CHANGE means the phone kept values cached from an earlier fetch: clear the app's data and relaunch to see them.`,
+      inputSchema: {
+        package: z.string().optional().describe('Only fetches made by this app'),
+        key: z.string().optional().describe('Only keys containing this'),
+        session: z.string().optional().describe('A saved session id from list_sessions, to read it instead of this one'),
+      },
+    },
+    ({ package: pkg, key, session: saved }) =>
+      guarded(() => {
+        const view = session().remoteConfig({ session: saved, app: pkg })
+        if (!view.fetches.length) return text(`No remote-config fetch from ${CONFIG_DECODERS.map((d) => d.label).join(', ')} in ${saved ? 'that session' : 'this session'} yet.`)
+        const needle = key?.toLowerCase()
+        const iso = (at: number) => new Date(at).toISOString()
+        return text({
+          values: view.values.filter((v) => !needle || v.key.toLowerCase().includes(needle)).map((v) => ({ ...v, at: iso(v.at) })),
+          experiments: view.experiments.map((x) => ({ ...x, at: iso(x.at) })),
+          fetches: view.fetches.map((f) => ({ ...f, at: iso(f.at) })),
         })
       }),
   )

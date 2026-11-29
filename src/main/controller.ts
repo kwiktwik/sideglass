@@ -470,6 +470,8 @@ export class Controller {
       },
       'proto:decode': (id: string, side: 'request' | 'response', typeName: string) => req().decodeSchema(id, side, typeName),
       'ws:frames': (id: string, messageType?: string) => req().wsFrames(id, messageType),
+      'sdk:events': (session?: unknown) => req().sdkEvents({ session: typeof session === 'string' && session ? session : undefined }),
+      'sdk:config': (session?: unknown) => req().remoteConfig({ session: typeof session === 'string' && session ? session : undefined }),
       'history:list': () => req().sessions(),
       'history:search': (query: string) => req().searchSessions(query),
       'history:load': (id: string) => req().loadSession(id),

@@ -56,6 +56,8 @@ contextBridge.exposeInMainWorld('api', {
   loadProto: invoke('proto:load'),
   decodeSchema: invoke('proto:decode'),
   wsFrames: invoke('ws:frames'),
+  sdkEvents: invoke('sdk:events'),
+  remoteConfig: invoke('sdk:config'),
   sessions: invoke('history:list'),
   searchSessions: invoke('history:search'),
   loadSession: invoke('history:load'),

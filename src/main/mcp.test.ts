@@ -11,6 +11,7 @@ import { createMcpServer, existingFiles, upstreamFromTool, type ArtifactStore, t
 import { featuresForMcpTool } from './analytics'
 import { keepBytes, type Exchange } from './proxy'
 import { ProtoSchema } from './schema'
+import { configView, decodeConfigFetches, decodeEvents } from './sdk-events'
 import type { Upstream, UpstreamState } from '../shared'
 import { Slot } from '../server/slot'
 
@@ -292,4 +293,38 @@ test('MCP tools count as mcp plus their matching feature', () => {
   assert.deepEqual(featuresForMcpTool('set_network_exit', { kind: 'ssh', target: 'me@box' }), ['mcp', 'network_exit'])
   assert.deepEqual(featuresForMcpTool('launch_app', { package: 'com.example', unpin: true }), ['mcp', 'unpin'])
   assert.deepEqual(featuresForMcpTool('install_app', { source: 'play', target: 'x' }), ['mcp', 'play_install'])
+})
+
+test('analytics_events and remote_config decode the session calls', async () => {
+  const calls = [
+    exchange('ev', {
+      method: 'POST',
+      host: 'api2.amplitude.com',
+      path: '/2/httpapi',
+      url: 'https://api2.amplitude.com/2/httpapi',
+      requestBody: JSON.stringify({ events: [{ event_type: 'Opened', time: 1_700_000_000_000, event_properties: { from: 'push' } }] }),
+    }),
+    exchange('rc', {
+      method: 'POST',
+      host: 'firebaseremoteconfig.googleapis.com',
+      path: '/v1/projects/1/namespaces/firebase:fetch',
+      url: 'https://firebaseremoteconfig.googleapis.com/v1/projects/1/namespaces/firebase:fetch',
+      responseBody: JSON.stringify({ entries: { paywall: 'b' }, state: 'UPDATE', experimentDescriptions: [{ experimentId: '_exp_1', variantId: '2' }] }),
+    }),
+  ]
+  const session = {
+    sdkEvents: (o: { sdk?: string; app?: string }) => decodeEvents(calls, o),
+    remoteConfig: (o: { app?: string }) => configView(decodeConfigFetches(calls, o)),
+  }
+  const { call } = await connect(withSession(session))
+  const events = JSON.parse((await call('analytics_events', {})).text)
+  assert.equal(events.total, 1)
+  assert.equal(events.events[0].name, 'Opened')
+  assert.equal(events.events[0].at, '2023-11-14T22:13:20.000Z')
+  assert.match((await call('analytics_events', { sdk: 'firebase' })).text, /^No analytics events/)
+  const config = JSON.parse((await call('remote_config', {})).text)
+  assert.deepEqual(config.values.map((v: { key: string; value: string }) => [v.key, v.value]), [['paywall', 'b']])
+  assert.deepEqual(config.experiments.map((x: { id: string; variant: string }) => [x.id, x.variant]), [['_exp_1', '2']])
+  assert.equal(config.fetches[0].keys, 1)
+  assert.deepEqual(featuresForMcpTool('remote_config', {}), ['mcp', 'remote_config'])
 })

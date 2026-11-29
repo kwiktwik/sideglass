@@ -58,6 +58,7 @@ import { blockQuic, unblockQuic, withSessionFields, type QuicState } from './qui
 import { Recorder, type RecordingState } from './recorder'
 import type { Sdk } from './sdk'
 import { ScreenMap, parseResumedActivity } from './screen-map'
+import { configView, decodeConfigFetches, decodeEvents, type ConfigView, type SdkEvent } from './sdk-events'
 import type { PhoneSpec } from './emulator'
 import type { Device, LaunchOptions, LaunchResult, PhoneMode, Settings } from '../shared'
 import type { ProxyRule } from './rules'
@@ -945,6 +946,20 @@ export class Session extends EventEmitter {
   /** Messages kept for a WebSocket connection of this session, decoded; `messageType` decodes binary ones with the loaded .proto. */
   wsFrames(id: string, messageType?: string): Omit<WsFrame, 'bytes'>[] {
     return presentFrames(this.proxy.frames.get(id) ?? [], { schema: this.schema, messageType })
+  }
+
+  /** Analytics events the app's SDKs sent, oldest first, from this session or a saved one. */
+  sdkEvents(options: { session?: string; sdk?: string; app?: string } = {}): SdkEvent[] {
+    return decodeEvents(this.callsOf(options.session), options)
+  }
+
+  /** Remote-config values, experiments and fetches, from this session or a saved one. */
+  remoteConfig(options: { session?: string; app?: string } = {}): ConfigView {
+    return configView(decodeConfigFetches(this.callsOf(options.session), options))
+  }
+
+  private callsOf(saved?: string): Iterable<Exchange> {
+    return saved ? (this.history?.sessionExchanges(saved) ?? []) : this.proxy.exchanges.values()
   }
 
   listRules(): ProxyRule[] {

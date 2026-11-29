@@ -4,6 +4,7 @@ import { takeAppHeader } from './app-header'
 import type { CaFiles } from './certificate'
 import { presentBody } from './protobody'
 import { findRule, type ProxyRule } from './rules'
+import { needsBytes } from './sdk-events'
 import { makeFrame, pushFrame, type WsFrame } from './ws-frames'
 
 /** One HTTP exchange as the UI shows it. Bodies are kept as text when they decode as UTF-8. */
@@ -95,10 +96,12 @@ export function forwardHeaders(
 async function bodyText(
   body: { getDecodedBuffer(): Promise<Buffer | undefined>; buffer: Buffer },
   contentType: string,
+  host = '',
 ): Promise<{ text?: string; size: number; bytes?: Buffer }> {
   const decoded = (await body.getDecodedBuffer().catch(() => undefined)) ?? body.buffer
   const presented = presentBody(decoded, contentType)
-  return { ...presented, bytes: keepBytes(decoded, contentType, presented.text?.startsWith('<binary') ?? false) }
+  const binary = (presented.text?.startsWith('<binary') ?? false) || needsBytes(host)
+  return { ...presented, bytes: keepBytes(decoded, contentType, binary) }
 }
 
 /**
@@ -186,7 +189,7 @@ export class CaptureProxy extends EventEmitter {
     await server.on('request', async (req) => {
       const url = new URL(req.url)
       const type = String(req.headers['content-type'] ?? '')
-      const body = await bodyText(req.body, type)
+      const body = await bodyText(req.body, type, url.hostname)
       const headers = { ...req.headers }
       const app = takeAppHeader(headers)
       const raw = body.bytes
