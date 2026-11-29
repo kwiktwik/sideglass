@@ -99,13 +99,14 @@ b. From the virtual phone (step c below).
 #### 4. Add app tabs
 
 a. **Play Store link:** covered by 1 and 3. Also check: **Cancel** stops the wait within a few
-   seconds; a link to a paid app shows "Your turn: … the app is paid" after about 30 s and never
+   seconds; a link to a paid app shows "Your turn: … the app is paid" within a few seconds of the page opening and never
    taps a price button; a package that is already installed returns at once.
 
 b. **APK file:** download any APK from an app's page on f-droid.org. In **+ Add app → APK file**:
    drop it on the dashed area, then also try **Choose APK files**. **Expect:** the dialog log shows
    `Installing 1 APK file(s)…` then `Success`, and the app is in **Launch app…**. Drop a `.txt` file:
-   **Expect:** "Pick .apk files…" and nothing installed.
+   **Expect:** "Pick .apk files…" and nothing installed. Drop an APK on the dialog's header or the dimmed backdrop: **Expect:** the dialog
+   switches to **APK file** and shows the result in its log.
 
 c. **From my phone (USB):** virtual phone running, real phone plugged in.
    **Expect:** the phone is listed by model; its user apps are listed; the filter works;
@@ -116,7 +117,7 @@ c. **From my phone (USB):** virtual phone running, real phone plugged in.
 ### Known issues (also in the README)
 
 - Sideglass taps Install only when the button reads **Install** or **Update** in English. On a
-  phone set to another language, the user taps it; after about 30 s the banner asks them to.
+  phone set to another language, the banner asks the user to tap it.
 - Google sign-in on the virtual phone goes through the capture proxy and has not been completed
   with a real account yet.
 - Copying an app from a real arm64 phone to the x86_64 virtual phone has not been tried.
