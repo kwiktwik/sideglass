@@ -57,7 +57,10 @@ your computer from the error; the message itself is not sent.
 **`feature`:** tabs `tab_requests`, `tab_timeline`, `tab_logs`, `tab_refused`, `tab_storage`,
 `tab_code`; and `replay`, `rules`, `har_export`, `har_open`, `save_calls`, `history`, `proto`,
 `decompile`, `code_search`, `code_export`, `watcher`, `recording`, `clone`, `apk_install`,
-`fdroid_install`, `play_install`, `usb_install`, `unpin`, `hooks`, `network_exit`, `sms`
+`fdroid_install`, `play_install`, `usb_install`, `unpin`, `hooks`, `network_exit`, `sms`; and
+`mcp` (an agent called any MCP tool) and `agent_control` (an agent read or drove the screen). A tool
+called over MCP also counts as its matching feature above, e.g. `export_har` → `har_export`. Only the
+feature name is sent, never the tool's arguments.
 
 ## Building with analytics
 

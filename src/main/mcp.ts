@@ -171,8 +171,11 @@ function protoBody(schema: ProtoSchema, bytes: Buffer | undefined, contentType: 
   return presentBody(bytes, grpc ? contentType : 'application/x-protobuf').text ?? '(empty)'
 }
 
+/** Told the name and arguments of each tool an agent calls (desktop analytics; the lab passes none). */
+export type ToolCallListener = (tool: string, args: unknown) => void
+
 /** Everything an agent can do with one Sideglass phone, as MCP tools. */
-export function createMcpServer(controller: Controller, artifacts: ArtifactStore): McpServer {
+export function createMcpServer(controller: Controller, artifacts: ArtifactStore, onToolCall?: ToolCallListener): McpServer {
   const server = new McpServer(
     { name: 'sideglass', version: '0.1.0' },
     {
@@ -183,6 +186,22 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         'Coordinates are screen pixels, as in screenshot and ui_tree. Use it only on apps you build or are allowed to test.',
     },
   )
+  if (onToolCall) {
+    // Report every tool call before it runs. A listener that throws never breaks the tool.
+    const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown
+    ;(server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, cb: unknown) => {
+      const hasInput = Boolean((config as { inputSchema?: unknown } | undefined)?.inputSchema)
+      const wrapped = (...a: unknown[]) => {
+        try {
+          onToolCall(String(name), hasInput ? a[0] : undefined)
+        } catch {
+          // Ignored: analytics must not change what the agent gets back.
+        }
+        return (cb as (...b: unknown[]) => unknown)(...a)
+      }
+      return register(name, config, wrapped)
+    }
+  }
   const session = () => controller.requireSession()
   const adb = (): Adb => {
     const device = session().device
@@ -900,13 +919,14 @@ export async function handleMcpRequest(
   controller: Controller,
   artifacts: ArtifactStore,
   parsedBody?: unknown,
+  onToolCall?: ToolCallListener,
 ): Promise<void> {
   if (req.method !== 'POST') {
     res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST (stateless MCP)' }, id: null }))
     return
   }
-  const server = createMcpServer(controller, artifacts)
+  const server = createMcpServer(controller, artifacts, onToolCall)
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
   res.on('close', () => {
     void transport.close()
@@ -941,7 +961,7 @@ export function loadOrCreateToken(file: string): string {
  */
 export async function startMcpHttp(
   controller: Controller,
-  options: { dataDir: string; port?: number; log: (line: string) => void },
+  options: { dataDir: string; port?: number; log: (line: string) => void; onToolCall?: ToolCallListener },
 ): Promise<() => void> {
   const port = options.port ?? Number(process.env.SIDEGLASS_MCP_PORT ?? 8878)
   const tokenFile = join(options.dataDir, 'mcp-token')
@@ -966,7 +986,7 @@ export async function startMcpHttp(
       res.writeHead(401, { 'Content-Type': 'text/plain' }).end('Missing or wrong bearer token')
       return
     }
-    handleMcpRequest(req, res, controller, artifacts).catch((error: Error) => {
+    handleMcpRequest(req, res, controller, artifacts, undefined, options.onToolCall).catch((error: Error) => {
       if (!res.headersSent) res.writeHead(500).end(error.message)
     })
   })

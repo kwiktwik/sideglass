@@ -42,7 +42,10 @@ export type ErrorClass = (typeof ERROR_CLASSES)[number]
 export const ERROR_AREAS = ['setup', 'launch', 'install', 'decompile', 'clone', 'recording', 'network_exit', 'other'] as const
 export type ErrorArea = (typeof ERROR_AREAS)[number]
 
-/** Tabs in the window, then features started from a button. Sent once each per install. */
+/**
+ * Tabs in the window, then features started from a button or an MCP tool, then MCP itself
+ * (`mcp`: an agent called any tool; `agent_control`: an agent drove the screen). Sent once each per install.
+ */
 export const FEATURES = [
   'tab_requests',
   'tab_timeline',
@@ -71,6 +74,8 @@ export const FEATURES = [
   'hooks',
   'network_exit',
   'sms',
+  'mcp',
+  'agent_control',
 ] as const
 export type Feature = (typeof FEATURES)[number]
 

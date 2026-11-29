@@ -319,6 +319,49 @@ export function featureForChannel(channel: string, args: unknown[]): Feature | n
   }
 }
 
+/** MCP tools that are the same feature as a window action. Unlisted tools count only as `mcp`. */
+const MCP_TOOL_FEATURES: Record<string, Feature> = {
+  replay_request: 'replay',
+  rules: 'rules',
+  export_har: 'har_export',
+  search_history: 'history',
+  load_session: 'history',
+  list_sessions: 'history',
+  load_proto: 'proto',
+  decompile: 'decompile',
+  search_code: 'code_search',
+  export_code: 'code_export',
+  watch_request: 'watcher',
+  watcher_configure: 'watcher',
+  start_recording: 'recording',
+  clone_app: 'clone',
+  install_apk: 'apk_install',
+  install_from_device: 'apk_install',
+  send_sms: 'sms',
+  ui_tree: 'agent_control',
+  screenshot: 'agent_control',
+  tap: 'agent_control',
+  swipe: 'agent_control',
+  type_text: 'agent_control',
+  press_key: 'agent_control',
+}
+
+/**
+ * Features an MCP tool call counts as, for feature_first_used: always `mcp`, plus the matching
+ * feature. Only the tool's name and a few enum or boolean arguments are looked at; nothing is sent from them.
+ */
+export function featuresForMcpTool(tool: string, args: unknown): Feature[] {
+  const a = (args ?? {}) as Record<string, unknown>
+  const features: Feature[] = ['mcp']
+  const mapped = MCP_TOOL_FEATURES[tool]
+  if (mapped) features.push(mapped)
+  else if (tool === 'set_hooks' && a.enabled === true) features.push('hooks')
+  else if (tool === 'set_network_exit' && a.kind !== undefined && a.kind !== 'off') features.push('network_exit')
+  else if (tool === 'launch_app' && a.unpin === true) features.push('unpin')
+  else if (tool === 'install_app') features.push(a.source === 'play' ? 'play_install' : 'fdroid_install')
+  return features
+}
+
 /** IPC channels whose failures are reported as an `error` event (class only, never the message). */
 export function errorAreaForChannel(channel: string): ErrorArea | null {
   if (channel === 'app:launch') return 'launch'

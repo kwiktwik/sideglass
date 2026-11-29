@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, Notification, safeStorage, shell } from 'electron'
 import { Controller, unusedFolderIn, type Host } from './controller'
-import { Analytics, buildConfig, errorAreaForChannel, featureForChannel } from './analytics'
+import { Analytics, buildConfig, errorAreaForChannel, featureForChannel, featuresForMcpTool } from './analytics'
 import { classifyError, FEATURES } from './analytics-schema'
 import { startMcpHttp } from './mcp'
 import { appendLog, installQuietLog } from './quiet'
@@ -217,7 +217,12 @@ app.whenReady().then(() => {
   updater.start()
   // MCP for agents (Claude Code, Cursor...), on this computer only. SIDEGLASS_MCP=0 turns it off.
   if (process.env.SIDEGLASS_MCP !== '0') {
-    startMcpHttp(controller, { dataDir: app.getPath('userData'), log: (line) => controller.log(line) }).catch((error: Error) =>
+    startMcpHttp(controller, {
+      dataDir: app.getPath('userData'),
+      log: (line) => controller.log(line),
+      // Tools an agent uses count as features too (name only; arguments never leave).
+      onToolCall: (tool, args) => featuresForMcpTool(tool, args).forEach((feature) => analytics.featureUsed(feature)),
+    }).catch((error: Error) =>
       controller.log(`MCP did not start: ${error.message}`),
     )
   }
