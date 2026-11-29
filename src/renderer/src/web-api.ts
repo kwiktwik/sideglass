@@ -201,9 +201,13 @@ export function installWebApi(): void {
     cancelUpdateInstall: async () => undefined,
     openReleaseNotes: async () => undefined,
     // A lab server sends no analytics, so the browser never asks.
-    analyticsState: async () => ({ available: false, consent: 'off' }),
-    setAnalytics: async () => ({ available: false, consent: 'off' }),
+    analyticsState: async () => ({ available: false, consent: 'off', crashReports: 'off' }),
+    setAnalytics: async () => ({ available: false, consent: 'off', crashReports: 'off' }),
     analyticsFeature: async () => undefined,
+    // Nor crash reports.
+    setCrashReports: async () => ({ available: false, consent: 'off', crashReports: 'off' }),
+    reportCrash: async () => undefined,
+    forcedCrash: async () => null,
     on: (channel: string, cb: (...args: unknown[]) => void) => {
       let set = listeners.get(channel)
       if (!set) listeners.set(channel, (set = new Set()))

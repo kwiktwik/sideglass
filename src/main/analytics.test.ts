@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { z } from 'zod'
 import { Analytics, buildConfig, featureForChannel, SessionAnalytics } from './analytics'
 import { ALLOWED_STRINGS, classifyError, CommonProperties, FEATURES, TrackInput, WireEvent } from './analytics-schema'
+import { CRASH_ALLOWED_STRINGS, CrashWireEvent } from './crash-schema'
 import { loadSettings, saveSettings } from './settings'
 
 const CONFIG = { host: 'https://analytics.example', key: 'phc_test' }
@@ -58,16 +59,21 @@ function leaves(schema: Node, path: string, out: { path: string; node: Node }[] 
     case 'nullable':
       leaves(def.innerType as Node, path, out)
       break
+    case 'array':
+      leaves(def.element as Node, `${path}[]`, out)
+      break
     default:
       out.push({ path, node: schema })
   }
   return out
 }
 
-for (const [name, schema] of [
-  ['TrackInput', TrackInput],
-  ['WireEvent', WireEvent],
-  ['CommonProperties', CommonProperties],
+for (const [name, schema, allowed] of [
+  ['TrackInput', TrackInput, ALLOWED_STRINGS],
+  ['WireEvent', WireEvent, ALLOWED_STRINGS],
+  ['CommonProperties', CommonProperties, ALLOWED_STRINGS],
+  // P1-07: crash reports follow the same rule, with a few more constrained strings (crash-schema.ts).
+  ['CrashWireEvent', CrashWireEvent, [...ALLOWED_STRINGS, ...CRASH_ALLOWED_STRINGS]],
 ] as const) {
   test(`${name} has only enums, booleans, bounded numbers and the allowed strings`, () => {
     const found = leaves(schema as unknown as Node, '')
@@ -81,7 +87,7 @@ for (const [name, schema] of [
         continue
       }
       if (type === 'string') {
-        assert.ok(ALLOWED_STRINGS.includes(node as unknown as z.ZodType), `${path}: free-text string field`)
+        assert.ok(allowed.includes(node as unknown as z.ZodType), `${path}: free-text string field`)
         continue
       }
       assert.fail(`${path}: unexpected schema type ${type}`)
@@ -96,6 +102,29 @@ test('the allowed strings are a uuid, a version and a timestamp, none of which c
   assert.equal(timestamp.safeParse(new Date().toISOString()).success, true)
   for (const bad of ['https://api.example.com/v1/users', 'api.example.com', '/Users/me/app.apk', 'com.example.app', 'Authorization: Bearer x']) {
     for (const schema of ALLOWED_STRINGS) assert.equal(schema.safeParse(bad).success, false, `${bad} must not fit`)
+  }
+})
+
+test('the crash report strings (error type, app-relative file, chunk id) cannot hold a URL, host, path or package name', () => {
+  const [type, appFile, nodeFile, chunk] = CRASH_ALLOWED_STRINGS
+  assert.equal(type.safeParse('TypeError').success, true)
+  assert.equal(appFile.safeParse('app:///out/main/index.js').success, true)
+  assert.equal(nodeFile.safeParse('node:internal/process/task_queues').success, true)
+  assert.equal(chunk.safeParse('0192f3a4-5b6c-7d8e-9f00-112233445566').success, true)
+  const bad = [
+    'https://api.example.com/v1/users',
+    'api.example.com',
+    '/Users/me/app.apk',
+    'C:\\Users\\me\\Sideglass\\out\\main\\index.js',
+    'file:///Users/me/Sideglass.app/Contents/Resources/app.asar/out/main/index.js',
+    'app:///out/../../Users/me/secret.js',
+    'app://api.example.com/out/x.js',
+    'com.example.app',
+    'Authorization: Bearer x',
+    'GET /v1/users?token=abc',
+  ]
+  for (const value of bad) {
+    for (const schema of CRASH_ALLOWED_STRINGS) assert.equal(schema.safeParse(value).success, false, `${value} must not fit`)
   }
 })
 

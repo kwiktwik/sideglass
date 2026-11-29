@@ -44,6 +44,8 @@ export interface Settings {
   upstream?: Upstream
   /** Opt-in analytics. Missing means the user has not been asked yet: nothing is sent. */
   analytics?: 'on' | 'off'
+  /** Opt-in crash reports, asked beside analytics. Missing means not asked yet: nothing is sent. */
+  crashReports?: 'on' | 'off'
 }
 export type { Feature }
 export type AnalyticsConsent = 'undecided' | 'on' | 'off'
@@ -51,6 +53,17 @@ export interface AnalyticsState {
   /** False when this build has no analytics endpoint (or in a lab browser): never ask. */
   available: boolean
   consent: AnalyticsConsent
+  /** The crash report answer (docs/analytics.md, "Crash reports"). Same endpoint, its own switch. */
+  crashReports: AnalyticsConsent
+}
+/** An uncaught error or unhandled rejection in the window. Main scrubs it; the message never leaves. */
+export interface RendererCrash {
+  kind: 'error' | 'rejection'
+  name?: string
+  message?: string
+  stack?: string
+  /** The window's `_posthogChunkIds` (stack → chunk id), for symbolication. */
+  chunkIds?: Record<string, string>
 }
 /**
  * Network exit for captured traffic. `ssh` keeps a SOCKS tunnel open to another machine
@@ -127,6 +140,12 @@ export interface Api {
   setAnalytics(consent: AnalyticsConsent): Promise<AnalyticsState>
   /** Note that a tab was opened, for feature_first_used. Sent once per feature, only when analytics is on. */
   analyticsFeature(feature: Feature): Promise<void>
+  /** Save the user's crash report answer. */
+  setCrashReports(consent: AnalyticsConsent): Promise<AnalyticsState>
+  /** Report an uncaught error in the window. Sent only when crash reports are on. */
+  reportCrash(crash: RendererCrash): Promise<void>
+  /** Which forced crash the window should cause (SIDEGLASS_FORCE_CRASH), for the acceptance check. Null normally. */
+  forcedCrash(): Promise<'renderer' | 'renderer-rejection' | null>
   /** Saves and applies the network exit at once, without restarting the session. */
   setUpstream(upstream: Upstream): Promise<UpstreamSetResult>
   upstreamState(): Promise<UpstreamState>

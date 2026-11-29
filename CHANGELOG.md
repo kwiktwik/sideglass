@@ -22,6 +22,10 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
   agrees. Only fixed enums are sent (setup steps, first capture, features first used, including
   over MCP, and error kinds); never URLs, hosts, bodies, package names or paths. See
   `docs/analytics.md`.
+- Opt-in crash reports for the main process and the window, beside usage analytics (first-run
+  prompt and Settings). Sent to PostHog error tracking with the error's class and app-relative
+  file and line only; never the message, function names, paths or anything captured. Native
+  crash dumps stay on the computer. Release builds upload source maps for readable stacks.
 - CI runs on Windows too.
 
 ### Changed
