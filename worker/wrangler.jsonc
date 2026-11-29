@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sideglass-worker",
+  "account_id": "b4f92716ab45066c514452627b536354",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // No nodejs_compat: worker/src uses Web APIs only (fetch, Web Crypto, D1).
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    // Public origin in emails and links. Unset, it is the request's own origin.
+    "SIDEGLASS_CLOUD_ORIGIN": "https://sideglass-worker.kwiktwik-ai.workers.dev"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "sideglass-worker-db",
+      "database_id": "a5751a7a-d81e-47e6-8e4f-5a95941f9e40",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // The scheduled jobs (billing, deletion, listings, watches, held alerts, digest) every minute.
+  // KWIK-1104 moves watches to Durable Object alarms and splits the rest into their own crons.
+  "triggers": { "crons": ["* * * * *"] }
+}

@@ -1,6 +1,7 @@
-# Sideglass is a single package; this file exists because pnpm 11 reads
-# lifecycle-script approvals from here.
-packages: [ '.' ]
+# The Electron app is the root package. worker/ is the Cloudflare Worker, its own package so
+# Hono, Drizzle and wrangler stay out of the app. pnpm 11 also reads lifecycle-script approvals
+# from here.
+packages: [ '.', 'worker' ]
 
 allowBuilds:
   electron: true
@@ -8,6 +9,8 @@ allowBuilds:
   esbuild: true
   frida: true
   tls-impersonate: true
+  workerd: true
+  sharp: false
 
 # Build steps needed for the app to work: frida's native binding, esbuild's
 # binary check, and mockttp's TLS-impersonation accelerator.
@@ -16,3 +19,4 @@ onlyBuiltDependencies:
   - esbuild
   - tls-impersonate
   - electron
+  - workerd
