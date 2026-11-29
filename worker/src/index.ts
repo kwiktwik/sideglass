@@ -4,13 +4,20 @@ import { enforcePlanLimits } from './billing-flag'
 import { mailerFromEnv } from './mail'
 import { githubProvider, googleProvider } from './oauth'
 import type { PlanId } from './plans'
-import { CloudService } from './service'
+import { durableScheduler, WatchAlarmCore, type DurableObjectNamespaceLike, type DurableObjectStateLike } from './scheduler'
+import { CloudService, type DeletionQueue, type ExportBucket } from './service'
 import { d1Store, type D1Database } from './store'
 import { parseStripeWebhook, stripeCheckout, stripePortal, type StripeConfig } from './stripe'
 
 /** Bindings and secrets from wrangler.jsonc and `wrangler secret put`. See worker/README.md. */
 export interface Env {
   DB: D1Database
+  /** R2: account exports. */
+  BUCKET: ExportBucket
+  /** Queue producer: accounts whose deletion date has passed. The consumer is this Worker's queue(). */
+  DELETION_QUEUE: DeletionQueue
+  /** Durable Object namespace of WatchAlarm: one object, and one alarm, per watch. */
+  WATCH_ALARM: DurableObjectNamespaceLike
   SIDEGLASS_CLOUD_MASTER_KEY: string
   SIDEGLASS_CLOUD_ORIGIN?: string
   SIDEGLASS_BILLING?: string
@@ -33,8 +40,13 @@ interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void
 }
 
-/** One service per request or cron run. It holds no state between them; D1 does. */
-export function cloudFromEnv(env: Env, origin: string): CloudService {
+const DEFAULT_ORIGIN = 'https://sideglass-worker.kwiktwik-ai.workers.dev'
+
+/**
+ * One service per request or cron run. It holds no state between them; D1 does. Watch writes
+ * set the watch's alarm, except inside the alarm itself (`alarms: false`), which sets its own.
+ */
+export function cloudFromEnv(env: Env, origin: string, options: { alarms?: boolean } = {}): CloudService {
   const stripe = stripeConfig(env, origin)
   const billing: BillingProvider | null = stripe ? stripeBilling(stripe) : env.BILLING_WEBHOOK_SECRET ? new HmacBilling(env.BILLING_WEBHOOK_SECRET, origin) : null
   return new CloudService({
@@ -46,6 +58,9 @@ export function cloudFromEnv(env: Env, origin: string): CloudService {
     cronSecret: env.SIDEGLASS_CLOUD_CRON_SECRET,
     origin,
     enforcePlans: enforcePlanLimits({ SIDEGLASS_BILLING: env.SIDEGLASS_BILLING }),
+    scheduler: options.alarms === false ? undefined : durableScheduler(env.WATCH_ALARM),
+    deletionQueue: env.DELETION_QUEUE,
+    bucket: env.BUCKET,
     oauth: {
       ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET ? { google: googleProvider(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET) } : {}),
       ...(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET ? { github: githubProvider(env.GITHUB_CLIENT_ID, env.GITHUB_CLIENT_SECRET) } : {}),
@@ -66,11 +81,49 @@ export default {
     return handle(request, cloudFromEnv(env, origin))
   },
 
-  /** The scheduled jobs until KWIK-1104 moves watches to Durable Object alarms: billing, deletion, listings, watches, held alerts, digest. */
-  async scheduled(_controller: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
-    const origin = env.SIDEGLASS_CLOUD_ORIGIN || 'https://sideglass-worker.kwiktwik-ai.workers.dev'
-    ctx.waitUntil(cloudFromEnv(env, origin).tick())
+  /** Cron Triggers: CRONS in tick.ts says which jobs each one runs. */
+  async scheduled(controller: { cron: string; scheduledTime: number }, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(cloudFromEnv(env, env.SIDEGLASS_CLOUD_ORIGIN || DEFAULT_ORIGIN).cron(controller.cron, controller.scheduledTime))
   },
+
+  /** The deletion queue consumer. A message that throws is retried by the queue. */
+  async queue(batch: { messages: QueueMessage[] }, env: Env): Promise<void> {
+    const cloud = cloudFromEnv(env, env.SIDEGLASS_CLOUD_ORIGIN || DEFAULT_ORIGIN)
+    for (const message of batch.messages) {
+      try {
+        await cloud.purgeUser(message.body.userId)
+        message.ack()
+      } catch (error) {
+        console.error(`deletion of ${message.body.userId} failed: ${(error as Error).message}`)
+        message.retry()
+      }
+    }
+  },
+}
+
+interface QueueMessage {
+  body: { userId: string }
+  ack(): void
+  retry(): void
+}
+
+/** One per watch, keyed `workspaceId:watchId`. Its alarm runs the watch; see scheduler.ts. */
+export class WatchAlarm {
+  private readonly core: WatchAlarmCore
+
+  constructor(state: DurableObjectStateLike, env: Env) {
+    this.core = new WatchAlarmCore(state.storage, (workspaceId, watchId) =>
+      cloudFromEnv(env, env.SIDEGLASS_CLOUD_ORIGIN || DEFAULT_ORIGIN, { alarms: false }).runWatchAlarm(workspaceId, watchId),
+    )
+  }
+
+  fetch(request: Request): Promise<Response> {
+    return this.core.fetch(request)
+  }
+
+  alarm(): Promise<void> {
+    return this.core.alarm()
+  }
 }
 
 function stripeConfig(env: Env, origin: string): StripeConfig | null {
