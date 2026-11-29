@@ -1,19 +1,8 @@
 import { EventEmitter } from 'node:events'
 import type { Adb } from '../adb'
-import { apkPaths, isPackageName } from './apk'
+import { apkPaths } from './apk'
 
-/** "https://play.google.com/store/apps/details?id=com.foo&hl=en" or "market://details?id=com.foo" or "com.foo". */
-export function packageFromPlayLink(input: string): string | null {
-  const text = input.trim()
-  if (isPackageName(text)) return text
-  try {
-    const url = new URL(text)
-    const id = url.searchParams.get('id')
-    return id && isPackageName(id) ? id : null
-  } catch {
-    return null
-  }
-}
+export { packageFromPlayLink } from './package-name'
 
 /**
  * Installing apps from the Play Store on the capture phone itself. The capture phone is a

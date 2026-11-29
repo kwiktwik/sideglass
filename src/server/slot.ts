@@ -226,6 +226,12 @@ export class Slot implements Host {
     throw new Error('Copy runs in the browser')
   }
 
+  openExternal(url: string): void {
+    const client = caller.getStore()
+    if (!client) return
+    client.sendRaw({ t: 'event', ch: 'open-url', args: [url] })
+  }
+
   openDashboard(url: string): void {
     // The browser opens the watcher's own page. It carries the watcher token, which lab users may see.
     const client = caller.getStore()

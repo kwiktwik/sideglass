@@ -5,7 +5,7 @@ import type { CloneOptions, CodeSearchOptions, ExchangeSummary, KeyEvent, Settin
 import type { ReplayEdit } from './replay'
 import type { CaptureActivity } from './update-policy'
 import type { ProxyRule } from './rules'
-import { fileNames, parseSaveRequest, renderCalls, saveExtension, saveFilterName, unusedName } from './export-calls'
+import { fileNames, parseSaveRequest, renderCalls, saveDefaultName, saveExtension, saveFilterName, unusedName } from './export-calls'
 import { toHar } from './har'
 import { publicExchange } from './proxy'
 import { appendLog } from './quiet'
@@ -32,6 +32,23 @@ import {
   type WatcherConfig,
   type WatcherStatus,
 } from './watcher'
+import {
+  beginDeviceSignIn,
+  cloudOrigin,
+  createCloudWatch,
+  createShareLink,
+  dismissPrompt,
+  openPortal,
+  pollDeviceSignIn,
+  pushAnalysis,
+  loadAccount,
+  readAccount,
+  signOutAccount,
+  visiblePrompts,
+} from './account'
+import { extractApkFiles } from './apk-facts'
+import { enforcePlanLimits } from '../../cloud/src/billing-flag'
+import { templatePath } from './url-template'
 
 export interface OpenFileOptions {
   title: string
@@ -80,6 +97,8 @@ export interface Host {
   /** Show the API Watcher dashboard. `origin` is the only origin it may navigate to. */
   openDashboard(url: string, origin: string): Promise<unknown> | unknown
   readonly tokenCipher: TokenCipher
+  /** Open a URL in the user's browser. The desktop uses the OS; the lab tells the page. */
+  openExternal?(url: string): void
   /** Opt-in analytics. The desktop app has it; the lab server does not. */
   readonly analytics?: Pick<Analytics, 'track' | 'trackOnce' | 'hasSent'>
 }
@@ -544,7 +563,7 @@ export class Controller {
         const path = await host.saveFile(
           {
             title: `Save ${exchanges.length} requests`,
-            defaultName: `sideglass-${exchanges.length}.${saveExtension(request.format)}`,
+            defaultName: saveDefaultName(request.format, exchanges.length),
             filterName: saveFilterName(request.format),
             extensions: [saveExtension(request.format)],
           },
@@ -573,10 +592,82 @@ export class Controller {
         if (typeof id !== 'string') throw new Error('Pick a request')
         const exchange = req().getExchange(id)
         if (!exchange) throw new Error('That request is no longer in this session')
-        return createWatch(this.requireWatcher(), exchange, parseWatchOptions(options))
+        const parsed = parseWatchOptions(options)
+        // Cloud is the default only when the user is signed in and did not already set up a watcher.
+        // An existing self-hosted URL keeps working when the caller does not name a target.
+        const target = parsed.target ?? (this.cloudSignedIn() && !this.currentWatcher() ? 'cloud' : 'self')
+        if (target === 'cloud') return createCloudWatch(this.accountFile, host.tokenCipher, exchange, parsed)
+        return createWatch(this.requireWatcher(), exchange, parsed)
       },
       'watcher:open': (watchId?: unknown) => this.openDashboard(typeof watchId === 'string' ? watchId : undefined),
+      'account:status': () => readAccount(this.accountFile, host.tokenCipher),
+      'account:start': async () => {
+        const started = await beginDeviceSignIn(cloudOrigin())
+        host.openExternal?.(started.verificationUrl)
+        return started
+      },
+      'account:poll': (deviceCode: unknown) => {
+        if (typeof deviceCode !== 'string' || !deviceCode) throw new Error('Start sign-in again.')
+        return pollDeviceSignIn(this.accountFile, host.tokenCipher, cloudOrigin(), deviceCode)
+      },
+      'account:sign-out': () => signOutAccount(this.accountFile, host.tokenCipher),
+      'account:portal': async () => {
+        const url = await openPortal(this.accountFile, host.tokenCipher)
+        host.openExternal?.(url)
+        return url
+      },
+      'account:prompts': async () => {
+        const account = await readAccount(this.accountFile, host.tokenCipher, fetch, { refresh: false })
+        const billing = account.signedIn ? account.billingEnabled : enforcePlanLimits()
+        return visiblePrompts(this.promptsFile, account.signedIn ? account.limits : null, billing)
+      },
+      'account:dismiss': async (id: unknown) => {
+        if (id !== 'watch' && id !== 'phone' && id !== 'share') throw new Error('Unknown prompt.')
+        dismissPrompt(this.promptsFile, id)
+        const account = await readAccount(this.accountFile, host.tokenCipher, fetch, { refresh: false })
+        const billing = account.signedIn ? account.billingEnabled : enforcePlanLimits()
+        return visiblePrompts(this.promptsFile, account.signedIn ? account.limits : null, billing)
+      },
+      'history:compare': (a: unknown, b: unknown) => {
+        if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) throw new Error('Pick two saved sessions.')
+        if (a === b) throw new Error('Pick two different sessions.')
+        return req().compareSessions(a, b)
+      },
+      'calls:share': async (title: unknown, calls: unknown) => {
+        const name = typeof title === 'string' && title.trim() ? title.trim() : 'Capture'
+        const rows = Array.isArray(calls) ? calls.flatMap((call) => {
+          if (!call || typeof call !== 'object') return []
+          const row = call as { method?: unknown; url?: unknown; host?: unknown; path?: unknown }
+          if (typeof row.method !== 'string' || typeof row.host !== 'string') return []
+          const path = typeof row.path === 'string' ? row.path : typeof row.url === 'string' ? row.url : '/'
+          return [{ method: row.method, host: row.host.replace(/:\d+$/, ''), template: templatePath(path) }]
+        }) : []
+        const url = await createShareLink(this.accountFile, host.tokenCipher, name, rows)
+        host.openExternal?.(url)
+        return { url }
+      },
+      'cloud:analyse': async (pkg: unknown, confirmed: unknown) => {
+        if (confirmed !== true) throw new Error('Confirm you have the right to analyse this file.')
+        if (typeof pkg !== 'string') throw new Error('Pick an app.')
+        const paths = await req().copyInstalledApks(pkg)
+        const facts = await extractApkFiles(paths)
+        const fileNames = paths.map((path) => path.split(/[/\\]/).pop() ?? 'app.apk')
+        return pushAnalysis(this.accountFile, host.tokenCipher, { packageName: pkg, fileNames, confirmedRight: true, facts })
+      },
     }
+  }
+
+  private get accountFile(): string {
+    return join(this.host.dataDir, 'account.json')
+  }
+
+  private get promptsFile(): string {
+    return join(this.host.dataDir, 'prompts.json')
+  }
+
+  /** True when a cloud token is saved. Does not contact the network. */
+  private cloudSignedIn(): boolean {
+    return loadAccount(this.accountFile, this.host.tokenCipher) !== null
   }
 }
 

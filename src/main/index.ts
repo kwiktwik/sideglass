@@ -191,6 +191,15 @@ const desktopHost: Host = {
     notification.show()
   },
   openDashboard,
+  openExternal: (url) => {
+    // The cloud names this URL. Only a web page may open: never file:, smb:, or an app scheme.
+    try {
+      const target = new URL(url)
+      if (target.protocol === 'http:' || target.protocol === 'https:') void shell.openExternal(target.toString())
+    } catch {
+      // Not a URL: nothing to open.
+    }
+  },
   tokenCipher,
   analytics,
 }

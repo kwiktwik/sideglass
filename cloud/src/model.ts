@@ -1,0 +1,313 @@
+import type { PlanId } from './plans'
+
+export interface User {
+  id: string
+  email: string
+  name: string | null
+  createdAt: number
+  legal: { terms: string; privacy: string; aup: string; acceptedAt: number }
+  deletion: { requestedAt: number; dueAt: number } | null
+}
+
+export interface Workspace {
+  id: string
+  name: string
+  ownerId: string
+  createdAt: number
+  /** Plan last applied to pauses. The live plan is folded from billing notices. */
+  appliedPlan: PlanId
+  customerId: string | null
+  customerEventAt: number
+  subscriptionId: string | null
+  wrappedKey: string
+  suspendedAt: number | null
+  suspendReason: string | null
+  phonesStoppedAt: number | null
+}
+
+export interface Session {
+  id: string
+  userId: string
+  workspaceId: string
+  tokenHash: string
+  createdAt: number
+  expiresAt: number
+  revokedAt: number | null
+}
+
+export interface MagicLink {
+  id: string
+  email: string
+  tokenHash: string
+  /** Set when this link may create an account. Null for an existing user. */
+  legal: User['legal'] | null
+  next: string
+  createdAt: number
+  expiresAt: number
+  usedAt: number | null
+}
+
+export interface DeviceGrant {
+  id: string
+  userCode: string
+  deviceHash: string
+  createdAt: number
+  expiresAt: number
+  intervalSeconds: number
+  status: 'pending' | 'approved' | 'denied'
+  userId: string | null
+  workspaceId: string | null
+  /** One-time session token, sealed with the workspace key, cleared when the device polls it. */
+  sessionToken: string | null
+}
+
+export interface OAuthState {
+  id: string
+  provider: 'google' | 'github'
+  state: string
+  legal: User['legal'] | null
+  next: string
+  createdAt: number
+  expiresAt: number
+}
+
+export interface ApiToken {
+  id: string
+  workspaceId: string
+  userId: string
+  name: string
+  prefix: string
+  hash: string
+  createdAt: number
+  revokedAt: number | null
+  lastUsedAt: number | null
+}
+
+export type BillingType = 'checkout.completed' | 'plan.changed' | 'subscription.canceled' | 'payment.failed' | 'payment.recovered'
+
+export interface BillingNotice {
+  eventId: string
+  occurredAt: number
+  workspaceId: string
+  customerId: string | null
+  subscriptionId: string | null
+  type: BillingType
+  plan: PlanId | null
+  periodEnd: number | null
+}
+
+export interface TrackedApp {
+  id: string
+  workspaceId: string
+  packageName: string
+  playUrl: string
+  createdAt: number
+  paused: boolean
+  pauseReason: string | null
+  lastFetchedAt: number | null
+  /** The last listing fetch that failed, shown on the app until a fetch succeeds. */
+  lastError?: string | null
+}
+
+export interface Listing {
+  version: string
+  updatedAt: string | null
+  changelog: string
+  description: string
+  rating: number | null
+  screenshots: string[]
+  price: string | null
+  iapMin: string | null
+  iapMax: string | null
+}
+
+export interface Snapshot {
+  id: string
+  appId: string
+  workspaceId: string
+  fetchedAt: number
+  listing: Listing
+}
+
+export interface ChangeEvent {
+  id: string
+  workspaceId: string
+  subject: 'app' | 'watch'
+  subjectId: string
+  at: number
+  type: string
+  summary: string
+  before: unknown
+  after: unknown
+}
+
+export interface StoredHeader {
+  name: string
+  /** What the dashboard may show. Never the raw credential. */
+  preview: string
+  /** Set when the value is not a credential. */
+  plain: string | null
+  /** Set when the value is a credential, encrypted with the workspace key. */
+  cipher: string | null
+}
+
+export interface Watch {
+  id: string
+  workspaceId: string
+  name: string
+  method: string
+  url: string
+  host: string
+  headers: StoredHeader[]
+  bodyCipher: string | null
+  everySeconds: number
+  ignoreKeys: string[]
+  createdAt: number
+  paused: boolean
+  pauseReason: 'plan' | 'auth' | 'host' | 'user' | null
+  pauseDetail: string | null
+  authFails: number
+  nextRunAt: number
+  /** Diff paths that repeated. Three in a row means we suggest them as ignore keys. */
+  streakPaths: string[] | null
+  streak: number
+  suggestIgnoreKeys: string[] | null
+  suggestionSent: boolean
+  /** Previous response, encrypted, so the next run can diff without keeping the text in the clear. */
+  lastBodyCipher: string | null
+}
+
+export interface JsonChange {
+  path: string
+  old: unknown
+  new: unknown
+}
+
+export type RunDiff = { kind: 'json'; changes: JsonChange[] } | { kind: 'text'; lines: string[] } | null
+
+export interface WatchRun {
+  id: string
+  watchId: string
+  workspaceId: string
+  at: number
+  status: number | null
+  bytes: number
+  error: string | null
+  diff: RunDiff
+}
+
+export interface AlertChannel {
+  id: string
+  workspaceId: string
+  kind: 'email' | 'slack' | 'webhook'
+  target: string
+  createdAt: number
+  /** The last send that failed. Cleared by the next send that works. */
+  lastError?: string | null
+  lastErrorAt?: number | null
+}
+
+export interface AlertRule {
+  id: string
+  workspaceId: string
+  subject: 'watch' | 'app'
+  subjectId: string
+  changeTypes: string[]
+  quietStart: number | null
+  quietEnd: number | null
+  maxPerHour: number
+}
+
+export interface AlertSend {
+  id: string
+  workspaceId: string
+  channelId: string
+  watchId: string | null
+  /** The watch or app the alert was about, so app alerts count against the hourly cap too. */
+  subjectId?: string | null
+  at: number
+  text: string
+}
+
+export interface HeldAlert {
+  id: string
+  workspaceId: string
+  channelId: string
+  watchId: string | null
+  at: number
+  notBefore: number
+  text: string
+}
+
+export interface SecretView {
+  kind: string
+  file: string
+  masked: string
+}
+
+/** Stored analysis. SDKs are computed on read from the fingerprint list, so the list can change without a deploy. */
+export interface Analysis {
+  id: string
+  workspaceId: string
+  packageName: string
+  version: string
+  at: number
+  fileNames: string[]
+  hosts: string[]
+  paths: string[]
+  permissions: string[]
+  exported: string[]
+  packageHits: string[]
+  flags: string[]
+  strings: string[]
+  secrets: SecretView[]
+}
+
+export interface SdkRule {
+  name: string
+  packages: string[]
+  hosts: string[]
+}
+
+export interface BlockHost {
+  host: string
+  note: string
+  at: number
+}
+
+export interface BlockRequest {
+  id: string
+  host: string
+  email: string
+  note: string
+  at: number
+}
+
+export interface CapacityChoice {
+  workspaceId: string
+  watchIds: string[]
+  appIds: string[]
+}
+
+export interface DigestMark {
+  workspaceId: string
+  week: string
+}
+
+export interface HostHit {
+  host: string
+  at: number
+}
+
+export interface HostBackoff {
+  host: string
+  until: number
+}
+
+export interface ShareLink {
+  id: string
+  workspaceId: string
+  title: string
+  createdAt: number
+  calls: { method: string; host: string; template: string }[]
+}

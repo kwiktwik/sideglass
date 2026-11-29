@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import type { Exchange, IntervalUnit, WatchCreated, WatcherStatus } from '../../shared'
+import type { AccountSnapshot, Exchange, IntervalUnit, WatchCreated, WatcherStatus } from '../../shared'
+import { UpgradeNote } from './Account'
 
 const UNITS: { id: IntervalUnit; label: string }[] = [
   { id: 'sec', label: 'seconds' },
@@ -70,6 +71,9 @@ export function WatcherSetup({ status, onSaved }: { status: WatcherStatus; onSav
 /** Hand the selected request to the watcher: how often, and which JSON keys to ignore. */
 export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () => void }) {
   const [status, setStatus] = useState<WatcherStatus | null>(null)
+  const [account, setAccount] = useState<AccountSnapshot | null>(null)
+  const [prompt, setPrompt] = useState<string | null>(null)
+  const [target, setTarget] = useState<'cloud' | 'self'>('self')
   const [setup, setSetup] = useState(false)
   const [name, setName] = useState(defaultName(detail))
   const [value, setValue] = useState('5')
@@ -81,6 +85,11 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
 
   useEffect(() => {
     void window.api.watcherStatus().then(setStatus)
+    void window.api.accountStatus().then((next) => {
+      setAccount(next)
+      if (next.signedIn) setTarget('cloud')
+    })
+    void window.api.accountPrompts().then((prompts) => setPrompt(prompts.find((item) => item.id === 'watch')?.sentence ?? null))
   }, [])
   useEffect(() => {
     setName(defaultName(detail))
@@ -96,7 +105,7 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
         .split(',')
         .map((key) => key.trim())
         .filter(Boolean)
-      setCreated(await window.api.watch(detail.id, { name, every: { value: Number(value), unit }, ignoreKeys }))
+      setCreated(await window.api.watch(detail.id, { name, every: { value: Number(value), unit }, ignoreKeys, target }))
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -105,12 +114,13 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
   }
 
   if (!status) return null
-  const configured = Boolean(status.url && status.hasToken)
+  const selfReady = Boolean(status.url && status.hasToken)
+  const ready = target === 'cloud' ? Boolean(account?.signedIn) : selfReady
   return (
     <div className="watch-panel">
       <div className="watch-head">
         <b>Watch this request</b>
-        {configured && (
+        {target === 'self' && selfReady && (
           <button type="button" className="link" onClick={() => setSetup((open) => !open)}>
             Watcher settings
           </button>
@@ -119,7 +129,26 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
           ×
         </button>
       </div>
-      {(!configured || setup) && (
+      {prompt && (
+        <UpgradeNote
+          id="watch"
+          sentence={prompt}
+          onDismiss={() => {
+            setPrompt(null)
+            void window.api.accountDismiss('watch')
+          }}
+        />
+      )}
+      <div className="watch-target" role="radiogroup" aria-label="Where the watch runs">
+        <label>
+          <input type="radio" name="watch-target" checked={target === 'cloud'} onChange={() => setTarget('cloud')} /> Sideglass Cloud
+        </label>
+        <label>
+          <input type="radio" name="watch-target" checked={target === 'self'} onChange={() => setTarget('self')} /> Self-hosted
+        </label>
+      </div>
+      {target === 'cloud' && !account?.signedIn && <p className="muted small">Sign in to Sideglass Cloud from Settings. A self-hosted watcher still works without an account.</p>}
+      {target === 'self' && (!selfReady || setup) && (
         <WatcherSetup
           status={status}
           onSaved={(next) => {
@@ -128,20 +157,24 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
           }}
         />
       )}
-      {configured && !setup && created && (
+      {ready && !setup && created && (
         <div className="watch-done">
           <span>
             Watching <b>{created.name}</b>. The first response is the baseline.
           </span>
-          <button type="button" className="primary" onClick={() => void window.api.openWatcher(created.id)}>
-            Open dashboard
-          </button>
+          {target === 'self' ? (
+            <button type="button" className="primary" onClick={() => void window.api.openWatcher(created.id)}>
+              Open dashboard
+            </button>
+          ) : (
+            <span className="muted">It runs in Sideglass Cloud.</span>
+          )}
           <button type="button" onClick={() => setCreated(null)}>
             Watch again
           </button>
         </div>
       )}
-      {configured && !setup && !created && (
+      {ready && !setup && !created && (
         <div className="watch-form">
           <label>
             <span>Name</span>
@@ -165,8 +198,9 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
             <input value={ignore} placeholder="timestamp, requestId" spellCheck={false} onChange={(e) => setIgnore(e.target.value)} />
           </label>
           <p className="muted small">
-            The watcher sends this request with its captured headers, including any login token or cookie, and stores them on the watcher.
-            Shortest interval is 10 seconds.
+            {target === 'cloud'
+              ? 'Sideglass Cloud sends this request on the schedule. Your plan sets the fastest check and how many watches you can have.'
+              : 'The watcher sends this request with its captured headers, including any login token or cookie, and stores them on the watcher. Shortest interval is 10 seconds.'}
           </p>
           {error && <p className="save-error">{error}</p>}
           <div className="save-actions">

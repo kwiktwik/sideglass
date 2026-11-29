@@ -1,0 +1,302 @@
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import type { TokenCipher } from './watcher'
+import { enforcePlanLimits } from '../../cloud/src/billing-flag'
+import { promptToShow, type PromptLimits, type UpgradePromptId } from './prompts'
+import type { WatchOptions } from './watcher'
+import { watchRequestOf } from './watcher'
+import type { Exchange } from './proxy'
+
+/**
+ * The desktop's Sideglass Cloud session. The token is stored the same way as the
+ * watcher token: the OS keychain when it exists, otherwise a file only this user can read.
+ * With no account file, nothing here contacts the network.
+ */
+
+export function cloudOrigin(): string {
+  return (process.env.SIDEGLASS_CLOUD_URL || 'https://cloud.sideglass.dev').replace(/\/+$/, '')
+}
+
+export interface AccountUsage {
+  watches: number
+  activeWatches: number
+  trackedApps: number
+  activeApps: number
+}
+
+export interface AccountLimits extends PromptLimits {
+  watches: number
+  trackedApps: number
+  listing: 'daily' | 'weekly'
+  historyDays: number
+}
+
+export interface AccountSnapshot {
+  signedIn: boolean
+  email: string
+  workspaceId: string
+  plan: string
+  planName: string
+  billingStatus: string
+  usage: AccountUsage
+  limits: AccountLimits
+  pausedWatches: { id: string; name: string; reason: string }[]
+  pausedApps: { id: string; packageName: string; reason: string | null }[]
+  /** False while every paid feature is included. True when Free, Pro, and Team limits apply. */
+  billingEnabled: boolean
+  fetchedAt: number | null
+  /** True when the window is showing the last entitlements we could fetch. */
+  offline: boolean
+  encrypted: boolean
+}
+
+export interface DeviceSignIn {
+  deviceCode: string
+  userCode: string
+  verificationUrl: string
+  interval: number
+}
+
+interface StoredAccount {
+  origin?: string
+  email?: string
+  workspaceId?: string
+  token?: string
+  encrypted?: boolean
+  entitlements?: Omit<AccountSnapshot, 'signedIn' | 'email' | 'workspaceId' | 'fetchedAt' | 'offline' | 'encrypted'>
+  fetchedAt?: number
+}
+
+const EMPTY_USAGE: AccountUsage = { watches: 0, activeWatches: 0, trackedApps: 0, activeApps: 0 }
+const EMPTY_LIMITS: AccountLimits = { watches: 0, minIntervalSeconds: 3600, trackedApps: 0, phones: 0, shareLinks: false, listing: 'weekly', historyDays: 7 }
+
+export function emptyAccount(encrypted: boolean): AccountSnapshot {
+  return {
+    signedIn: false,
+    email: '',
+    workspaceId: '',
+    plan: '',
+    planName: '',
+    billingStatus: '',
+    usage: EMPTY_USAGE,
+    limits: EMPTY_LIMITS,
+    pausedWatches: [],
+    pausedApps: [],
+    billingEnabled: enforcePlanLimits(),
+    fetchedAt: null,
+    offline: false,
+    encrypted,
+  }
+}
+
+export function loadAccount(file: string, cipher: TokenCipher): { token: string; stored: StoredAccount } | null {
+  if (!existsSync(file)) return null
+  try {
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as StoredAccount
+    if (!stored.token || !stored.email) return null
+    const token = stored.encrypted ? cipher.decrypt(stored.token) : stored.token
+    return { token, stored }
+  } catch {
+    return null
+  }
+}
+
+export function saveAccount(file: string, cipher: TokenCipher, stored: StoredAccount & { token: string }): void {
+  mkdirSync(dirname(file), { recursive: true })
+  const encrypted = cipher.available()
+  const written: StoredAccount = { ...stored, token: encrypted ? cipher.encrypt(stored.token) : stored.token, encrypted }
+  writeFileSync(file, JSON.stringify(written, null, 2), { mode: 0o600 })
+}
+
+export function clearAccount(file: string): void {
+  rmSync(file, { force: true })
+}
+
+function snapshotFrom(stored: StoredAccount, encrypted: boolean, offline: boolean): AccountSnapshot {
+  const entitlements = stored.entitlements
+  return {
+    signedIn: true,
+    email: stored.email ?? '',
+    workspaceId: stored.workspaceId ?? '',
+    plan: entitlements?.plan ?? 'free',
+    planName: entitlements?.planName ?? 'Free',
+    billingStatus: entitlements?.billingStatus ?? '',
+    usage: entitlements?.usage ?? EMPTY_USAGE,
+    limits: entitlements?.limits ?? EMPTY_LIMITS,
+    pausedWatches: entitlements?.pausedWatches ?? [],
+    pausedApps: entitlements?.pausedApps ?? [],
+    billingEnabled: entitlements?.billingEnabled ?? enforcePlanLimits(),
+    fetchedAt: stored.fetchedAt ?? null,
+    offline,
+    encrypted,
+  }
+}
+
+async function cloudFetch(origin: string, path: string, token: string, init: RequestInit, fetcher: typeof fetch): Promise<Response> {
+  return fetcher(`${origin}${path}`, {
+    ...init,
+    headers: { ...(init.body ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(init.headers ?? {}) },
+    redirect: 'error',
+  })
+}
+
+async function cloudJson<T>(origin: string, path: string, token: string, init: RequestInit, fetcher: typeof fetch): Promise<T> {
+  let response: Response
+  try {
+    response = await cloudFetch(origin, path, token, init, fetcher)
+  } catch (error) {
+    throw new Error(`Could not reach Sideglass Cloud: ${(error as Error).message}`)
+  }
+  const text = await response.text()
+  let data: { error?: string } = {}
+  try {
+    data = text ? (JSON.parse(text) as { error?: string }) : {}
+  } catch {
+    // Not JSON.
+  }
+  if (!response.ok) throw new Error(data.error ?? `Sideglass Cloud answered ${response.status}`)
+  return data as T
+}
+
+interface MeResponse {
+  email: string
+  workspaceId: string
+  entitlements: {
+    plan: string
+    planName: string
+    status: string
+    limits: AccountLimits
+    usage: AccountUsage
+    billingEnabled?: boolean
+    paused: { watches: { id: string; name: string; reason: string }[]; apps: { id: string; packageName: string; reason: string | null }[] }
+  }
+}
+
+function storedFromMe(origin: string, token: string, me: MeResponse, fetchedAt: number): StoredAccount & { token: string } {
+  return {
+    origin,
+    email: me.email,
+    workspaceId: me.workspaceId,
+    token,
+    fetchedAt,
+    entitlements: {
+      plan: me.entitlements.plan,
+      planName: me.entitlements.planName,
+      billingStatus: me.entitlements.status,
+      usage: me.entitlements.usage,
+      limits: me.entitlements.limits,
+      billingEnabled: me.entitlements.billingEnabled ?? enforcePlanLimits(),
+      pausedWatches: me.entitlements.paused.watches,
+      pausedApps: me.entitlements.paused.apps,
+    },
+  }
+}
+
+/** Opens the browser side of the device-code flow. The token is not stored until the user approves. */
+export async function beginDeviceSignIn(origin: string, fetcher: typeof fetch = fetch): Promise<DeviceSignIn> {
+  const data = await cloudJson<{ deviceCode: string; userCode: string; verificationUrl: string; interval: number }>(origin, '/v1/auth/device', '', { method: 'POST', body: '{}' }, fetcher)
+  return { deviceCode: data.deviceCode, userCode: data.userCode, verificationUrl: data.verificationUrl, interval: data.interval }
+}
+
+/** One poll. Pending leaves the account file alone. Approved stores the token and the entitlements. */
+export async function pollDeviceSignIn(file: string, cipher: TokenCipher, origin: string, deviceCode: string, fetcher: typeof fetch = fetch): Promise<AccountSnapshot | { pending: true }> {
+  const data = await cloudJson<{ status: string; accessToken?: string }>(origin, '/v1/auth/device/token', '', { method: 'POST', body: JSON.stringify({ device_code: deviceCode }) }, fetcher)
+  if (data.status !== 'approved' || !data.accessToken) return { pending: true }
+  const me = await cloudJson<MeResponse>(origin, '/v1/me', data.accessToken, {}, fetcher)
+  saveAccount(file, cipher, storedFromMe(origin, data.accessToken, me, Date.now()))
+  return readAccount(file, cipher, fetcher, { refresh: false })
+}
+
+/**
+ * Deletes the local token either way, so sign-out works offline. Revokes it on the server when the network answers.
+ */
+export async function signOutAccount(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<{ revoked: boolean }> {
+  const loaded = loadAccount(file, cipher)
+  clearAccount(file)
+  if (!loaded) return { revoked: true }
+  try {
+    await cloudJson(loaded.stored.origin || cloudOrigin(), '/v1/auth/sign-out', loaded.token, { method: 'POST', body: '{}' }, fetcher)
+    return { revoked: true }
+  } catch {
+    return { revoked: false }
+  }
+}
+
+/** The account panel. A failed refresh shows the last entitlements and when they were fetched. */
+export async function readAccount(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch, options: { refresh?: boolean } = {}): Promise<AccountSnapshot> {
+  const loaded = loadAccount(file, cipher)
+  const encrypted = cipher.available()
+  if (!loaded) return emptyAccount(encrypted)
+  const cached = snapshotFrom(loaded.stored, loaded.stored.encrypted ?? encrypted, false)
+  if (options.refresh === false) return cached
+  try {
+    const origin = loaded.stored.origin || cloudOrigin()
+    const me = await cloudJson<MeResponse>(origin, '/v1/me', loaded.token, {}, fetcher)
+    saveAccount(file, cipher, storedFromMe(origin, loaded.token, me, Date.now()))
+    return snapshotFrom(storedFromMe(origin, loaded.token, me, Date.now()), encrypted, false)
+  } catch {
+    return { ...cached, offline: true }
+  }
+}
+
+export async function openPortal(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<string> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  const data = await cloudJson<{ url: string }>(origin, '/v1/workspaces/current/billing/portal', loaded.token, { method: 'POST', body: '{}' }, fetcher)
+  return data.url
+}
+
+export async function createCloudWatch(file: string, cipher: TokenCipher, exchange: Exchange, options: WatchOptions, fetcher: typeof fetch = fetch): Promise<{ id: string; name: string }> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  const request = watchRequestOf(exchange)
+  return cloudJson(origin, '/v1/workspaces/current/watches', loaded.token, {
+    method: 'POST',
+    body: JSON.stringify({ name: options.name, request, every: options.every, ignoreKeys: options.ignoreKeys }),
+  }, fetcher)
+}
+
+export async function createShareLink(file: string, cipher: TokenCipher, title: string, calls: { method: string; host: string; template: string }[], fetcher: typeof fetch = fetch): Promise<string> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  const data = await cloudJson<{ url: string }>(origin, '/v1/workspaces/current/shares', loaded.token, { method: 'POST', body: JSON.stringify({ title, calls }) }, fetcher)
+  return data.url
+}
+
+export async function pushAnalysis(file: string, cipher: TokenCipher, body: unknown, fetcher: typeof fetch = fetch): Promise<{ id: string }> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud to keep this analysis.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  return cloudJson(origin, '/v1/workspaces/current/analyses', loaded.token, { method: 'POST', body: JSON.stringify(body) }, fetcher)
+}
+
+export function loadDismissed(file: string): UpgradePromptId[] {
+  if (!existsSync(file)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { dismissed?: unknown }
+    return Array.isArray(parsed.dismissed) ? parsed.dismissed.filter((id): id is UpgradePromptId => id === 'watch' || id === 'phone' || id === 'share') : []
+  } catch {
+    return []
+  }
+}
+
+export function dismissPrompt(file: string, id: UpgradePromptId): UpgradePromptId[] {
+  const dismissed = [...new Set([...loadDismissed(file), id])]
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify({ dismissed }, null, 2), { mode: 0o600 })
+  return dismissed
+}
+
+export function visiblePrompts(file: string, limits: PromptLimits | null, billingEnabled = enforcePlanLimits()): { id: UpgradePromptId; sentence: string }[] {
+  if (!billingEnabled) return []
+  const dismissed = loadDismissed(file)
+  return (['watch', 'phone', 'share'] as const)
+    .map((id) => {
+      const sentence = promptToShow(id, dismissed, limits)
+      return sentence ? { id, sentence } : null
+    })
+    .filter((item): item is { id: UpgradePromptId; sentence: string } => item !== null)
+}

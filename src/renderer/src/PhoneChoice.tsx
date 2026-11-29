@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
+import { AccountSettings, UpgradeNote } from './Account'
 import { NetworkExitSettings } from './NetworkExit'
 import { UpdateSettings } from './Update'
 import { AnalyticsSettings } from './Analytics'
@@ -145,6 +146,7 @@ export function SettingsDialog({
           </button>
         </div>
         <div className="modal-body">
+          <AccountSettings />
           <h3>Network exit</h3>
           <NetworkExitSettings initial={initial.upstream} />
           <h3>Phone</h3>
@@ -172,6 +174,7 @@ export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (
   const value = current.phone === 'usb' ? `usb:${current.usbSerial ?? ''}` : 'virtual'
   const listed = phones.some((p) => `usb:${p.serial}` === value)
   return (
+    <>
     <select
       className="device-switch"
       title="Which phone Sideglass watches"
@@ -195,5 +198,26 @@ export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (
         </option>
       ))}
     </select>
+    <CloudPhone />
+    </>
+  )
+}
+
+/** Not a local phone. The prompt names the paid benefit and can be dismissed for good. */
+function CloudPhone() {
+  const [sentence, setSentence] = useState<string | null>(null)
+  useEffect(() => {
+    void window.api.accountPrompts().then((prompts) => setSentence(prompts.find((prompt) => prompt.id === 'phone')?.sentence ?? null))
+  }, [])
+  if (!sentence) return null
+  return (
+    <UpgradeNote
+      id="phone"
+      sentence={sentence}
+      onDismiss={() => {
+        setSentence(null)
+        void window.api.accountDismiss('phone')
+      }}
+    />
   )
 }

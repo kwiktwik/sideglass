@@ -36,6 +36,8 @@ export interface WatchOptions {
   name: string
   every: { value: number; unit: IntervalUnit }
   ignoreKeys: string[]
+  /** cloud is Sideglass Cloud. self is the watcher URL already saved. Omitted keeps today's self-hosted behaviour. */
+  target?: 'cloud' | 'self'
 }
 
 export interface WatchCreated {
@@ -140,7 +142,8 @@ export function parseWatchOptions(input: unknown): WatchOptions {
   const ignoreKeys = Array.isArray(raw.ignoreKeys)
     ? raw.ignoreKeys.filter((key): key is string => typeof key === 'string').map((key) => key.trim()).filter(Boolean).slice(0, 100)
     : []
-  return { name, every: { value, unit }, ignoreKeys }
+  const target = raw.target === 'cloud' || raw.target === 'self' ? raw.target : undefined
+  return { name, every: { value, unit }, ignoreKeys, ...(target ? { target } : {}) }
 }
 
 /** The request as the worker will send it: captured headers and body, minus transport headers. */
