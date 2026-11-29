@@ -3,18 +3,19 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { DatabaseSync } from 'node:sqlite'
 import { foldBilling, GRACE_MS, HmacBilling } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { diffListing, diffObfuscated, maskSecret } from './diff'
-import { handle } from './http'
+import { handle } from './app'
 import { LEGAL } from './legal'
 import { parsePlayListing } from './listing'
-import { MemoryStore } from './store'
-import { deterministicDigest, CloudService, type Mail } from './service'
+import { d1Store } from './store'
+import { deterministicDigest, CloudService, type CloudDeps, type Mail } from './service'
+import type { Watch } from './model'
+import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
 import { parseStripeWebhook } from './stripe'
-import { assertPublicHost, isPublicAddress, publicFetch } from './net'
+import { assertPublicHost, isPublicAddress, publicFetch, publicFetcher } from './net'
 import { githubProvider, googleProvider } from './oauth'
 import { TICK_MS } from './tick'
 import { DEFAULT_FINGERPRINTS } from './sdk'
@@ -30,6 +31,38 @@ class Inbox {
   }
 }
 
+const databases = new WeakMap<CloudService, SqliteD1>()
+
+/** A service on a fresh migrated D1 (node:sqlite), as the Worker runs it on D1. */
+function testCloud(deps: Omit<CloudDeps, 'store'>): CloudService {
+  const { d1, store } = testStore()
+  const cloud = new CloudService({ ...deps, store })
+  databases.set(cloud, d1)
+  return cloud
+}
+
+/** Every row of a table, as stored. */
+function rows(cloud: CloudService, table: string): Record<string, unknown>[] {
+  return databases.get(cloud)!.rows(table)
+}
+
+/** Everything in the database as text, to check a secret is never stored in the clear. */
+function dump(cloud: CloudService): string {
+  const d1 = databases.get(cloud)!
+  const tables = d1.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+  return JSON.stringify(tables.map(({ name }) => d1.rows(name)))
+}
+
+async function watchRow(cloud: CloudService, workspaceId: string, id: string): Promise<Watch> {
+  const row = await cloud.store.watches.get(workspaceId, id)
+  assert.ok(row, 'watch row')
+  return row
+}
+
+async function patchWatch(cloud: CloudService, workspaceId: string, id: string, patch: Partial<Watch>): Promise<void> {
+  await cloud.store.watches.put({ ...(await watchRow(cloud, workspaceId, id)), ...patch })
+}
+
 function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) => Promise<string[]> = async () => ['93.184.216.34']) {
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
@@ -38,7 +71,7 @@ function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) 
     ['google-ok', { email: 'ada@example.com', name: 'Ada' }],
     ['github-ok', { email: 'grace@example.com', name: 'Grace' }],
   ])
-  const cloud = new CloudService({
+  const cloud = testCloud({
     mailer,
     billing,
     clock,
@@ -96,7 +129,8 @@ test('a new account reaches a personal workspace immediately, and sign-up stores
   assert.equal(me.legal.privacy, LEGAL.privacy)
   assert.equal(me.legal.aup, LEGAL.aup)
   assert.equal(me.entitlements.plan, 'free')
-  assert.equal(cloud.store.workspaces.filter((workspace) => workspace.ownerId === cloud.store.users[0].id).length, 1)
+  const [user] = rows(cloud, 'users')
+  assert.equal(rows(cloud, 'workspaces').filter((workspace) => workspace.owner_id === user.id).length, 1)
   await assert.rejects(() => cloud.consumeMagicLink(/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? ''), /already used/)
 })
 
@@ -134,9 +168,9 @@ test('a revoked API token is refused on the next request', async () => {
   const who = await cloud.principalFromToken(session.token)
   const created = await cloud.createToken(who, 'CI')
   assert.equal((await cloud.me(created.token)).email, 'ci@example.com')
-  cloud.revokeToken(who, created.id)
+  await cloud.revokeToken(who, created.id)
   await assert.rejects(() => cloud.me(created.token), /revoked/)
-  assert.ok(!JSON.stringify(cloud.listTokens(who)).includes(created.token))
+  assert.ok(!JSON.stringify(await cloud.listTokens(who)).includes(created.token))
 })
 
 test('checkout applies on the webhook, cancel keeps access until period end, and a failed payment lasts seven days', async () => {
@@ -232,14 +266,15 @@ test('downgrade keeps data, pauses items over the Free limit, and the user choos
   assert.equal(view.usage.watches, 4)
   assert.equal(view.paused.apps.length + view.usage.activeApps, 3)
   assert.ok(view.paused.watches.length >= 1)
-  assert.equal(cloud.store.snapshots.length, 3)
-  const keepApps = cloud.listApps(who).slice(0, 2).map((app) => app.id)
-  const keepWatches = cloud.listWatches(who).slice(0, 3).map((watch) => watch.id)
-  const chosen = cloud.setCapacity(who, { appIds: keepApps, watchIds: keepWatches })
+  assert.equal(rows(cloud, 'snapshots').length, 3)
+  const keepApps = (await cloud.listApps(who)).slice(0, 2).map((app) => app.id)
+  const keepWatches = (await cloud.listWatches(who)).slice(0, 3).map((watch) => watch.id)
+  const chosen = await cloud.setCapacity(who, { appIds: keepApps, watchIds: keepWatches })
   const activeApps = chosen.apps.filter((app) => !app.paused).map((app) => app.id).sort()
   assert.deepEqual(activeApps, [...keepApps].sort())
   assert.equal(chosen.watches.filter((watch) => !watch.paused).length, 3)
-  assert.throws(() => cloud.setCapacity(who, { appIds: cloud.listApps(who).map((app) => app.id), watchIds: [] }), /2 tracked apps/)
+  const allApps = (await cloud.listApps(who)).map((app) => app.id)
+  await assert.rejects(() => cloud.setCapacity(who, { appIds: allApps, watchIds: [] }), /2 tracked apps/)
 })
 
 test('saving the active pick never plan-pauses a watch the user could not pick, and new items join the pick', async () => {
@@ -253,33 +288,31 @@ test('saving the active pick never plan-pauses a watch the user could not pick, 
   for (let i = 0; i < limit; i++) made.push(await make(`w${i}`))
   const a = made[0]
   const b = made[limit - 1]
-  const held = cloud.store.watches.find((watch) => watch.id === b.id)!
-  held.paused = true
-  held.pauseReason = 'auth'
-  held.pauseDetail = 'The API answered 401 three times.'
+  await patchWatch(cloud, who.workspace.id, b.id, { paused: true, pauseReason: 'auth', pauseDetail: 'The API answered 401 three times.' })
   // The picker can only tick the running watch. Saving that must not give away the held watch's free slot.
-  cloud.setCapacity(who, { watchIds: made.slice(0, -1).map((watch) => watch.id), appIds: [] })
-  assert.equal(cloud.getWatch(who, b.id).pauseReason, 'auth')
-  cloud.resumeWatch(who, b.id)
+  await cloud.setCapacity(who, { watchIds: made.slice(0, -1).map((watch) => watch.id), appIds: [] })
+  assert.equal((await cloud.getWatch(who, b.id)).pauseReason, 'auth')
+  await cloud.resumeWatch(who, b.id)
   await cloud.entitlements(who)
-  assert.equal(cloud.getWatch(who, b.id).paused, false)
-  assert.equal(cloud.getWatch(who, a.id).paused, false)
+  assert.equal((await cloud.getWatch(who, b.id)).paused, false)
+  assert.equal((await cloud.getWatch(who, a.id)).paused, false)
 
   // A watch or app created under the limit after a pick was saved stays active.
-  cloud.removeWatch(who, b.id)
+  await cloud.removeWatch(who, b.id)
   const c = await make('c')
   const app = await cloud.addApp(who, 'com.after.pick')
   await cloud.entitlements(who)
-  assert.equal(cloud.getWatch(who, c.id).paused, false)
-  assert.equal(cloud.listApps(who).find((item) => item.id === app.id)?.paused, false)
+  assert.equal((await cloud.getWatch(who, c.id)).paused, false)
+  assert.equal((await cloud.listApps(who)).find((item) => item.id === app.id)?.paused, false)
 
   // A suspended workspace shows every watch paused; it cannot save a pick, so lifting the suspension restores them.
-  cloud.suspend('admin-secret', who.workspace.id, 'review')
-  assert.throws(() => cloud.setCapacity(who, { watchIds: [], appIds: [] }), /suspended/)
-  cloud.unsuspend('admin-secret', who.workspace.id)
+  await cloud.suspend('admin-secret', who.workspace.id, 'review')
+  const suspended = await cloud.principalFromToken(session.token)
+  await assert.rejects(() => cloud.setCapacity(suspended, { watchIds: [], appIds: [] }), /suspended/)
+  await cloud.unsuspend('admin-secret', who.workspace.id)
   await cloud.entitlements(who)
-  assert.equal(cloud.getWatch(who, a.id).paused, false)
-  assert.equal(cloud.getWatch(who, c.id).paused, false)
+  assert.equal((await cloud.getWatch(who, a.id)).paused, false)
+  assert.equal((await cloud.getWatch(who, c.id)).paused, false)
 })
 
 test('deletion removes captures, watches and reports at the deadline and confirms by email', async () => {
@@ -291,12 +324,14 @@ test('deletion removes captures, watches and reports at the deadline and confirm
   const { dueAt } = await cloud.requestDeletion(who)
   clock.t = dueAt - 1
   assert.equal(await cloud.purge(clock.t), 0)
-  assert.equal(cloud.store.watches.length, 1)
+  assert.equal(rows(cloud, 'watches').length, 1)
   clock.t = dueAt
   assert.equal(await cloud.purge(clock.t), 1)
-  assert.equal(cloud.store.watches.length, 0)
-  assert.equal(cloud.store.snapshots.length, 0)
-  assert.equal(cloud.store.users.length, 0)
+  assert.equal(rows(cloud, 'watches').length, 0)
+  assert.equal(rows(cloud, 'snapshots').length, 0)
+  assert.equal(rows(cloud, 'users').length, 0)
+  assert.equal(rows(cloud, 'workspaces').length, 0)
+  assert.equal(rows(cloud, 'sessions').length, 0)
   assert.match(mailer.sent.at(-1)?.text ?? '', /captures, watches, and reports have been deleted/)
   assert.equal(mailer.sent.at(-1)?.to, 'gone@example.com')
 })
@@ -314,16 +349,17 @@ test('suspending a workspace stops its watches and cloud phones immediately', as
     calls++
     return new Response('ok')
   }
-  cloud.store.watches[0].nextRunAt = clock.t
+  const [only] = await cloud.store.watches.list(who.workspace.id)
+  await patchWatch(cloud, who.workspace.id, only.id, { nextRunAt: clock.t })
   assert.equal(await cloud.runDue(clock.t), 1)
-  cloud.suspend('admin-secret', who.workspace.id, 'abuse')
-  cloud.store.watches[0].nextRunAt = clock.t
+  await cloud.suspend('admin-secret', who.workspace.id, 'abuse')
+  await patchWatch(cloud, who.workspace.id, only.id, { nextRunAt: clock.t })
   const before = calls
   assert.equal(await cloud.runDue(clock.t), 0)
   assert.equal(calls, before)
-  assert.equal((await cloud.entitlements(who)).phonesRunning, false)
-  assert.ok(TICK_MS < 60_000)
-  const looked = cloud.adminLookup('admin-secret', 'abuse@example.com')
+  assert.equal((await cloud.entitlements(await cloud.principalFromToken(session.token))).phonesRunning, false)
+  assert.ok(TICK_MS <= 60_000)
+  const looked = await cloud.adminLookup('admin-secret', 'abuse@example.com')
   assert.equal(looked.workspaceId, who.workspace.id)
   assert.ok(looked.suspendedAt)
 })
@@ -331,24 +367,26 @@ test('suspending a workspace stops its watches and cloud phones immediately', as
 test('an account on an older policy version keeps working, and accepting the new one keeps the old acceptance in its history', async () => {
   const { cloud, mailer } = setup()
   const session = await signUp(cloud, mailer, 'old@example.com')
-  const user = cloud.store.users[0]
-  user.legal = { terms: '2025-01-01', privacy: LEGAL.privacy, aup: '2025-01-01', acceptedAt: 1 }
+  const stored = (await cloud.store.users.byEmail('old@example.com'))!
+  await cloud.store.users.put({ ...stored, legal: { terms: '2025-01-01', privacy: LEGAL.privacy, aup: '2025-01-01', acceptedAt: 1 } })
   const me = await cloud.me(session.token)
   assert.deepEqual(me.legalOutdated, ['terms', 'aup'])
   assert.equal(me.entitlements.plan, 'free')
   const who = await cloud.principalFromToken(session.token)
-  assert.throws(() => cloud.acceptLegal(who, { ...legal, terms: '2025-01-01' }), /out of date/)
-  assert.throws(() => cloud.acceptLegal(who, undefined), /out of date/)
+  await assert.rejects(() => cloud.acceptLegal(who, { ...legal, terms: '2025-01-01' }), /out of date/)
+  await assert.rejects(() => cloud.acceptLegal(who, undefined), /out of date/)
   const api = await cloud.createToken(who, 'ci')
   const viaToken = await cloud.principalFromToken(api.token)
-  assert.throws(() => cloud.acceptLegal(viaToken, legal), /signed-in browser/)
-  assert.deepEqual(cloud.acceptLegal(who, legal).legalOutdated, [])
+  await assert.rejects(() => cloud.acceptLegal(viaToken, legal), /signed-in browser/)
+  assert.deepEqual((await cloud.acceptLegal(who, legal)).legalOutdated, [])
+  let user = (await cloud.store.users.byEmail('old@example.com'))!
   assert.equal(user.legal.terms, LEGAL.terms)
   assert.equal(user.legal.aup, LEGAL.aup)
   assert.deepEqual(user.legalHistory, [{ terms: '2025-01-01', privacy: LEGAL.privacy, aup: '2025-01-01', acceptedAt: 1 }])
-  cloud.acceptLegal(who, legal)
+  await cloud.acceptLegal(await cloud.principalFromToken(session.token), legal)
+  user = (await cloud.store.users.byEmail('old@example.com'))!
   assert.equal(user.legalHistory?.length, 1)
-  assert.deepEqual((cloud.exportAccount(who).user as { legalHistory: unknown[] }).legalHistory, user.legalHistory)
+  assert.deepEqual(((await cloud.exportAccount(await cloud.principalFromToken(session.token))).user as { legalHistory: unknown[] }).legalHistory, user.legalHistory)
 })
 
 test('the HTML sign-up refuses without acceptance, and the dashboard asks for a new policy version', async () => {
@@ -360,20 +398,21 @@ test('the HTML sign-up refuses without acceptance, and the dashboard asks for a 
   assert.equal(mailer.sent.length, 0)
   const stale = await call('/login', form({ email: 'html@example.com', accept: 'yes', terms: '2025-01-01', privacy: LEGAL.privacy, aup: LEGAL.aup }))
   assert.equal(stale.status, 400)
-  assert.equal(cloud.store.users.length, 0)
+  assert.equal(rows(cloud, 'users').length, 0)
   const sent = await call('/login', form({ email: 'html@example.com', accept: 'yes', ...legal }))
   assert.equal(sent.status, 200)
   const consumed = await call(`/auth/magic?token=${/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1]}`)
   const cookie = consumed.headers.get('set-cookie') ?? ''
-  assert.equal(cloud.store.users[0].legal.terms, LEGAL.terms)
+  const signedUp = (await cloud.store.users.byEmail('html@example.com'))!
+  assert.equal(signedUp.legal.terms, LEGAL.terms)
   assert.doesNotMatch(await (await call('/dashboard', { headers: { cookie } })).text(), /action="\/dashboard\/legal"/)
-  cloud.store.users[0].legal = { ...cloud.store.users[0].legal, privacy: '2025-01-01' }
+  await cloud.store.users.put({ ...signedUp, legal: { ...signedUp.legal, privacy: '2025-01-01' } })
   const asked = await (await call('/dashboard', { headers: { cookie } })).text()
   assert.match(asked, /action="\/dashboard\/legal"/)
   assert.match(asked, /privacy policy/)
   const accepted = await call('/dashboard/legal', { ...form({ accept: 'yes', ...legal }), headers: { ...form({}).headers, cookie } })
   assert.equal(accepted.status, 303)
-  assert.equal(cloud.store.users[0].legal.privacy, LEGAL.privacy)
+  assert.equal((await cloud.store.users.byEmail('html@example.com'))!.legal.privacy, LEGAL.privacy)
   const policy = await (await call('/legal/privacy')).text()
   assert.match(policy, /Draft/)
 })
@@ -412,17 +451,18 @@ test('an invalid or unknown Play package is refused, and a changelog edit is one
   await assert.rejects(() => cloud.addApp(who, 'com.missing.app'), /no app with package/)
   const added = await cloud.addApp(who, 'https://play.google.com/store/apps/details?id=com.demo.app&hl=en')
   assert.equal(added.packageName, 'com.demo.app')
-  assert.equal(cloud.appTimeline(who, added.id).changes.length, 0)
+  assert.equal((await cloud.appTimeline(who, added.id)).changes.length, 0)
   pages.set('com.demo.app', listing('1.0.0', { changelog: 'Second' }))
-  cloud.store.apps[0].lastFetchedAt = 0
+  const refetch = async () => cloud.store.apps.put({ ...(await cloud.store.apps.get(who.workspace.id, added.id))!, lastFetchedAt: 0 })
+  await refetch()
   assert.equal(await cloud.fetchDueListings(), 1)
-  const changes = cloud.appTimeline(who, added.id).changes
+  const changes = (await cloud.appTimeline(who, added.id)).changes
   assert.equal(changes.length, 1)
   assert.equal(changes[0].type, 'changelog')
-  cloud.store.apps[0].lastFetchedAt = 0
+  await refetch()
   assert.equal(await cloud.fetchDueListings(), 1)
-  assert.equal(cloud.appTimeline(who, added.id).changes.length, 1)
-  assert.equal(cloud.store.snapshots.length, 3)
+  assert.equal((await cloud.appTimeline(who, added.id)).changes.length, 1)
+  assert.equal(rows(cloud, 'snapshots').length, 3)
   const html = `<script type="application/ld+json">{"@type":"SoftwareApplication","description":"Hello","aggregateRating":{"ratingValue":"4.5"},"offers":{"price":"0","priceCurrency":"USD"}}</script><div itemprop="softwareVersion">9.9.9</div><img src="https://play-lh.googleusercontent.com/shot">`
   const parsed = parsePlayListing(html, 'com.demo.app')
   assert.equal(parsed.version, '9.9.9')
@@ -445,16 +485,16 @@ test('version diffs ignore obfuscated renames, mask secrets, and read SDKs from 
     confirmedRight: true,
     facts: { ...base, version: '2', paths: ['/v1/c/d', '/v1/orders', '/v2/checkout'], packageHits: ['com.example.x.y', 'com/google/firebase/analytics'], strings: ['Hello', 'Checkout'], secrets: [{ kind: 'google-api', file: 'res/values/strings.xml', value: raw }] },
   })
-  const changes = cloud.store.changes
+  const changes = await cloud.store.changes.list(who.workspace.id)
   const endpoints = changes.find((change) => change.type === 'endpoints')
   assert.deepEqual(endpoints?.after, ['api.example.com/v2/checkout'])
   assert.ok(!(endpoints?.before as string[]).some((item) => item.includes('/v1/a/b')))
-  const analysis = cloud.listAnalyses(who).at(-1)
+  const analysis = (await cloud.listAnalyses(who)).at(-1)
   assert.ok(analysis?.sdks.includes('Firebase'))
   assert.equal(JSON.stringify(analysis).includes(raw), false)
   assert.notEqual(analysis?.secrets[0]?.masked, raw)
-  cloud.setFingerprints('admin-secret', [{ name: 'Home Grown', packages: ['com.example.'], hosts: [] }])
-  assert.ok(cloud.listAnalyses(who)[0]?.sdks.includes('Home Grown'))
+  await cloud.setFingerprints('admin-secret', [{ name: 'Home Grown', packages: ['com.example.'], hosts: [] }])
+  assert.ok((await cloud.listAnalyses(who))[0]?.sdks.includes('Home Grown'))
   assert.equal(DEFAULT_FINGERPRINTS.some((rule) => rule.name === 'Firebase'), true)
   const mailBefore = mailer.sent.length
   assert.equal(JSON.stringify(mailer.sent.slice(mailBefore)).includes(raw), false)
@@ -479,12 +519,21 @@ test('one workspace cannot read another, limits are named, and credentials are m
     every: { value: 1, unit: 'hr' },
     ignoreKeys: ['timestamp'],
   })
-  assert.throws(() => cloud.getWatch(whoB, watch.id), /No such watch/)
-  assert.equal(cloud.listWatches(whoB).length, 0)
-  const shown = cloud.getWatch(whoA, watch.id)
+  await assert.rejects(() => cloud.getWatch(whoB, watch.id), /No such watch/)
+  assert.equal((await cloud.listWatches(whoB)).length, 0)
+  await assert.rejects(() => cloud.removeWatch(whoB, watch.id), /No such watch/)
+  await assert.rejects(() => cloud.resumeWatch(whoB, watch.id), /No such watch/)
+  await assert.rejects(() => cloud.listRuns(whoB, watch.id), /No such watch/)
+  // The store itself refuses a cross-workspace read or write, not only the service.
+  assert.equal(await cloud.store.watches.get(whoB.workspace.id, watch.id), null)
+  assert.equal(await cloud.store.watches.remove(whoB.workspace.id, watch.id), false)
+  await cloud.store.watches.put({ ...(await watchRow(cloud, whoA.workspace.id, watch.id)), workspaceId: whoB.workspace.id, name: 'stolen' })
+  assert.equal((await watchRow(cloud, whoA.workspace.id, watch.id)).name, 'prices')
+  assert.equal((await cloud.store.watches.list(whoB.workspace.id)).length, 0)
+  const shown = await cloud.getWatch(whoA, watch.id)
   assert.equal(JSON.stringify(shown).includes(secret), false)
   assert.equal(shown.headers.find((header) => header.name === 'authorization')?.value.includes(secret), false)
-  assert.equal(JSON.stringify(cloud.store.toJSON()).includes(secret), false)
+  assert.equal(dump(cloud).includes(secret), false)
   await assert.rejects(
     () => cloud.createWatch(whoA, { name: 'fast', request: { method: 'GET', url: 'https://api.example.com/v1/fast', headers: {} }, every: { value: 10, unit: 'sec' }, ignoreKeys: [] }),
     /Free plan's fastest check is every 1 hour/,
@@ -495,7 +544,7 @@ test('one workspace cannot read another, limits are named, and credentials are m
     () => cloud.createWatch(whoA, { name: 'four', request: { method: 'GET', url: 'https://api.example.com/four', headers: {} }, every: { value: 2, unit: 'hr' }, ignoreKeys: [] }),
     /Free plan allows 3 watches/,
   )
-  cloud.addBlock('admin-secret', 'blocked.example', 'asked')
+  await cloud.addBlock('admin-secret', 'blocked.example', 'asked')
   await assert.rejects(
     () => cloud.createWatch(whoA, { name: 'nope', request: { method: 'GET', url: 'https://api.blocked.example/v1', headers: {} }, every: { value: 2, unit: 'hr' }, ignoreKeys: [] }),
     /block list/,
@@ -528,7 +577,7 @@ test('entitlements and every limit come from the stored plan records, so a data 
   const bad = await call('/v1/admin/plans', { method: 'PUT', headers: admin, body: JSON.stringify(DEFAULT_PLANS.filter((plan) => plan.id !== 'team')) })
   assert.equal(bad.status, 400)
   assert.match((await bad.json()).error, /exactly one team plan/)
-  assert.equal(cloud.store.plans, null)
+  assert.equal(await cloud.store.settings.plans(), null)
 
   // Lower Free to 2 watches with a 10-minute floor and share links: no code change, the next request follows.
   const edited = DEFAULT_PLANS.map((plan) => (plan.id === 'free' ? { ...plan, name: 'Starter', watches: 2, minIntervalSeconds: 600, shareLinks: true } : plan))
@@ -542,14 +591,14 @@ test('entitlements and every limit come from the stored plan records, so a data 
   assert.match((await cloud.createShare(who, { title: 'Capture', calls: [] })).url, /\/s\//)
 
   // Lowering below current usage pauses the extra watch on the next read; nothing is deleted.
-  cloud.setPlans('admin-secret', edited.map((plan) => (plan.id === 'free' ? { ...plan, watches: 1 } : plan)))
+  await cloud.setPlans('admin-secret', edited.map((plan) => (plan.id === 'free' ? { ...plan, watches: 1 } : plan)))
   const lowered = await cloud.entitlements(who)
   assert.equal(lowered.usage.watches, 2)
   assert.equal(lowered.usage.activeWatches, 1)
   assert.equal(lowered.paused.watches.length, 1)
 
-  // The records survive a restart.
-  assert.equal(MemoryStore.fromJSON(cloud.store.toJSON()).plans?.find((plan) => plan.id === 'free')?.watches, 1)
+  // The records survive a restart: a new store on the same database reads them.
+  assert.equal((await d1Store(databases.get(cloud)!).settings.plans())?.find((plan) => plan.id === 'free')?.watches, 1)
   assert.throws(() => validPlans([{ ...DEFAULT_PLANS[0], minIntervalSeconds: 5 }, DEFAULT_PLANS[1], DEFAULT_PLANS[2]]), /under 10/)
   assert.throws(() => validPlans([{ ...DEFAULT_PLANS[0], watches: -1 }, DEFAULT_PLANS[1], DEFAULT_PLANS[2]]), /watches must be a whole number/)
 })
@@ -569,35 +618,34 @@ test('host caps, auth pauses, JSON diffs, and ignore-key suggestions', async () 
     every: { value: 1, unit: 'hr' },
     ignoreKeys: ['timestamp'],
   })
-  const row = cloud.store.watches.find((item) => item.id === watch.id)!
-  row.nextRunAt = clock.t
+  const due = (patch: Partial<Watch> = {}) => patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t, ...patch })
+  await due()
   await cloud.runDue(clock.t)
   body = '{"n":2,"timestamp":9}'
-  row.nextRunAt = clock.t
+  await due()
   await cloud.runDue(clock.t)
-  const runs = cloud.listRuns(who, watch.id)
+  const runs = await cloud.listRuns(who, watch.id)
   const jsonRun = runs.find((run) => run.diff?.kind === 'json')
   assert.equal(jsonRun?.diff?.kind === 'json' && jsonRun.diff.changes[0]?.path, 'n')
   body = 'not json'
-  row.nextRunAt = clock.t
+  await due()
   await cloud.runDue(clock.t)
-  const textRun = cloud.listRuns(who, watch.id).find((run) => run.diff?.kind === 'text')
+  const textRun = (await cloud.listRuns(who, watch.id)).find((run) => run.diff?.kind === 'text')
   assert.equal(textRun?.diff?.kind, 'text')
   status = 401
   body = ''
   for (let i = 0; i < 3; i++) {
-    row.nextRunAt = clock.t
-    row.paused = false
+    await due({ paused: false })
     await cloud.runDue(clock.t)
   }
-  const paused = cloud.getWatch(who, watch.id)
+  const paused = await cloud.getWatch(who, watch.id)
   assert.match(paused.pauseDetail, /401 three times/)
-  row.nextRunAt = clock.t
-  const callsBefore = cloud.store.runs.length
+  await due()
+  const callsBefore = rows(cloud, 'watch_runs').length
   await cloud.runDue(clock.t)
-  assert.equal(cloud.store.runs.length, callsBefore)
-  cloud.resumeWatch(who, watch.id)
-  assert.equal(cloud.getWatch(who, watch.id).paused, false)
+  assert.equal(rows(cloud, 'watch_runs').length, callsBefore)
+  await cloud.resumeWatch(who, watch.id)
+  assert.equal((await cloud.getWatch(who, watch.id)).paused, false)
 })
 
 test('a watch that changes the same fields suggests an ignore key instead of alerting every run', async () => {
@@ -607,14 +655,12 @@ test('a watch that changes the same fields suggests an ignore key instead of ale
   const who = await cloud.principalFromToken(session.token)
   await cloud.addChannel(who, { kind: 'email', target: 'noisy@example.com' })
   const watch = await cloud.createWatch(who, { name: 'noisy', request: { method: 'GET', url: 'https://api.example.com/noisy', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
-  const row = cloud.store.watches.find((item) => item.id === watch.id)!
   for (let i = 0; i < 5; i++) {
     n = i
-    row.nextRunAt = clock.t
-    row.paused = false
+    await patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t, paused: false })
     await cloud.runDue(clock.t)
   }
-  assert.deepEqual(row.suggestIgnoreKeys, ['id'])
+  assert.deepEqual((await watchRow(cloud, who.workspace.id, watch.id)).suggestIgnoreKeys, ['id'])
   const suggestion = mailer.sent.filter((mail) => mail.subject === 'Sideglass Cloud' && /Ignore/.test(mail.text))
   assert.equal(suggestion.length, 1)
   const alerts = mailer.sent.filter((mail) => mail.subject === 'Sideglass Cloud' && /JSON field/.test(mail.text))
@@ -632,21 +678,21 @@ test('quiet hours hold an alert, and a weekly digest cites each change or sends 
   const who = await cloud.principalFromToken(session.token)
   await cloud.addChannel(who, { kind: 'email', target: 'digest@example.com' })
   const added = await cloud.addApp(who, 'com.digest.app')
-  cloud.putRule(who, { subject: 'app', subjectId: added.id, changeTypes: ['version'], quietStart: '22:00', quietEnd: '07:00', maxPerHour: 5 })
+  await cloud.putRule(who, { subject: 'app', subjectId: added.id, changeTypes: ['version'], quietStart: '22:00', quietEnd: '07:00', maxPerHour: 5 })
   pages.set('com.digest.app', listing('2.0.0'))
   clock.t = Date.parse('2026-06-01T23:00:00Z')
-  cloud.store.apps[0].lastFetchedAt = 0
+  await cloud.store.apps.put({ ...(await cloud.store.apps.get(who.workspace.id, added.id))!, lastFetchedAt: 0 })
   await cloud.fetchDueListings(clock.t)
-  assert.equal(cloud.store.held.length, 1)
+  assert.equal(rows(cloud, 'held_alerts').length, 1)
   assert.equal(mailer.sent.some((mail) => mail.subject === 'Sideglass Cloud'), false)
   clock.t = Date.parse('2026-06-02T07:00:00Z')
   await cloud.tick(clock.t)
   assert.match(mailer.sent.find((mail) => mail.subject === 'Sideglass Cloud')?.text ?? '', /version changed/)
   cloud.digest = { write: async () => ({ sentences: [{ text: 'Invented without a source.', eventIds: [] }] }) }
-  cloud.store.digests = []
+  databases.get(cloud)!.db.exec('DELETE FROM digest_marks')
   await cloud.sendDigests(clock.t)
   const digest = mailer.sent.filter((mail) => mail.subject === 'Sideglass weekly digest').at(-1)
-  const changeId = cloud.store.changes.find((change) => change.type === 'version')?.id
+  const changeId = (await cloud.store.changes.list(who.workspace.id)).find((change) => change.type === 'version')?.id
   assert.ok(changeId)
   assert.match(digest?.text ?? '', new RegExp(changeId!))
   const empty = setup()
@@ -667,9 +713,8 @@ test('a host is not called faster than the shared per-minute cap', async () => {
   const session = await signUp(cloud, mailer, 'cap@example.com')
   const who = await cloud.principalFromToken(session.token)
   const watch = await cloud.createWatch(who, { name: 'cap', request: { method: 'GET', url: 'https://api.example.com/cap', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
-  const row = cloud.store.watches.find((item) => item.id === watch.id)!
   for (let i = 0; i < 3; i++) {
-    row.nextRunAt = clock.t
+    await patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t })
     await cloud.runDue(clock.t)
   }
   assert.equal(calls, 2)
@@ -680,7 +725,7 @@ test('with billing off, a free workspace gets every feature', async () => {
   assert.equal(enforcePlanLimits({ SIDEGLASS_BILLING: 'on' }), true)
   assert.equal(enforcePlanLimits({ SIDEGLASS_BILLING: 'off' }), false)
   const mailer = new Inbox()
-  const cloud = new CloudService({
+  const cloud = testCloud({
     mailer,
     origin: 'https://cloud.test',
     masterKey: 'k',
@@ -702,20 +747,22 @@ test('with billing off, a free workspace gets every feature', async () => {
   await cloud.addApp(who, 'com.open.app')
 })
 
-test('the store round-trips through SQLite and a share link is refused on Free', async () => {
-  const { cloud, mailer } = setup()
-  const session = await signUp(cloud, mailer, 'share@example.com')
-  const who = await cloud.principalFromToken(session.token)
-  await assert.rejects(() => cloud.createShare(who, { title: 'Capture', calls: [] }), /share link/)
+test('the store survives a restart on the same database and a share link is refused on Free', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sg-cloud-'))
+  const file = join(dir, 'cloud.sqlite')
   try {
-    const db = new DatabaseSync(join(dir, 'cloud.sqlite'))
-    db.exec('CREATE TABLE state (id TEXT PRIMARY KEY, json TEXT NOT NULL)')
-    db.prepare('INSERT INTO state (id, json) VALUES (?, ?)').run('cloud', JSON.stringify(cloud.store.toJSON()))
-    const row = db.prepare('SELECT json FROM state WHERE id = ?').get('cloud') as { json: string }
-    const restored = new CloudService({ store: MemoryStore.fromJSON(JSON.parse(row.json)), masterKey: 'test-master-key' })
-    assert.equal(restored.store.users[0]?.email, 'share@example.com')
-    db.close()
+    const first = testStore(file)
+    const mailer = new Inbox()
+    const cloud = new CloudService({ store: first.store, mailer, masterKey: 'test-master-key', enforcePlans: true })
+    const session = await signUp(cloud, mailer, 'share@example.com')
+    const who = await cloud.principalFromToken(session.token)
+    await assert.rejects(() => cloud.createShare(who, { title: 'Capture', calls: [] }), /share link/)
+    first.d1.close()
+    const reopened = new SqliteD1(file)
+    const restored = new CloudService({ store: d1Store(reopened), masterKey: 'test-master-key' })
+    assert.equal((await restored.store.users.byEmail('share@example.com'))?.email, 'share@example.com')
+    assert.equal((await restored.me(session.token)).email, 'share@example.com')
+    reopened.close()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -732,7 +779,7 @@ async function stripeSigned(event: Record<string, unknown>) {
 function stripeSetup() {
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
-  const cloud = new CloudService({
+  const cloud = testCloud({
     mailer,
     clock,
     masterKey: 'k',
@@ -748,15 +795,15 @@ function stripeSetup() {
 }
 
 test('without a mailer, email sign-in is refused instead of pretending a link was sent', async () => {
-  const cloud = new CloudService({ origin: 'https://cloud.test', masterKey: 'k' })
+  const cloud = testCloud({ origin: 'https://cloud.test', masterKey: 'k' })
   await assert.rejects(() => cloud.requestMagicLink({ email: 'a@example.com', legal }), (error: Error & { status?: number }) => error.status === 503 && /not set up/.test(error.message))
-  assert.equal(cloud.store.magic.length, 0)
+  assert.equal(rows(cloud, 'magic_links').length, 0)
   const response = await handle(new Request('https://cloud.test/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' }, body: 'email=a%40example.com&accept=yes' }), cloud)
   assert.equal(response.status, 503)
   assert.doesNotMatch(await response.text(), /Check your email/)
-  const failing = new CloudService({ origin: 'https://cloud.test', masterKey: 'k', mailer: { send: async () => { throw new Error('provider down') } } })
+  const failing = testCloud({ origin: 'https://cloud.test', masterKey: 'k', mailer: { send: async () => { throw new Error('provider down') } } })
   await assert.rejects(() => failing.requestMagicLink({ email: 'a@example.com', legal }), /could not be sent/)
-  assert.equal(failing.store.magic.length, 0)
+  assert.equal(rows(failing, 'magic_links').length, 0)
 })
 
 test('Stripe invoices find the workspace, past_due starts the grace, and a canceled plan returns to Free', async () => {
@@ -834,9 +881,10 @@ test('watches and webhooks refuse private, loopback, link-local, and metadata ad
   await assert.rejects(() => cloud.addChannel(who, { kind: 'webhook', target: 'https://internal.example/hook' }), /private or internal/)
   await assert.rejects(() => cloud.addChannel(who, { kind: 'webhook', target: 'https://169.254.169.254/hook' }), /private or internal/)
 
-  // The connect-time guard: a literal private address and a name that resolves to loopback both fail.
+  // The pre-call check in publicFetch: a literal private address, localhost, and a name whose DoH answer is loopback all fail.
   await assert.rejects(() => publicFetch('http://127.0.0.1:1/'), /not a public address/)
-  await assert.rejects(() => publicFetch('http://localhost:1/'), /private or internal/)
+  await assert.rejects(() => publicFetch('http://localhost:1/'), /not a public address|private or internal/)
+  await assert.rejects(() => publicFetcher(async () => ['127.0.0.1'])('http://rebind.example/'), /private or internal/)
 })
 
 test('a webhook redirect is not followed, and the failure is recorded on the channel', async () => {
@@ -852,15 +900,14 @@ test('a webhook redirect is not followed, and the failure is recorded on the cha
   await assert.rejects(() => cloud.testChannel(who, channel.id), /answered 302/)
   assert.equal(seen.at(-1)?.redirect, 'manual')
   const created = await cloud.createWatch(who, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/w', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
-  const row = cloud.store.watches.find((item) => item.id === created.id)!
-  row.nextRunAt = clock.t
+  await patchWatch(cloud, who.workspace.id, created.id, { nextRunAt: clock.t })
   await cloud.runDue(clock.t)
-  row.nextRunAt = clock.t
+  await patchWatch(cloud, who.workspace.id, created.id, { nextRunAt: clock.t })
   await cloud.runDue(clock.t)
   // The webhook failed, yet the run finished and the next run moved forward.
-  assert.ok(row.nextRunAt > clock.t)
-  assert.equal(cloud.store.runs.filter((run) => run.watchId === created.id).length, 2)
-  assert.match(cloud.store.channels[0].lastError ?? '', /302/)
+  assert.ok((await watchRow(cloud, who.workspace.id, created.id)).nextRunAt > clock.t)
+  assert.equal((await cloud.store.runs.list(who.workspace.id, { watchId: created.id })).length, 2)
+  assert.match((await cloud.store.channels.get(who.workspace.id, channel.id))?.lastError ?? '', /302/)
 })
 
 test('an API token cannot approve a device, and the pending session is stored sealed', async () => {
@@ -874,9 +921,9 @@ test('an API token cannot approve a device, and the pending session is stored se
   assert.equal(viaHttp.status, 403)
   assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'pending')
   await cloud.approveDevice(owner.token, device.userCode)
-  const grant = cloud.store.devices.find((item) => item.userCode === device.userCode)!
-  assert.ok(grant.sessionToken)
-  assert.doesNotMatch(JSON.stringify(cloud.store.toJSON()), /sg_sess_/)
+  const grant = rows(cloud, 'device_grants').find((item) => item.user_code === device.userCode)!
+  assert.ok(grant.session_token)
+  assert.doesNotMatch(dump(cloud), /sg_sess_/)
   const approved = await cloud.pollDevice(device.deviceCode)
   assert.equal(approved.status === 'approved' && approved.accessToken.startsWith('sg_sess_'), true)
 })
@@ -898,17 +945,16 @@ test('one failing listing does not stop the tick, and overlapping ticks do not r
   const session = await signUp(cloud, mailer, 'tick@example.com')
   const who = await cloud.principalFromToken(session.token)
   // Added while Play answered, then the listing went away.
-  await cloud.addApp(who, 'com.fine.app')
-  cloud.store.apps[0].packageName = 'com.broken.app'
+  const app = await cloud.addApp(who, 'com.fine.app')
+  await cloud.store.apps.put({ ...(await cloud.store.apps.get(who.workspace.id, app.id))!, packageName: 'com.broken.app' })
   const created = await cloud.createWatch(who, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/t', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
-  const row = cloud.store.watches.find((item) => item.id === created.id)!
   clock.t += 7 * 86_400_000
-  row.nextRunAt = clock.t
+  await patchWatch(cloud, who.workspace.id, created.id, { nextRunAt: clock.t })
   await cloud.tick(clock.t)
   assert.equal(watchCalls, 1)
-  assert.ok(cloud.store.apps[0].lastError)
+  assert.ok((await cloud.store.apps.get(who.workspace.id, app.id))?.lastError)
 
-  row.nextRunAt = clock.t + 1
+  await patchWatch(cloud, who.workspace.id, created.id, { nextRunAt: clock.t + 1 })
   hold = true
   const first = cloud.tick(clock.t + 1)
   await new Promise((resolve) => setTimeout(resolve, 10))
@@ -961,7 +1007,7 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   const session = await signUp(cloud, mailer, 'watcher@example.com')
   const who = await cloud.principalFromToken(session.token)
   await cloud.createWatch(who, { name: 'Prices', request: { method: 'GET', url: 'https://api.example.com/prices', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: ['at'] })
-  cloud.store.watches[0].nextRunAt = clock.t
+  await patchWatch(cloud, who.workspace.id, (await cloud.store.watches.list(who.workspace.id))[0].id, { nextRunAt: clock.t })
   await cloud.runDue(clock.t)
   body = JSON.stringify({ price: 2, at: 'b' })
   clock.t += 3600_000
@@ -1001,12 +1047,12 @@ test('the desktop token mints a one-time link to the watches page, which lists c
 
   const added = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=email&target=alerts%40example.com' })
   assert.equal(added.status, 303)
-  assert.deepEqual(cloud.listChannels(who).map((channel) => channel.target), ['alerts@example.com'])
+  assert.deepEqual((await cloud.listChannels(who)).map((channel) => channel.target), ['alerts@example.com'])
   const bad = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=webhook&target=http%3A%2F%2Fexample.com' })
   assert.equal(bad.status, 400)
   assert.match(await bad.text(), /https URL/)
 
-  const channelId = cloud.listChannels(who)[0].id
+  const channelId = (await cloud.listChannels(who))[0].id
   const tested = await call('/dashboard/channels/test', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(tested.status, 303)
   assert.equal(mailer.sent.at(-1)?.to, 'alerts@example.com')
@@ -1023,7 +1069,100 @@ test('the desktop token mints a one-time link to the watches page, which lists c
 
   const removed = await call('/dashboard/channels/remove', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(removed.status, 303)
-  assert.equal(cloud.listChannels(who).length, 0)
+  assert.equal((await cloud.listChannels(who)).length, 0)
   const dashboard = await (await call('/dashboard', { headers: { cookie } })).text()
   assert.match(dashboard, /href="\/dashboard\/watches"/)
+})
+
+// --- single-use credentials when D1 round trips overlap (review round 1) ---
+
+/** A service on a D1 that waits on every statement, so two requests interleave as they would on real D1. */
+function slowSetup(exchanges?: { count: number }) {
+  const { d1, store } = testStore(undefined, 15)
+  const mailer = new Inbox()
+  const cloud = new CloudService({
+    store,
+    mailer,
+    masterKey: 'test-master-key',
+    origin: 'https://cloud.test',
+    oauth: {
+      google: {
+        authorizationUrl: (state) => `https://accounts.google.com/o/oauth2/v2/auth?state=${state}`,
+        exchange: async () => {
+          if (exchanges) exchanges.count++
+          return { provider: 'google', subject: 'g', email: 'race@example.com', name: null }
+        },
+      },
+    },
+  })
+  return { cloud, mailer, d1, store }
+}
+
+test('two overlapping uses of one magic link give one session', async () => {
+  const { cloud, mailer, d1 } = slowSetup()
+  await signUp(cloud, mailer, 'race@example.com')
+  await cloud.requestMagicLink({ email: 'race@example.com' })
+  const token = /token=([0-9a-f]+)/.exec(mailer.sent.at(-1)?.text ?? '')?.[1] ?? ''
+  const before = d1.rows('sessions').length
+  const results = await Promise.allSettled([cloud.consumeMagicLink(token), cloud.consumeMagicLink(token)])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /already used/)
+  assert.equal(d1.rows('sessions').length, before + 1)
+})
+
+test('two overlapping polls of an approved device code hand the session to one of them', async () => {
+  const { cloud, mailer } = slowSetup()
+  const owner = await signUp(cloud, mailer, 'race@example.com')
+  const device = await cloud.startDevice()
+  await cloud.approveDevice(owner.token, device.userCode)
+  const polls = await Promise.all([cloud.pollDevice(device.deviceCode), cloud.pollDevice(device.deviceCode)])
+  assert.deepEqual(polls.map((poll) => poll.status).sort(), ['approved', 'pending'])
+  assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'pending')
+})
+
+test('two overlapping approvals of one device code approve it once', async () => {
+  const { cloud, mailer, d1 } = slowSetup()
+  const owner = await signUp(cloud, mailer, 'race@example.com')
+  const device = await cloud.startDevice()
+  const sessionsBefore = d1.rows('sessions').length
+  const results = await Promise.allSettled([cloud.approveDevice(owner.token, device.userCode), cloud.approveDevice(owner.token, device.userCode)])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  // Only the winning approval stores a session; the loser leaves none behind.
+  assert.equal(d1.rows('sessions').length, sessionsBefore + 1)
+  assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'approved')
+})
+
+test('two overlapping OAuth callbacks with one state call the provider once', async () => {
+  const exchanges = { count: 0 }
+  const { cloud } = slowSetup(exchanges)
+  const started = await cloud.startOAuth({ provider: 'google', legal })
+  const state = new URL(started.url).searchParams.get('state')
+  const results = await Promise.allSettled([cloud.finishOAuth({ provider: 'google', code: 'c', state }), cloud.finishOAuth({ provider: 'google', code: 'c', state })])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  assert.equal(exchanges.count, 1)
+})
+
+test('a tick on one service blocks a tick on another service over the same database, and frees it after', async () => {
+  const { store } = testStore(undefined, 15)
+  const first = new CloudService({ store, masterKey: 'k' })
+  const second = new CloudService({ store, masterKey: 'k' })
+  const [a, b] = await Promise.all([first.tick(), second.tick()])
+  assert.deepEqual([a.skipped, b.skipped].sort(), [false, true])
+  assert.deepEqual(await second.tick(), { skipped: false })
+  // A lease left by a run that died expires instead of blocking every later tick.
+  assert.equal(await store.locks.claim('tick', Date.now(), Date.now() + 60_000), true)
+  assert.deepEqual(await first.tick(), { skipped: true })
+  assert.equal(await store.locks.claim('tick', Date.now() + 61_000, Date.now() + 120_000), true)
+})
+
+test('releasing an expired lease does not free the run that reclaimed it', async () => {
+  const { store } = testStore()
+  assert.equal(await store.locks.claim('tick', 1_000, 61_000), true)
+  assert.equal(await store.locks.claim('tick', 2_000, 62_000), false)
+  // The first run outlived its lease; a second run took it over.
+  assert.equal(await store.locks.claim('tick', 61_000, 200_000), true)
+  await store.locks.release('tick', 61_000)
+  assert.equal(await store.locks.claim('tick', 61_000, 300_000), false)
+  await store.locks.release('tick', 200_000)
+  assert.equal(await store.locks.claim('tick', 61_000, 300_000), true)
 })

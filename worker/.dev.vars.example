@@ -1,0 +1,5 @@
+# Copy to .dev.vars for wrangler dev. Never commit .dev.vars.
+SIDEGLASS_CLOUD_MASTER_KEY=local-dev-only-master-key
+SIDEGLASS_CLOUD_ADMIN_TOKEN=local-admin
+SIDEGLASS_CLOUD_CRON_SECRET=local-cron
+SIDEGLASS_CLOUD_ORIGIN=http://localhost:8787

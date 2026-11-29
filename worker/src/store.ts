@@ -1,3 +1,6 @@
+import { and, asc, desc, eq, getTableColumns, gt, gte, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
+import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1'
+import type { SQLiteTable } from 'drizzle-orm/sqlite-core'
 import type {
   AlertChannel,
   AlertRule,
@@ -10,10 +13,8 @@ import type {
   CapacityChoice,
   ChangeEvent,
   DeviceGrant,
-  DigestMark,
   HeldAlert,
   HostBackoff,
-  HostHit,
   MagicLink,
   OAuthState,
   SdkRule,
@@ -27,113 +28,562 @@ import type {
   Workspace,
 } from './model'
 import type { PlanRecord } from './plans'
+import * as t from './schema'
 
-export interface StoreData {
-  users: User[]
-  workspaces: Workspace[]
-  sessions: Session[]
-  magic: MagicLink[]
-  devices: DeviceGrant[]
-  oauth: OAuthState[]
-  tokens: ApiToken[]
-  notices: BillingNotice[]
-  apps: TrackedApp[]
-  snapshots: Snapshot[]
-  changes: ChangeEvent[]
-  watches: Watch[]
-  runs: WatchRun[]
-  channels: AlertChannel[]
-  rules: AlertRule[]
-  alertSends: AlertSend[]
-  held: HeldAlert[]
-  analyses: Analysis[]
-  fingerprints: SdkRule[] | null
-  /** Plan records. Null means the shipped defaults. */
-  plans: PlanRecord[] | null
-  blocks: BlockHost[]
-  blockRequests: BlockRequest[]
-  choices: CapacityChoice[]
-  digests: DigestMark[]
-  hostHits: HostHit[]
-  hostBackoffs: HostBackoff[]
-  shares: ShareLink[]
+/**
+ * Every read and write CloudService makes. It is async because D1 is.
+ *
+ * Tenant rows (anything with a workspaceId) are only reached through a method that takes the
+ * workspace id, and the query filters on it, so one workspace cannot read or change another's
+ * rows even with a guessed id (X-01). The exceptions are named for what they are:
+ * - lookups by a secret (session, token, magic link, device code, OAuth state, share id), where
+ *   knowing the key is the authorisation;
+ * - billing webhooks matched by the provider's customer or subscription id;
+ * - the scheduled jobs (`due`, `all`), which walk every workspace and then call the scoped methods.
+ *
+ * Writes are whole-row upserts (`put`): read a row, change it, put it back.
+ */
+export interface Store {
+  users: {
+    byId(id: string): Promise<User | null>
+    byEmail(email: string): Promise<User | null>
+    /** Scheduled: accounts whose deletion date has passed. */
+    dueForDeletion(now: number): Promise<User[]>
+    put(user: User): Promise<void>
+    remove(id: string): Promise<void>
+  }
+  workspaces: {
+    byId(id: string): Promise<Workspace | null>
+    byOwner(userId: string): Promise<Workspace[]>
+    /** Billing webhooks: the provider's ids, when the notice has no workspace id. */
+    byCustomer(customerId: string): Promise<Workspace | null>
+    bySubscription(subscriptionId: string): Promise<Workspace | null>
+    /** Scheduled: every workspace. */
+    all(): Promise<Workspace[]>
+    put(workspace: Workspace): Promise<void>
+  }
+  sessions: {
+    byHash(tokenHash: string): Promise<Session | null>
+    put(session: Session): Promise<void>
+    removeForUser(userId: string): Promise<void>
+  }
+  magicLinks: {
+    put(link: MagicLink): Promise<void>
+    /** Marks an unused, unexpired link used in one statement. Null when it was already used, expired, or unknown, so only one caller wins. */
+    claim(tokenHash: string, now: number): Promise<MagicLink | null>
+    removeByHash(tokenHash: string): Promise<void>
+  }
+  devices: {
+    byHash(deviceHash: string): Promise<DeviceGrant | null>
+    pendingByCode(userCode: string): Promise<DeviceGrant | null>
+    put(grant: DeviceGrant): Promise<void>
+    /** Approves a grant only while it is still pending. False when another approval got there first. */
+    approve(grant: DeviceGrant): Promise<boolean>
+    /** Clears the sealed session only if it is still `sealed`. True for exactly one caller. */
+    takeSession(deviceHash: string, sealed: string): Promise<boolean>
+  }
+  oauthStates: {
+    put(state: OAuthState): Promise<void>
+    /** Deletes the state and returns it, in one statement, so a state is used once. */
+    take(provider: string, state: string): Promise<OAuthState | null>
+  }
+  /** Named leases across Worker invocations, such as the cron tick. */
+  locks: {
+    /** True when the lease was free or expired and is now held until `until`. */
+    claim(name: string, now: number, until: number): Promise<boolean>
+    /** Frees the lease only if it is still the one this caller wrote (same `until`), never a newer holder's. */
+    release(name: string, until: number): Promise<void>
+  }
+  tokens: {
+    /** The token itself is the credential. */
+    byHash(hash: string): Promise<ApiToken | null>
+    list(workspaceId: string): Promise<ApiToken[]>
+    get(workspaceId: string, id: string): Promise<ApiToken | null>
+    put(token: ApiToken): Promise<void>
+  }
+  notices: {
+    has(eventId: string): Promise<boolean>
+    list(workspaceId: string): Promise<BillingNotice[]>
+    add(notice: BillingNotice): Promise<void>
+  }
+  choices: {
+    get(workspaceId: string): Promise<CapacityChoice | null>
+    put(choice: CapacityChoice): Promise<void>
+  }
+  apps: {
+    list(workspaceId: string): Promise<TrackedApp[]>
+    get(workspaceId: string, id: string): Promise<TrackedApp | null>
+    byPackage(workspaceId: string, packageName: string): Promise<TrackedApp | null>
+    /** Scheduled: every tracked app, for the listing fetch. */
+    all(): Promise<TrackedApp[]>
+    put(app: TrackedApp): Promise<void>
+  }
+  snapshots: {
+    /** Oldest first. */
+    list(workspaceId: string, appId?: string): Promise<Snapshot[]>
+    latest(workspaceId: string, appId: string): Promise<Snapshot | null>
+    add(snapshot: Snapshot): Promise<void>
+  }
+  changes: {
+    /** Oldest first. `since` is exclusive, `from` and `to` inclusive. */
+    list(workspaceId: string, filter?: { subject?: 'app' | 'watch'; subjectId?: string; since?: number; from?: number; to?: number }): Promise<ChangeEvent[]>
+    add(change: ChangeEvent): Promise<void>
+  }
+  analyses: {
+    /** Oldest first. */
+    list(workspaceId: string): Promise<Analysis[]>
+    latest(workspaceId: string, packageName: string): Promise<Analysis | null>
+    add(analysis: Analysis): Promise<void>
+  }
+  watches: {
+    /** Oldest first. */
+    list(workspaceId: string): Promise<Watch[]>
+    get(workspaceId: string, id: string): Promise<Watch | null>
+    /** Scheduled: unpaused watches whose next run is due, oldest first. */
+    due(now: number, limit: number): Promise<Watch[]>
+    put(watch: Watch): Promise<void>
+    remove(workspaceId: string, id: string): Promise<boolean>
+  }
+  runs: {
+    /** Oldest first. With a watch id, only that watch. `from` is inclusive. */
+    list(workspaceId: string, filter?: { watchId?: string; from?: number }): Promise<WatchRun[]>
+    latest(workspaceId: string, watchId: string): Promise<WatchRun | null>
+    add(run: WatchRun): Promise<void>
+    /** Deletes runs older than `before`. */
+    prune(workspaceId: string, before: number): Promise<void>
+  }
+  hosts: {
+    backoff(host: string): Promise<HostBackoff | null>
+    putBackoff(backoff: HostBackoff): Promise<void>
+    /** Calls to the host at or after `since`. */
+    hits(host: string, since: number): Promise<number>
+    hit(host: string, at: number): Promise<void>
+    pruneHits(before: number): Promise<void>
+  }
+  channels: {
+    /** Oldest first. */
+    list(workspaceId: string): Promise<AlertChannel[]>
+    get(workspaceId: string, id: string): Promise<AlertChannel | null>
+    put(channel: AlertChannel): Promise<void>
+    remove(workspaceId: string, id: string): Promise<boolean>
+  }
+  rules: {
+    list(workspaceId: string): Promise<AlertRule[]>
+    /** One rule per subject: replaces the rule for the same watch or app. */
+    put(rule: AlertRule): Promise<void>
+  }
+  alertSends: {
+    /** Sends about one watch or app (subjectId, else watchId) after `since`. */
+    countForSubject(workspaceId: string, key: string, since: number): Promise<number>
+    countForChannel(workspaceId: string, channelId: string, since: number): Promise<number>
+    add(send: AlertSend): Promise<void>
+  }
+  held: {
+    add(alert: HeldAlert): Promise<void>
+    /** Scheduled: removes and returns every held alert whose quiet hours are over. */
+    takeReady(now: number): Promise<HeldAlert[]>
+  }
+  digests: {
+    has(workspaceId: string, week: string): Promise<boolean>
+    add(workspaceId: string, week: string): Promise<void>
+  }
+  shares: {
+    /** Public link: the id is the secret. */
+    byId(id: string): Promise<ShareLink | null>
+    add(share: ShareLink): Promise<void>
+  }
+  /** Operator data: plans, fingerprints, the block list. Not owned by a workspace. */
+  settings: {
+    plans(): Promise<PlanRecord[] | null>
+    setPlans(plans: PlanRecord[]): Promise<void>
+    fingerprints(): Promise<SdkRule[] | null>
+    setFingerprints(rules: SdkRule[]): Promise<void>
+  }
+  blocks: {
+    list(): Promise<BlockHost[]>
+    put(block: BlockHost): Promise<void>
+  }
+  blockRequests: {
+    list(): Promise<BlockRequest[]>
+    countByEmail(email: string): Promise<number>
+    add(request: BlockRequest): Promise<void>
+  }
+  /** Deletes the workspace and every row it owns. */
+  eraseWorkspace(workspaceId: string): Promise<void>
 }
 
-const KEYS = [
-  'users',
-  'workspaces',
-  'sessions',
-  'magic',
-  'devices',
-  'oauth',
-  'tokens',
-  'notices',
-  'apps',
-  'snapshots',
-  'changes',
-  'watches',
-  'runs',
-  'channels',
-  'rules',
-  'alertSends',
-  'held',
-  'analyses',
-  'blocks',
-  'blockRequests',
-  'choices',
-  'digests',
-  'hostHits',
-  'hostBackoffs',
-  'shares',
-] as const
+/** The D1 binding, as far as Drizzle uses it. Typed here so the app's Node typecheck does not need workers-types. */
+export interface D1Database {
+  prepare(query: string): unknown
+  batch(statements: unknown[]): Promise<unknown[]>
+}
 
-/** In-memory store. `toJSON` round-trips through SQLite in the cloud server. */
-export class MemoryStore {
-  users: User[] = []
-  workspaces: Workspace[] = []
-  sessions: Session[] = []
-  magic: MagicLink[] = []
-  devices: DeviceGrant[] = []
-  oauth: OAuthState[] = []
-  tokens: ApiToken[] = []
-  notices: BillingNotice[] = []
-  apps: TrackedApp[] = []
-  snapshots: Snapshot[] = []
-  changes: ChangeEvent[] = []
-  watches: Watch[] = []
-  runs: WatchRun[] = []
-  channels: AlertChannel[] = []
-  rules: AlertRule[] = []
-  alertSends: AlertSend[] = []
-  held: HeldAlert[] = []
-  analyses: Analysis[] = []
-  fingerprints: SdkRule[] | null = null
-  plans: PlanRecord[] | null = null
-  blocks: BlockHost[] = []
-  blockRequests: BlockRequest[] = []
-  choices: CapacityChoice[] = []
-  digests: DigestMark[] = []
-  hostHits: HostHit[] = []
-  hostBackoffs: HostBackoff[] = []
-  shares: ShareLink[] = []
+type Db = DrizzleD1Database<typeof t>
+type UserRow = typeof t.users.$inferSelect
 
-  toJSON(): StoreData {
-    const data = {} as StoreData
-    for (const key of KEYS) data[key] = this[key] as never
-    data.fingerprints = this.fingerprints
-    data.plans = this.plans
-    return JSON.parse(JSON.stringify(data)) as StoreData
+function toUser(row: UserRow): User {
+  const user: User = {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    createdAt: row.createdAt,
+    legal: row.legal,
+    deletion: row.deletionDueAt !== null ? { requestedAt: row.deletionRequestedAt ?? row.deletionDueAt, dueAt: row.deletionDueAt } : null,
+  }
+  if (row.legalHistory) user.legalHistory = row.legalHistory
+  return user
+}
+
+function fromUser(user: User): UserRow {
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    createdAt: user.createdAt,
+    legal: user.legal,
+    legalHistory: user.legalHistory ?? null,
+    deletionRequestedAt: user.deletion?.requestedAt ?? null,
+    deletionDueAt: user.deletion?.dueAt ?? null,
+  }
+}
+
+/** Drop fields the table does not have, and turn undefined into null, so a put writes exactly the columns. */
+function rowFor<T extends SQLiteTable>(table: T, value: object): T['$inferInsert'] {
+  const row: Record<string, unknown> = {}
+  for (const key of Object.keys(getTableColumns(table))) row[key] = (value as Record<string, unknown>)[key] ?? null
+  return row as T['$inferInsert']
+}
+
+function first<T>(rows: T[]): T | null {
+  return rows[0] ?? null
+}
+
+export function d1Store(binding: D1Database): Store {
+  const db: Db = drizzle(binding as never, { schema: t })
+
+  /** Insert, or replace every column of the row with the same key. The update keeps the row in its workspace. */
+  async function upsert<T extends SQLiteTable>(table: T, value: object, target: SQL | unknown, scope?: SQL): Promise<void> {
+    const row = rowFor(table, value)
+    await db
+      .insert(table)
+      .values(row)
+      .onConflictDoUpdate({ target: target as never, set: row as never, ...(scope ? { setWhere: scope } : {}) })
   }
 
-  static fromJSON(raw: Partial<StoreData> | null | undefined): MemoryStore {
-    const store = new MemoryStore()
-    if (!raw) return store
-    for (const key of KEYS) {
-      const value = raw[key]
-      if (Array.isArray(value)) (store[key] as unknown[]) = value
-    }
-    store.fingerprints = Array.isArray(raw.fingerprints) ? raw.fingerprints : null
-    store.plans = Array.isArray(raw.plans) ? raw.plans : null
-    return store
+  return {
+    users: {
+      byId: async (id) => {
+        const row = first(await db.select().from(t.users).where(eq(t.users.id, id)))
+        return row ? toUser(row) : null
+      },
+      byEmail: async (email) => {
+        const row = first(await db.select().from(t.users).where(eq(t.users.email, email)))
+        return row ? toUser(row) : null
+      },
+      dueForDeletion: async (now) => (await db.select().from(t.users).where(lte(t.users.deletionDueAt, now))).map(toUser),
+      put: (user) => upsert(t.users, fromUser(user), t.users.id),
+      remove: async (id) => {
+        await db.delete(t.users).where(eq(t.users.id, id))
+      },
+    },
+
+    workspaces: {
+      byId: async (id) => first(await db.select().from(t.workspaces).where(eq(t.workspaces.id, id))),
+      byOwner: (userId) => db.select().from(t.workspaces).where(eq(t.workspaces.ownerId, userId)).orderBy(asc(t.workspaces.createdAt)),
+      byCustomer: async (customerId) => first(await db.select().from(t.workspaces).where(eq(t.workspaces.customerId, customerId)).limit(1)),
+      bySubscription: async (subscriptionId) => first(await db.select().from(t.workspaces).where(eq(t.workspaces.subscriptionId, subscriptionId)).limit(1)),
+      all: () => db.select().from(t.workspaces).orderBy(asc(t.workspaces.createdAt)),
+      put: (workspace) => upsert(t.workspaces, workspace, t.workspaces.id),
+    },
+
+    sessions: {
+      byHash: async (tokenHash) => first(await db.select().from(t.sessions).where(eq(t.sessions.tokenHash, tokenHash))),
+      put: (session) => upsert(t.sessions, session, t.sessions.id),
+      removeForUser: async (userId) => {
+        await db.delete(t.sessions).where(eq(t.sessions.userId, userId))
+      },
+    },
+
+    magicLinks: {
+      claim: async (tokenHash, now) =>
+        first(
+          await db
+            .update(t.magicLinks)
+            .set({ usedAt: now })
+            .where(and(eq(t.magicLinks.tokenHash, tokenHash), isNull(t.magicLinks.usedAt), gt(t.magicLinks.expiresAt, now)))
+            .returning(),
+        ),
+      put: (link) => upsert(t.magicLinks, link, t.magicLinks.id),
+      removeByHash: async (tokenHash) => {
+        await db.delete(t.magicLinks).where(eq(t.magicLinks.tokenHash, tokenHash))
+      },
+    },
+
+    devices: {
+      byHash: async (deviceHash) => first(await db.select().from(t.deviceGrants).where(eq(t.deviceGrants.deviceHash, deviceHash))),
+      pendingByCode: async (userCode) =>
+        first(await db.select().from(t.deviceGrants).where(and(eq(t.deviceGrants.userCode, userCode), eq(t.deviceGrants.status, 'pending'))).orderBy(asc(t.deviceGrants.createdAt)).limit(1)),
+      put: (grant) => upsert(t.deviceGrants, grant, t.deviceGrants.id),
+      approve: async (grant) => {
+        const { id, status, userId, workspaceId, sessionToken } = grant
+        const done = await db
+          .update(t.deviceGrants)
+          .set({ status, userId, workspaceId, sessionToken })
+          .where(and(eq(t.deviceGrants.id, id), eq(t.deviceGrants.status, 'pending')))
+          .returning({ id: t.deviceGrants.id })
+        return done.length > 0
+      },
+      takeSession: async (deviceHash, sealed) => {
+        const done = await db
+          .update(t.deviceGrants)
+          .set({ sessionToken: null })
+          .where(and(eq(t.deviceGrants.deviceHash, deviceHash), eq(t.deviceGrants.sessionToken, sealed)))
+          .returning({ id: t.deviceGrants.id })
+        return done.length > 0
+      },
+    },
+
+    oauthStates: {
+      put: (state) => upsert(t.oauthStates, state, t.oauthStates.id),
+      take: async (provider, state) =>
+        first(await db.delete(t.oauthStates).where(and(eq(t.oauthStates.provider, provider as OAuthState['provider']), eq(t.oauthStates.state, state))).returning()),
+    },
+
+    locks: {
+      claim: async (name, now, until) => {
+        const held = await db
+          .insert(t.locks)
+          .values({ name, until })
+          .onConflictDoUpdate({ target: t.locks.name, set: { until }, setWhere: lte(t.locks.until, now) })
+          .returning({ name: t.locks.name })
+        return held.length > 0
+      },
+      release: async (name, until) => {
+        await db.delete(t.locks).where(and(eq(t.locks.name, name), eq(t.locks.until, until)))
+      },
+    },
+
+    tokens: {
+      byHash: async (hash) => first(await db.select().from(t.apiTokens).where(eq(t.apiTokens.hash, hash))),
+      list: (workspaceId) => db.select().from(t.apiTokens).where(eq(t.apiTokens.workspaceId, workspaceId)).orderBy(asc(t.apiTokens.createdAt), asc(sql`rowid`)),
+      get: async (workspaceId, id) => first(await db.select().from(t.apiTokens).where(and(eq(t.apiTokens.workspaceId, workspaceId), eq(t.apiTokens.id, id)))),
+      put: (token) => upsert(t.apiTokens, token, t.apiTokens.id, eq(t.apiTokens.workspaceId, token.workspaceId)),
+    },
+
+    notices: {
+      has: async (eventId) => (await db.select({ id: t.billingNotices.eventId }).from(t.billingNotices).where(eq(t.billingNotices.eventId, eventId))).length > 0,
+      list: (workspaceId) => db.select().from(t.billingNotices).where(eq(t.billingNotices.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      add: async (notice) => {
+        await db.insert(t.billingNotices).values(rowFor(t.billingNotices, notice)).onConflictDoNothing()
+      },
+    },
+
+    choices: {
+      get: async (workspaceId) => first(await db.select().from(t.capacityChoices).where(eq(t.capacityChoices.workspaceId, workspaceId))),
+      put: (choice) => upsert(t.capacityChoices, choice, t.capacityChoices.workspaceId),
+    },
+
+    apps: {
+      list: (workspaceId) => db.select().from(t.trackedApps).where(eq(t.trackedApps.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      get: async (workspaceId, id) => first(await db.select().from(t.trackedApps).where(and(eq(t.trackedApps.workspaceId, workspaceId), eq(t.trackedApps.id, id)))),
+      byPackage: async (workspaceId, packageName) => first(await db.select().from(t.trackedApps).where(and(eq(t.trackedApps.workspaceId, workspaceId), eq(t.trackedApps.packageName, packageName)))),
+      all: () => db.select().from(t.trackedApps).orderBy(asc(sql`rowid`)),
+      put: (app) => upsert(t.trackedApps, app, t.trackedApps.id, eq(t.trackedApps.workspaceId, app.workspaceId)),
+    },
+
+    snapshots: {
+      list: (workspaceId, appId) =>
+        db
+          .select()
+          .from(t.snapshots)
+          .where(and(eq(t.snapshots.workspaceId, workspaceId), appId ? eq(t.snapshots.appId, appId) : undefined))
+          .orderBy(asc(sql`rowid`)),
+      latest: async (workspaceId, appId) =>
+        first(await db.select().from(t.snapshots).where(and(eq(t.snapshots.workspaceId, workspaceId), eq(t.snapshots.appId, appId))).orderBy(desc(t.snapshots.fetchedAt), desc(sql`rowid`)).limit(1)),
+      add: async (snapshot) => {
+        await db.insert(t.snapshots).values(rowFor(t.snapshots, snapshot))
+      },
+    },
+
+    changes: {
+      list: (workspaceId, filter = {}) =>
+        db
+          .select()
+          .from(t.changeEvents)
+          .where(
+            and(
+              eq(t.changeEvents.workspaceId, workspaceId),
+              filter.subject ? eq(t.changeEvents.subject, filter.subject) : undefined,
+              filter.subjectId !== undefined ? eq(t.changeEvents.subjectId, filter.subjectId) : undefined,
+              filter.since !== undefined ? gt(t.changeEvents.at, filter.since) : undefined,
+              filter.from !== undefined ? gte(t.changeEvents.at, filter.from) : undefined,
+              filter.to !== undefined ? lte(t.changeEvents.at, filter.to) : undefined,
+            ),
+          )
+          .orderBy(asc(sql`rowid`)),
+      add: async (change) => {
+        await db.insert(t.changeEvents).values(rowFor(t.changeEvents, change))
+      },
+    },
+
+    analyses: {
+      list: (workspaceId) => db.select().from(t.analyses).where(eq(t.analyses.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      latest: async (workspaceId, packageName) =>
+        first(await db.select().from(t.analyses).where(and(eq(t.analyses.workspaceId, workspaceId), eq(t.analyses.packageName, packageName))).orderBy(desc(t.analyses.at), desc(sql`rowid`)).limit(1)),
+      add: async (analysis) => {
+        await db.insert(t.analyses).values(rowFor(t.analyses, analysis))
+      },
+    },
+
+    watches: {
+      list: (workspaceId) => db.select().from(t.watches).where(eq(t.watches.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      get: async (workspaceId, id) => first(await db.select().from(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))),
+      due: (now, limit) => db.select().from(t.watches).where(and(eq(t.watches.paused, false), lte(t.watches.nextRunAt, now))).orderBy(asc(sql`rowid`)).limit(limit),
+      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId)),
+      remove: async (workspaceId, id) => {
+        const gone = await db.delete(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id))).returning({ id: t.watches.id })
+        return gone.length > 0
+      },
+    },
+
+    runs: {
+      list: (workspaceId, filter = {}) =>
+        db
+          .select()
+          .from(t.watchRuns)
+          .where(
+            and(
+              eq(t.watchRuns.workspaceId, workspaceId),
+              filter.watchId !== undefined ? eq(t.watchRuns.watchId, filter.watchId) : undefined,
+              filter.from !== undefined ? gte(t.watchRuns.at, filter.from) : undefined,
+            ),
+          )
+          .orderBy(asc(sql`rowid`)),
+      latest: async (workspaceId, watchId) =>
+        first(await db.select().from(t.watchRuns).where(and(eq(t.watchRuns.workspaceId, workspaceId), eq(t.watchRuns.watchId, watchId))).orderBy(desc(t.watchRuns.at), asc(sql`rowid`)).limit(1)),
+      add: async (run) => {
+        await db.insert(t.watchRuns).values(rowFor(t.watchRuns, run))
+      },
+      prune: async (workspaceId, before) => {
+        await db.delete(t.watchRuns).where(and(eq(t.watchRuns.workspaceId, workspaceId), lt(t.watchRuns.at, before)))
+      },
+    },
+
+    hosts: {
+      backoff: async (host) => first(await db.select().from(t.hostBackoffs).where(eq(t.hostBackoffs.host, host))),
+      putBackoff: (backoff) => upsert(t.hostBackoffs, backoff, t.hostBackoffs.host),
+      hits: async (host, since) => {
+        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.hostHits).where(and(eq(t.hostHits.host, host), gte(t.hostHits.at, since)))
+        return Number(row?.n ?? 0)
+      },
+      hit: async (host, at) => {
+        await db.insert(t.hostHits).values({ host, at })
+      },
+      pruneHits: async (before) => {
+        await db.delete(t.hostHits).where(lt(t.hostHits.at, before))
+      },
+    },
+
+    channels: {
+      list: (workspaceId) => db.select().from(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      get: async (workspaceId, id) => first(await db.select().from(t.alertChannels).where(and(eq(t.alertChannels.workspaceId, workspaceId), eq(t.alertChannels.id, id)))),
+      put: (channel) => upsert(t.alertChannels, channel, t.alertChannels.id, eq(t.alertChannels.workspaceId, channel.workspaceId)),
+      remove: async (workspaceId, id) => {
+        const gone = await db.delete(t.alertChannels).where(and(eq(t.alertChannels.workspaceId, workspaceId), eq(t.alertChannels.id, id))).returning({ id: t.alertChannels.id })
+        return gone.length > 0
+      },
+    },
+
+    rules: {
+      list: (workspaceId) => db.select().from(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      put: async (rule) => {
+        await db.batch([
+          db.delete(t.alertRules).where(and(eq(t.alertRules.workspaceId, rule.workspaceId), eq(t.alertRules.subject, rule.subject), eq(t.alertRules.subjectId, rule.subjectId))),
+          db.insert(t.alertRules).values(rowFor(t.alertRules, rule)),
+        ])
+      },
+    },
+
+    alertSends: {
+      countForSubject: async (workspaceId, key, since) => {
+        const subject = or(eq(t.alertSends.subjectId, key), and(sql`${t.alertSends.subjectId} is null`, eq(t.alertSends.watchId, key)))
+        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.alertSends).where(and(eq(t.alertSends.workspaceId, workspaceId), subject, gt(t.alertSends.at, since)))
+        return Number(row?.n ?? 0)
+      },
+      countForChannel: async (workspaceId, channelId, since) => {
+        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.alertSends).where(and(eq(t.alertSends.workspaceId, workspaceId), eq(t.alertSends.channelId, channelId), gt(t.alertSends.at, since)))
+        return Number(row?.n ?? 0)
+      },
+      add: async (send) => {
+        await db.insert(t.alertSends).values(rowFor(t.alertSends, send))
+      },
+    },
+
+    held: {
+      add: async (alert) => {
+        await db.insert(t.heldAlerts).values(rowFor(t.heldAlerts, alert))
+      },
+      takeReady: async (now) => db.delete(t.heldAlerts).where(lte(t.heldAlerts.notBefore, now)).returning(),
+    },
+
+    digests: {
+      has: async (workspaceId, week) =>
+        (await db.select({ week: t.digestMarks.week }).from(t.digestMarks).where(and(eq(t.digestMarks.workspaceId, workspaceId), eq(t.digestMarks.week, week)))).length > 0,
+      add: async (workspaceId, week) => {
+        await db.insert(t.digestMarks).values({ workspaceId, week }).onConflictDoNothing()
+      },
+    },
+
+    shares: {
+      byId: async (id) => first(await db.select().from(t.shareLinks).where(eq(t.shareLinks.id, id))),
+      add: async (share) => {
+        await db.insert(t.shareLinks).values(rowFor(t.shareLinks, share))
+      },
+    },
+
+    settings: {
+      plans: async () => ((first(await db.select().from(t.settings).where(eq(t.settings.key, 'plans')))?.value as PlanRecord[] | undefined) ?? null),
+      setPlans: (plans) => upsert(t.settings, { key: 'plans', value: plans }, t.settings.key),
+      fingerprints: async () => ((first(await db.select().from(t.settings).where(eq(t.settings.key, 'fingerprints')))?.value as SdkRule[] | undefined) ?? null),
+      setFingerprints: (rules) => upsert(t.settings, { key: 'fingerprints', value: rules }, t.settings.key),
+    },
+
+    blocks: {
+      list: () => db.select().from(t.blockHosts).orderBy(asc(t.blockHosts.at)),
+      put: (block) => upsert(t.blockHosts, block, t.blockHosts.host),
+    },
+
+    blockRequests: {
+      list: () => db.select().from(t.blockRequests).orderBy(asc(sql`rowid`)),
+      countByEmail: async (email) => {
+        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.blockRequests).where(eq(t.blockRequests.email, email))
+        return Number(row?.n ?? 0)
+      },
+      add: async (request) => {
+        await db.insert(t.blockRequests).values(rowFor(t.blockRequests, request))
+      },
+    },
+
+    eraseWorkspace: async (workspaceId) => {
+      await db.batch([
+        db.delete(t.apiTokens).where(eq(t.apiTokens.workspaceId, workspaceId)),
+        db.delete(t.billingNotices).where(eq(t.billingNotices.workspaceId, workspaceId)),
+        db.delete(t.capacityChoices).where(eq(t.capacityChoices.workspaceId, workspaceId)),
+        db.delete(t.trackedApps).where(eq(t.trackedApps.workspaceId, workspaceId)),
+        db.delete(t.snapshots).where(eq(t.snapshots.workspaceId, workspaceId)),
+        db.delete(t.changeEvents).where(eq(t.changeEvents.workspaceId, workspaceId)),
+        db.delete(t.analyses).where(eq(t.analyses.workspaceId, workspaceId)),
+        db.delete(t.watches).where(eq(t.watches.workspaceId, workspaceId)),
+        db.delete(t.watchRuns).where(eq(t.watchRuns.workspaceId, workspaceId)),
+        db.delete(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)),
+        db.delete(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)),
+        db.delete(t.alertSends).where(eq(t.alertSends.workspaceId, workspaceId)),
+        db.delete(t.heldAlerts).where(eq(t.heldAlerts.workspaceId, workspaceId)),
+        db.delete(t.digestMarks).where(eq(t.digestMarks.workspaceId, workspaceId)),
+        db.delete(t.shareLinks).where(eq(t.shareLinks.workspaceId, workspaceId)),
+        db.delete(t.sessions).where(eq(t.sessions.workspaceId, workspaceId)),
+        db.delete(t.workspaces).where(eq(t.workspaces.id, workspaceId)),
+      ])
+    },
   }
 }

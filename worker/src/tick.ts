@@ -1,2 +1,2 @@
-/** How often the cloud process runs due watches, listing fetches, and suspension checks. Under a minute, so a suspension stops work within a minute. */
-export const TICK_MS = 30_000
+/** How often the Cron Trigger runs due watches, listing fetches, and suspension checks (`* * * * *` in wrangler.jsonc). A suspension stops work within a minute. */
+export const TICK_MS = 60_000

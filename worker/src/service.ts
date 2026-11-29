@@ -1,5 +1,5 @@
 import { packageFromPlayLink } from '../../src/main/store/package-name'
-import { foldBilling, type BillingProvider } from './billing'
+import { foldBilling, type BillingProvider, type BillingView } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
@@ -11,13 +11,13 @@ import type {
   AlertChannel,
   AlertRule,
   Analysis,
-  BillingNotice,
   ChangeEvent,
   JsonChange,
   Listing,
   RunDiff,
   SdkRule,
   StoredHeader,
+  TrackedApp,
   User,
   Watch,
   Workspace,
@@ -25,7 +25,7 @@ import type {
 import type { OAuthProvider } from './oauth'
 import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
-import { MemoryStore } from './store'
+import type { Store } from './store'
 
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 30 * 86_400
@@ -36,6 +36,8 @@ const LINK_MS = 15 * 60_000
 /** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
 const WEB_LINK_MS = 2 * 60_000
 const DELETION_MS = 30 * 86_400_000
+/** Longest a tick may hold the lease before another run may start. A Worker cron run has at most 15 minutes. */
+const TICK_LEASE_MS = 15 * 60_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const SENSITIVE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key)$/i
@@ -82,12 +84,13 @@ export interface Principal {
 }
 
 export interface CloudDeps {
-  store?: MemoryStore
+  store: Store
+  /** Wraps each workspace's data key. The Worker secret SIDEGLASS_CLOUD_MASTER_KEY. */
+  masterKey: string
   mailer?: Mailer
   oauth?: Partial<Record<'google' | 'github', OAuthProvider>>
   billing?: BillingProvider
   clock?: Clock
-  masterKey?: string
   adminToken?: string
   cronSecret?: string
   origin?: string
@@ -104,7 +107,7 @@ export interface CloudDeps {
 }
 
 export class CloudService {
-  readonly store: MemoryStore
+  readonly store: Store
   readonly mailer: Mailer | null
   readonly oauth: Partial<Record<'google' | 'github', OAuthProvider>>
   readonly billing: BillingProvider | null
@@ -118,40 +121,44 @@ export class CloudService {
   resolve: Resolver
   digest: DigestWriter | null
   private ticking: Promise<void> | null = null
+  /** Plan records read once per service. The Worker makes a service per request, so an admin change applies to the next one. */
+  private planCache: PlanRecord[] | null = null
   hostRpm: number
   readonly enforcePlans: boolean
 
-  constructor(deps: CloudDeps = {}) {
-    this.store = deps.store ?? new MemoryStore()
+  constructor(deps: CloudDeps) {
+    if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
+    this.store = deps.store
     this.mailer = deps.mailer ?? null
     this.oauth = deps.oauth ?? {}
     this.billing = deps.billing ?? null
     this.clock = deps.clock ?? { now: () => Date.now() }
-    this.masterKey = deps.masterKey ?? 'sideglass-cloud-dev-master'
+    this.masterKey = deps.masterKey
     this.adminToken = deps.adminToken ?? ''
     this.cronSecret = deps.cronSecret ?? ''
     this.origin = (deps.origin ?? 'http://localhost:8787').replace(/\/+$/, '')
-    this.fetch = deps.fetch ?? fetch
+    this.fetch = deps.fetch ?? ((input, init) => fetch(input, init))
     this.outboundFetch = deps.outboundFetch ?? deps.fetch ?? publicFetch
     this.resolve = deps.resolve ?? dnsResolve
     this.digest = deps.digest ?? null
     this.hostRpm = deps.hostRpm ?? 30
-    this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits()
+    this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits(typeof process === 'undefined' ? {} : process.env)
   }
 
-  /** Plan records as stored now. Read on every call, so an admin change applies to the next request. */
-  private plans(): PlanRecord[] {
-    return this.store.plans ?? DEFAULT_PLANS
+  /** Plan records as stored now. */
+  private async plans(): Promise<PlanRecord[]> {
+    if (!this.planCache) this.planCache = (await this.store.settings.plans()) ?? DEFAULT_PLANS
+    return this.planCache
   }
 
-  private planRecord(plan: PlanId): PlanRecord {
-    const plans = this.plans()
+  private async planRecord(plan: PlanId): Promise<PlanRecord> {
+    const plans = await this.plans()
     return plans.find((item) => item.id === plan) ?? DEFAULT_PLANS.find((item) => item.id === plan)!
   }
 
   /** The limits a workspace is actually held to. With billing off, that is every feature. */
-  private limitsOf(plan: PlanId): PlanLimits {
-    return limitsFrom(this.planRecord(this.enforcePlans ? plan : 'team'))
+  private async limitsOf(plan: PlanId): Promise<PlanLimits> {
+    return limitsFrom(await this.planRecord(this.enforcePlans ? plan : 'team'))
   }
 
   private now(): number {
@@ -164,16 +171,17 @@ export class CloudService {
     const email = emailOf(input.email)
     const mailer = this.mailer
     if (!mailer) throw new CloudError(503, 'mail', 'Email sign-in is not set up on this server. Sign in with Google or GitHub.')
-    const existing = this.store.users.find((user) => user.email === email)
+    const existing = await this.store.users.byEmail(email)
     const legal = legalMatches(input.legal)
     if (!existing && input.legal && !legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
     if (!existing && !legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
     const token = randomToken(32)
     const now = this.now()
-    this.store.magic.push({
+    const hash = await sha256(token)
+    await this.store.magicLinks.put({
       id: randomId('ml'),
       email,
-      tokenHash: await sha256(token),
+      tokenHash: hash,
       legal: existing ? null : legal ? { ...legal, acceptedAt: now } : null,
       next: safeNext(input.next),
       createdAt: now,
@@ -188,8 +196,7 @@ export class CloudService {
         text: `Open this link to ${existing ? 'sign in' : 'create your account'}. It expires in 15 minutes.\n\n${url}\n`,
       })
     } catch (error) {
-      const hash = await sha256(token)
-      this.store.magic = this.store.magic.filter((item) => item.tokenHash !== hash)
+      await this.store.magicLinks.removeByHash(hash)
       console.error(`magic link mail failed: ${(error as Error).message}`)
       throw new CloudError(502, 'mail', 'The sign-in email could not be sent. Try again in a minute.')
     }
@@ -197,16 +204,15 @@ export class CloudService {
   }
 
   async consumeMagicLink(token: string): Promise<{ token: string; email: string; workspaceId: string; next: string }> {
-    const hash = await sha256(token)
-    const link = this.store.magic.find((item) => item.tokenHash === hash)
-    if (!link || link.usedAt || link.expiresAt <= this.now()) throw new CloudError(400, 'link', 'This sign-in link has expired or was already used.')
-    link.usedAt = this.now()
-    let user = this.store.users.find((item) => item.email === link.email)
+    // Claimed in one statement, so two requests with the same link cannot both get a session.
+    const link = await this.store.magicLinks.claim(await sha256(token), this.now())
+    if (!link) throw new CloudError(400, 'link', 'This sign-in link has expired or was already used.')
+    let user = await this.store.users.byEmail(link.email)
     if (!user) {
       if (!link.legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
       user = await this.createAccount(link.email, null, link.legal)
     }
-    const workspace = this.workspaceOfUser(user)
+    const workspace = await this.workspaceOfUser(user)
     const session = await this.issueSession(user, workspace)
     return { token: session, email: user.email, workspaceId: workspace.id, next: link.next }
   }
@@ -218,7 +224,7 @@ export class CloudService {
     const legal = legalMatches(input.legal)
     if (input.legal && !legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
     const state = randomToken(16)
-    this.store.oauth.push({
+    await this.store.oauthStates.put({
       id: randomId('oa'),
       provider,
       state,
@@ -233,18 +239,18 @@ export class CloudService {
   async finishOAuth(input: { provider?: unknown; code?: unknown; state?: unknown }): Promise<{ token: string; email: string; workspaceId: string; next: string }> {
     const provider = input.provider === 'google' || input.provider === 'github' ? input.provider : null
     const oauth = provider ? this.oauth[provider] : undefined
-    const state = this.store.oauth.find((item) => item.provider === provider && item.state === input.state)
+    // Taken (deleted) in one statement, so a state is used once even when callbacks overlap.
+    const state = provider && typeof input.state === 'string' ? await this.store.oauthStates.take(provider, input.state) : null
     if (!provider || !oauth || !state || state.expiresAt <= this.now()) throw new CloudError(400, 'oauth', 'This sign-in has expired. Start again.')
-    this.store.oauth = this.store.oauth.filter((item) => item !== state)
     if (typeof input.code !== 'string' || !input.code) throw new CloudError(400, 'oauth', 'The sign-in provider did not return a code.')
     const identity = await oauth.exchange(input.code, `${this.origin}/auth/${provider}/callback`)
     const email = identity.email.trim().toLowerCase()
-    let user = this.store.users.find((item) => item.email === email)
+    let user = await this.store.users.byEmail(email)
     if (!user) {
       if (!state.legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
       user = await this.createAccount(email, identity.name, state.legal)
     }
-    const workspace = this.workspaceOfUser(user)
+    const workspace = await this.workspaceOfUser(user)
     return { token: await this.issueSession(user, workspace), email, workspaceId: workspace.id, next: state.next }
   }
 
@@ -252,7 +258,7 @@ export class CloudService {
     const deviceCode = randomToken(32)
     const code = userCode()
     const now = this.now()
-    this.store.devices.push({
+    await this.store.devices.put({
       id: randomId('dv'),
       userCode: code,
       deviceHash: await sha256(deviceCode),
@@ -275,13 +281,14 @@ export class CloudService {
 
   async pollDevice(deviceCode: string): Promise<{ status: 'pending' } | { status: 'approved'; accessToken: string; workspaceId: string; email: string }> {
     const hash = await sha256(deviceCode)
-    const grant = this.store.devices.find((item) => item.deviceHash === hash)
+    const grant = await this.store.devices.byHash(hash)
     if (!grant || grant.expiresAt <= this.now()) throw new CloudError(400, 'device', 'This code has expired. Start sign-in again.')
     if (grant.status !== 'approved' || !grant.sessionToken || !grant.userId) return { status: 'pending' }
     const sealed = grant.sessionToken
-    grant.sessionToken = null
-    const user = this.store.users.find((item) => item.id === grant.userId)
-    const workspace = this.store.workspaces.find((item) => item.id === grant.workspaceId)
+    // Only the poll that clears the sealed session gets it; an overlapping poll sees pending.
+    if (!(await this.store.devices.takeSession(hash, sealed))) return { status: 'pending' }
+    const user = await this.store.users.byId(grant.userId)
+    const workspace = grant.workspaceId ? await this.store.workspaces.byId(grant.workspaceId) : null
     if (!user || !workspace) throw new CloudError(400, 'device', 'This code has expired. Start sign-in again.')
     const token = await decryptText(this.masterKey, workspace.wrappedKey, sealed)
     return { status: 'approved', accessToken: token, workspaceId: workspace.id, email: user.email }
@@ -292,21 +299,27 @@ export class CloudService {
     // Only a signed-in person approves a device. An API token must not mint a session.
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Approve the device from a signed-in browser, not with an API token.')
     const code = userCode.trim().toUpperCase()
-    const grant = this.store.devices.find((item) => item.userCode === code && item.status === 'pending')
+    const grant = await this.store.devices.pendingByCode(code)
     if (!grant || grant.expiresAt <= this.now()) throw new CloudError(404, 'device', 'That code is not waiting for approval.')
-    const token = await this.issueSession(principal.user, principal.workspace)
+    const token = newSessionToken()
     grant.status = 'approved'
     grant.userId = principal.user.id
     grant.workspaceId = principal.workspace.id
-    // Held only until the device polls. Sealed, so the state file never holds a live session.
+    // Held only until the device polls. Sealed, so the database never holds a live session.
     grant.sessionToken = await encryptText(this.masterKey, principal.workspace.wrappedKey, token)
+    if (!(await this.store.devices.approve(grant))) throw new CloudError(404, 'device', 'That code is not waiting for approval.')
+    // The session exists only once this approval won, so an overlapping approval that lost leaves none behind.
+    await this.issueSession(principal.user, principal.workspace, token)
     return { approved: true }
   }
 
   async signOut(token: string): Promise<{ revoked: true }> {
     const hash = await sha256(token)
-    const session = this.store.sessions.find((item) => item.tokenHash === hash && !item.revokedAt)
-    if (session) session.revokedAt = this.now()
+    const session = await this.store.sessions.byHash(hash)
+    if (session && !session.revokedAt) {
+      session.revokedAt = this.now()
+      await this.store.sessions.put(session)
+    }
     return { revoked: true }
   }
 
@@ -323,7 +336,7 @@ export class CloudService {
   }
 
   /** Records that this person accepted the current policy versions. The earlier acceptance moves to the history. */
-  acceptLegal(principal: Principal, input: unknown): { legal: User['legal']; legalOutdated: PolicyId[] } {
+  async acceptLegal(principal: Principal, input: unknown): Promise<{ legal: User['legal']; legalOutdated: PolicyId[] }> {
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Accept the policies from a signed-in browser, not with an API token.')
     const legal = legalMatches(input)
     if (!legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
@@ -331,6 +344,7 @@ export class CloudService {
     if (outdatedPolicies(user.legal).length) {
       user.legalHistory = [...(user.legalHistory ?? []), user.legal]
       user.legal = { ...legal, acceptedAt: this.now() }
+      await this.store.users.put(user)
     }
     return { legal: user.legal, legalOutdated: [] }
   }
@@ -345,18 +359,19 @@ export class CloudService {
     const hash = await sha256(token)
     const now = this.now()
     if (token.startsWith('sg_live_')) {
-      const api = this.store.tokens.find((item) => item.hash === hash)
+      const api = await this.store.tokens.byHash(hash)
       if (!api || api.revokedAt) throw new CloudError(401, 'auth', 'This token was revoked.')
       api.lastUsedAt = now
-      const workspace = this.store.workspaces.find((item) => item.id === api.workspaceId)
-      const user = workspace && this.store.users.find((item) => item.id === workspace.ownerId)
+      await this.store.tokens.put(api)
+      const workspace = await this.store.workspaces.byId(api.workspaceId)
+      const user = workspace && (await this.store.users.byId(workspace.ownerId))
       if (!workspace || !user) throw new CloudError(401, 'auth', 'This token was revoked.')
       return { user, workspace, kind: 'token' }
     }
-    const session = this.store.sessions.find((item) => item.tokenHash === hash)
+    const session = await this.store.sessions.byHash(hash)
     if (!session || session.revokedAt || session.expiresAt <= now) throw new CloudError(401, 'auth', 'Sign in again.')
-    const user = this.store.users.find((item) => item.id === session.userId)
-    const workspace = this.store.workspaces.find((item) => item.id === session.workspaceId)
+    const user = await this.store.users.byId(session.userId)
+    const workspace = await this.store.workspaces.byId(session.workspaceId)
     if (!user || !workspace) throw new CloudError(401, 'auth', 'Sign in again.')
     return { user, workspace, kind: 'session' }
   }
@@ -369,7 +384,7 @@ export class CloudService {
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Open the dashboard from the signed-in desktop app, not with an API token.')
     const token = randomToken(32)
     const now = this.now()
-    this.store.magic.push({
+    await this.store.magicLinks.put({
       id: randomId('ml'),
       email: principal.user.email,
       tokenHash: await sha256(token),
@@ -400,40 +415,40 @@ export class CloudService {
       revokedAt: null,
       lastUsedAt: null,
     }
-    this.store.tokens.push(row)
+    await this.store.tokens.put(row)
     return { id: row.id, name: label, token, prefix: row.prefix }
   }
 
-  listTokens(principal: Principal): { id: string; name: string; prefix: string; createdAt: number; revokedAt: number | null; lastUsedAt: number | null }[] {
+  async listTokens(principal: Principal): Promise<{ id: string; name: string; prefix: string; createdAt: number; revokedAt: number | null; lastUsedAt: number | null }[]> {
     this.assertOwner(principal)
-    return this.store.tokens
-      .filter((token) => token.workspaceId === principal.workspace.id)
-      .map(({ id, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id, name, prefix, createdAt, revokedAt, lastUsedAt }))
+    return (await this.store.tokens.list(principal.workspace.id)).map(({ id, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id, name, prefix, createdAt, revokedAt, lastUsedAt }))
   }
 
-  revokeToken(principal: Principal, tokenId: string): { revoked: true } {
+  async revokeToken(principal: Principal, tokenId: string): Promise<{ revoked: true }> {
     this.assertOwner(principal)
-    const token = this.store.tokens.find((item) => item.id === tokenId && item.workspaceId === principal.workspace.id)
+    const token = await this.store.tokens.get(principal.workspace.id, tokenId)
     if (!token) throw new CloudError(404, 'token', 'No such token.')
     token.revokedAt = this.now()
+    await this.store.tokens.put(token)
     return { revoked: true }
   }
 
   async entitlements(principal: Principal) {
     this.assertOwner(principal)
-    const view = this.reconcile(principal.workspace)
-    const limits = this.limitsOf(view.plan)
-    const watches = this.store.watches.filter((watch) => watch.workspaceId === principal.workspace.id)
-    const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
+    const view = await this.reconcile(principal.workspace)
+    const limits = await this.limitsOf(view.plan)
+    const record = await this.planRecord(view.plan)
+    const watches = await this.store.watches.list(principal.workspace.id)
+    const apps = await this.store.apps.list(principal.workspace.id)
     return {
       plan: view.plan,
-      planName: this.planRecord(view.plan).name,
+      planName: record.name,
       billingEnabled: this.enforcePlans,
       status: view.status,
       periodEnd: view.periodEnd,
       graceUntil: view.graceUntil,
       suspended: Boolean(principal.workspace.suspendedAt),
-      priceUsdMonthPerUser: this.planRecord(view.plan).priceUsdMonthPerUser,
+      priceUsdMonthPerUser: record.priceUsdMonthPerUser,
       limits: {
         watches: limits.watches,
         minIntervalSeconds: limits.minIntervalSeconds,
@@ -454,7 +469,7 @@ export class CloudService {
         watches: watches.filter((watch) => watch.paused || principal.workspace.suspendedAt).map((watch) => ({ id: watch.id, name: watch.name, reason: this.pauseText(watch, principal.workspace) })),
         apps: apps.filter((app) => app.paused).map((app) => ({ id: app.id, packageName: app.packageName, reason: app.pauseReason })),
       },
-      phonesRunning: this.phonesRunning(principal.workspace, view.plan),
+      phonesRunning: await this.phonesRunning(principal.workspace, view.plan),
       asOf: this.now(),
     }
   }
@@ -464,14 +479,14 @@ export class CloudService {
     this.assertLive(principal.workspace)
     if (!isPlan(plan) || plan === 'free') throw new CloudError(400, 'plan', 'Pick Pro or Team.')
     if (!this.billing) throw new CloudError(503, 'billing', 'Billing is not configured.')
-    const view = this.reconcile(principal.workspace)
+    const view = await this.reconcile(principal.workspace)
     return this.billing.checkout({ workspaceId: principal.workspace.id, plan, customerId: view.customerId, email: principal.user.email })
   }
 
   async portal(principal: Principal): Promise<{ url: string }> {
     this.assertOwner(principal)
     if (!this.billing) return { url: `${this.origin}/dashboard/billing` }
-    const view = this.reconcile(principal.workspace)
+    const view = await this.reconcile(principal.workspace)
     if (!view.customerId) return this.checkout(principal, 'pro')
     return this.billing.portal({ workspaceId: principal.workspace.id, customerId: view.customerId, email: principal.user.email })
   }
@@ -482,45 +497,46 @@ export class CloudService {
     let applied = 0
     let ignored = 0
     for (const notice of notices) {
-      if (this.store.notices.some((item) => item.eventId === notice.eventId)) {
+      if (await this.store.notices.has(notice.eventId)) {
         ignored++
         continue
       }
       // Invoices often carry only the customer and subscription. Match the workspace by those.
       const workspace =
-        (notice.workspaceId ? this.store.workspaces.find((item) => item.id === notice.workspaceId) : undefined) ??
-        (notice.customerId ? this.store.workspaces.find((item) => item.customerId === notice.customerId) : undefined) ??
-        (notice.subscriptionId ? this.store.workspaces.find((item) => item.subscriptionId === notice.subscriptionId) : undefined)
+        (notice.workspaceId ? await this.store.workspaces.byId(notice.workspaceId) : null) ??
+        (notice.customerId ? await this.store.workspaces.byCustomer(notice.customerId) : null) ??
+        (notice.subscriptionId ? await this.store.workspaces.bySubscription(notice.subscriptionId) : null)
       if (!workspace) {
         // Not ours (another product on the same account, or a deleted workspace). Acknowledge it
         // so the provider does not retry it until the endpoint is disabled.
         ignored++
         continue
       }
-      this.store.notices.push({ ...notice, workspaceId: workspace.id })
+      await this.store.notices.add({ ...notice, workspaceId: workspace.id })
       if (notice.customerId && notice.occurredAt >= workspace.customerEventAt) {
         workspace.customerId = notice.customerId
         workspace.customerEventAt = notice.occurredAt
       }
       if (notice.subscriptionId) workspace.subscriptionId = notice.subscriptionId
-      this.reconcile(workspace)
+      await this.store.workspaces.put(workspace)
+      await this.reconcile(workspace)
       applied++
     }
     return { applied, ignored }
   }
 
-  capacity(principal: Principal) {
-    const entitlements = this.viewOnly(principal)
-    const watches = this.store.watches.filter((watch) => watch.workspaceId === principal.workspace.id)
-    const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
+  async capacity(principal: Principal) {
+    const entitlements = await this.viewOnly(principal)
+    const watches = await this.store.watches.list(principal.workspace.id)
+    const apps = await this.store.apps.list(principal.workspace.id)
     return { entitlements, watches: watches.map((watch) => this.publicWatch(watch, principal.workspace)), apps }
   }
 
-  setCapacity(principal: Principal, input: { watchIds?: unknown; appIds?: unknown }) {
+  async setCapacity(principal: Principal, input: { watchIds?: unknown; appIds?: unknown }) {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
-    const view = this.reconcile(principal.workspace)
-    const limits = this.limitsOf(view.plan)
+    const view = await this.reconcile(principal.workspace)
+    const limits = await this.limitsOf(view.plan)
     const watchIds = idList(input.watchIds)
     const appIds = idList(input.appIds)
     if (watchIds.length > limits.watches) {
@@ -529,8 +545,8 @@ export class CloudService {
     if (appIds.length > limits.trackedApps) {
       throw new CloudError(402, 'limit', `The ${limits.name} plan keeps ${limits.trackedApps} tracked apps active. You picked ${appIds.length}.`)
     }
-    const watches = this.store.watches.filter((watch) => watch.workspaceId === principal.workspace.id)
-    const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
+    const watches = await this.store.watches.list(principal.workspace.id)
+    const apps = await this.store.apps.list(principal.workspace.id)
     if (watchIds.some((id) => !watches.some((watch) => watch.id === id))) throw new CloudError(404, 'watch', 'One of those watches is not in this workspace.')
     if (appIds.some((id) => !apps.some((app) => app.id === id))) throw new CloudError(404, 'app', 'One of those apps is not in this workspace.')
     // A watch paused for auth, the block list, or by hand cannot be picked, so leaving it out is not a
@@ -538,12 +554,8 @@ export class CloudService {
     for (const watch of watches) {
       if (isHeld(watch) && !watchIds.includes(watch.id)) watchIds.push(watch.id)
     }
-    const existing = this.store.choices.find((choice) => choice.workspaceId === principal.workspace.id)
-    if (existing) {
-      existing.watchIds = watchIds
-      existing.appIds = appIds
-    } else this.store.choices.push({ workspaceId: principal.workspace.id, watchIds, appIds })
-    this.applyCapacity(principal.workspace, view.plan)
+    await this.store.choices.put({ workspaceId: principal.workspace.id, watchIds, appIds })
+    await this.applyCapacity(principal.workspace, view.plan)
     return this.capacity(principal)
   }
 
@@ -554,19 +566,21 @@ export class CloudService {
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Delete the account from the dashboard, not with an API token.')
     const dueAt = this.now() + DELETION_MS
     principal.user.deletion = { requestedAt: this.now(), dueAt }
+    await this.store.users.put(principal.user)
     return { dueAt }
   }
 
-  cancelDeletion(principal: Principal): { cancelled: true } {
+  async cancelDeletion(principal: Principal): Promise<{ cancelled: true }> {
     this.assertOwner(principal)
     principal.user.deletion = null
+    await this.store.users.put(principal.user)
     return { cancelled: true }
   }
 
   async purge(now = this.now()): Promise<number> {
-    const due = this.store.users.filter((user) => user.deletion && user.deletion.dueAt <= now)
+    const due = await this.store.users.dueForDeletion(now)
     for (const user of due) {
-      const workspaces = this.store.workspaces.filter((workspace) => workspace.ownerId === user.id)
+      const workspaces = await this.store.workspaces.byOwner(user.id)
       await this.mailer
         ?.send({
           to: user.email,
@@ -574,70 +588,82 @@ export class CloudService {
           text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
         })
         .catch((error: Error) => console.error(`deletion mail failed: ${error.message}`))
-      for (const workspace of workspaces) this.eraseWorkspace(workspace.id)
-      this.store.users = this.store.users.filter((item) => item.id !== user.id)
-      this.store.sessions = this.store.sessions.filter((item) => item.userId !== user.id)
+      for (const workspace of workspaces) await this.store.eraseWorkspace(workspace.id)
+      await this.store.users.remove(user.id)
+      await this.store.sessions.removeForUser(user.id)
     }
     return due.length
   }
 
-  exportAccount(principal: Principal): Record<string, unknown> {
+  async exportAccount(principal: Principal): Promise<Record<string, unknown>> {
     this.assertOwner(principal)
     const id = principal.workspace.id
+    const entitlements = await this.viewOnly(principal)
+    const watches = await this.store.watches.list(id)
+    const runs = await this.store.runs.list(id)
+    const analyses = await this.store.analyses.list(id)
+    const fingerprints = await this.fingerprints()
     return {
       exportedAt: this.now(),
       user: { email: principal.user.email, name: principal.user.name, legal: principal.user.legal, legalHistory: principal.user.legalHistory ?? [] },
       workspace: { id, name: principal.workspace.name },
-      entitlements: this.viewOnly(principal),
-      apps: this.store.apps.filter((app) => app.workspaceId === id),
-      snapshots: this.store.snapshots.filter((snapshot) => snapshot.workspaceId === id),
-      changes: this.store.changes.filter((change) => change.workspaceId === id),
-      watches: this.store.watches.filter((watch) => watch.workspaceId === id).map((watch) => this.publicWatch(watch, principal.workspace)),
-      runs: this.store.runs.filter((run) => run.workspaceId === id).map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
-      analyses: this.store.analyses.filter((analysis) => analysis.workspaceId === id).map((analysis) => this.publicAnalysis(analysis)),
+      entitlements,
+      apps: await this.store.apps.list(id),
+      snapshots: await this.store.snapshots.list(id),
+      changes: await this.store.changes.list(id),
+      watches: watches.map((watch) => this.publicWatch(watch, principal.workspace)),
+      runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
+      analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
     }
   }
 
   // --- admin ---
 
-  adminLookup(adminToken: string, query: string) {
+  async adminLookup(adminToken: string, query: string) {
     this.assertAdmin(adminToken)
     const needle = query.trim().toLowerCase()
-    const workspace = this.store.workspaces.find((item) => item.id === query.trim()) ?? this.store.workspaces.find((item) => this.store.users.find((user) => user.id === item.ownerId)?.email === needle)
+    let workspace = await this.store.workspaces.byId(query.trim())
+    if (!workspace) {
+      const owner = await this.store.users.byEmail(needle)
+      workspace = owner ? ((await this.store.workspaces.byOwner(owner.id))[0] ?? null) : null
+    }
     if (!workspace) throw new CloudError(404, 'workspace', 'No workspace matches that email or id.')
-    const user = this.store.users.find((item) => item.id === workspace.ownerId)
+    const user = await this.store.users.byId(workspace.ownerId)
     const principal = { user: user!, workspace, kind: 'session' as const }
-    return { email: user?.email ?? '', workspaceId: workspace.id, suspendedAt: workspace.suspendedAt, suspendReason: workspace.suspendReason, entitlements: this.viewOnly(principal) }
+    return { email: user?.email ?? '', workspaceId: workspace.id, suspendedAt: workspace.suspendedAt, suspendReason: workspace.suspendReason, entitlements: await this.viewOnly(principal) }
   }
 
-  suspend(adminToken: string, workspaceId: string, reason: string): { suspended: true } {
+  async suspend(adminToken: string, workspaceId: string, reason: string): Promise<{ suspended: true }> {
     this.assertAdmin(adminToken)
-    const workspace = this.mustWorkspace(workspaceId)
+    const workspace = await this.mustWorkspace(workspaceId)
     const why = reason.trim().slice(0, 500)
     if (!why) throw new CloudError(400, 'reason', 'Say why this workspace is suspended.')
     workspace.suspendedAt = this.now()
     workspace.suspendReason = why
     workspace.phonesStoppedAt = this.now()
+    await this.store.workspaces.put(workspace)
     return { suspended: true }
   }
 
-  unsuspend(adminToken: string, workspaceId: string): { suspended: false } {
+  async unsuspend(adminToken: string, workspaceId: string): Promise<{ suspended: false }> {
     this.assertAdmin(adminToken)
-    const workspace = this.mustWorkspace(workspaceId)
+    const workspace = await this.mustWorkspace(workspaceId)
     workspace.suspendedAt = null
     workspace.suspendReason = null
     workspace.phonesStoppedAt = null
-    this.reconcile(workspace)
+    await this.store.workspaces.put(workspace)
+    await this.reconcile(workspace)
     return { suspended: false }
   }
 
-  listPlans(adminToken: string): { plans: PlanRecord[]; custom: boolean } {
+  async listPlans(adminToken: string): Promise<{ plans: PlanRecord[]; custom: boolean }> {
     this.assertAdmin(adminToken)
-    return { plans: this.plans(), custom: this.store.plans !== null }
+    const stored = await this.store.settings.plans()
+    return { plans: stored ?? DEFAULT_PLANS, custom: stored !== null }
   }
 
   /** Replaces the plan records. Workspaces over a lowered limit are paused on their next read, never deleted. */
-  setPlans(adminToken: string, input: unknown): { plans: PlanRecord[] } {
+  async setPlans(adminToken: string, input: unknown): Promise<{ plans: PlanRecord[] }> {
     this.assertAdmin(adminToken)
     let plans: PlanRecord[]
     try {
@@ -645,38 +671,37 @@ export class CloudService {
     } catch (error) {
       throw new CloudError(400, 'plans', (error as Error).message)
     }
-    this.store.plans = plans
+    await this.store.settings.setPlans(plans)
+    this.planCache = plans
     return { plans }
   }
 
-  setFingerprints(adminToken: string, input: unknown): { count: number } {
+  async setFingerprints(adminToken: string, input: unknown): Promise<{ count: number }> {
     this.assertAdmin(adminToken)
     const rules = validFingerprints(input)
-    this.store.fingerprints = rules
+    await this.store.settings.setFingerprints(rules)
     return { count: rules.length }
   }
 
-  addBlock(adminToken: string, host: string, note: string): { blocked: true } {
+  async addBlock(adminToken: string, host: string, note: string): Promise<{ blocked: true }> {
     this.assertAdmin(adminToken)
     const name = hostnameOf(host)
     if (!name) throw new CloudError(400, 'host', 'Give the host to block, such as example.com.')
-    this.store.blocks = this.store.blocks.filter((block) => block.host !== name)
-    this.store.blocks.push({ host: name, note: note.trim().slice(0, 500), at: this.now() })
+    await this.store.blocks.put({ host: name, note: note.trim().slice(0, 500), at: this.now() })
     return { blocked: true }
   }
 
-  listBlockRequests(adminToken: string) {
+  async listBlockRequests(adminToken: string) {
     this.assertAdmin(adminToken)
-    return this.store.blockRequests
+    return this.store.blockRequests.list()
   }
 
-  requestBlock(input: { host?: unknown; email?: unknown; note?: unknown }): { received: true } {
+  async requestBlock(input: { host?: unknown; email?: unknown; note?: unknown }): Promise<{ received: true }> {
     const email = emailOf(input.email)
     const host = typeof input.host === 'string' ? hostnameOf(input.host) : ''
     if (!host) throw new CloudError(400, 'host', 'Give the host to exclude, such as example.com.')
-    const mine = this.store.blockRequests.filter((request) => request.email === email)
-    if (mine.length >= 20) throw new CloudError(429, 'limit', 'Too many exclusion requests from this email.')
-    this.store.blockRequests.push({ id: randomId('br'), host, email, note: typeof input.note === 'string' ? input.note.slice(0, 500) : '', at: this.now() })
+    if ((await this.store.blockRequests.countByEmail(email)) >= 20) throw new CloudError(429, 'limit', 'Too many exclusion requests from this email.')
+    await this.store.blockRequests.add({ id: randomId('br'), host, email, note: typeof input.note === 'string' ? input.note.slice(0, 500) : '', at: this.now() })
     return { received: true }
   }
 
@@ -687,11 +712,11 @@ export class CloudService {
     this.assertLive(principal.workspace)
     const pkg = packageFromPlayLink(link)
     if (!pkg) throw new CloudError(400, 'package', 'That is not a Play Store link or a package name.')
-    const existing = this.store.apps.find((app) => app.workspaceId === principal.workspace.id && app.packageName === pkg)
+    const existing = await this.store.apps.byPackage(principal.workspace.id, pkg)
     if (existing) throw new CloudError(409, 'package', `You already track ${pkg}.`)
-    const view = this.reconcile(principal.workspace)
-    const count = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id).length
-    const appLimits = this.limitsOf(view.plan)
+    const view = await this.reconcile(principal.workspace)
+    const count = (await this.store.apps.list(principal.workspace.id)).length
+    const appLimits = await this.limitsOf(view.plan)
     if (count >= appLimits.trackedApps) {
       throw new CloudError(402, 'limit', `The ${appLimits.name} plan allows ${appLimits.trackedApps} tracked apps. This workspace already has ${count}.`)
     }
@@ -702,7 +727,7 @@ export class CloudService {
       if (error instanceof CloudError) throw error
       throw new CloudError(404, 'listing', `Play Store has no app with package ${pkg}.`)
     }
-    const app = {
+    const app: TrackedApp = {
       id: randomId('app'),
       workspaceId: principal.workspace.id,
       packageName: pkg,
@@ -712,51 +737,57 @@ export class CloudService {
       pauseReason: null,
       lastFetchedAt: this.now(),
     }
-    this.store.apps.push(app)
-    this.store.snapshots.push({ id: randomId('snap'), appId: app.id, workspaceId: principal.workspace.id, fetchedAt: this.now(), listing })
-    this.store.choices.find((choice) => choice.workspaceId === principal.workspace.id)?.appIds.push(app.id)
-    this.applyCapacity(principal.workspace, view.plan)
+    await this.store.apps.put(app)
+    await this.store.snapshots.add({ id: randomId('snap'), appId: app.id, workspaceId: principal.workspace.id, fetchedAt: this.now(), listing })
+    const appChoice = await this.store.choices.get(principal.workspace.id)
+    if (appChoice) await this.store.choices.put({ ...appChoice, appIds: [...appChoice.appIds, app.id] })
+    await this.applyCapacity(principal.workspace, view.plan)
     return { id: app.id, packageName: pkg, listing }
   }
 
-  listApps(principal: Principal) {
+  async listApps(principal: Principal) {
     this.assertOwner(principal)
-    return this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
+    return this.store.apps.list(principal.workspace.id)
   }
 
-  appTimeline(principal: Principal, appId: string) {
+  async appTimeline(principal: Principal, appId: string) {
     this.assertOwner(principal)
-    const app = this.store.apps.find((item) => item.id === appId && item.workspaceId === principal.workspace.id)
+    const app = await this.store.apps.get(principal.workspace.id, appId)
     if (!app) throw new CloudError(404, 'app', 'No such tracked app.')
-    const snapshots = newestFirst(this.store.snapshots.filter((snapshot) => snapshot.appId === app.id), (snapshot) => snapshot.fetchedAt)
-    const changes = newestFirst(this.store.changes.filter((change) => change.subject === 'app' && change.subjectId === app.id), (change) => change.at)
+    const snapshots = newestFirst(await this.store.snapshots.list(principal.workspace.id, app.id), (snapshot) => snapshot.fetchedAt)
+    const changes = newestFirst(await this.store.changes.list(principal.workspace.id, { subject: 'app', subjectId: app.id }), (change) => change.at)
     return { app, snapshots, changes }
   }
 
   async fetchDueListings(now = this.now()): Promise<number> {
     let fetched = 0
-    for (const app of this.store.apps) {
-      const workspace = this.store.workspaces.find((item) => item.id === app.workspaceId)
-      if (!workspace || workspace.suspendedAt || app.paused) continue
-      const view = this.reconcile(workspace)
-      const every = this.limitsOf(view.plan).listingEveryMs
-      if (app.lastFetchedAt && now - app.lastFetchedAt < every) continue
+    for (const app of await this.store.apps.all()) {
+      const workspace = await this.store.workspaces.byId(app.workspaceId)
+      if (!workspace || workspace.suspendedAt) continue
+      const view = await this.reconcile(workspace)
+      // Reconcile may have paused it for the plan.
+      const current = await this.store.apps.get(workspace.id, app.id)
+      if (!current || current.paused) continue
+      const every = (await this.limitsOf(view.plan)).listingEveryMs
+      if (current.lastFetchedAt && now - current.lastFetchedAt < every) continue
       let listing: Listing
       try {
-        listing = await fetchPlayListing(app.packageName, this.fetch)
+        listing = await fetchPlayListing(current.packageName, this.fetch)
       } catch (error) {
         // One app's 404 or a Play outage must not stop the rest of the tick. Try again next interval.
-        app.lastFetchedAt = now
-        app.lastError = (error as Error).message
+        current.lastFetchedAt = now
+        current.lastError = (error as Error).message
+        await this.store.apps.put(current)
         continue
       }
-      app.lastError = null
-      const prev = latest(this.store.snapshots.filter((snapshot) => snapshot.appId === app.id), (snapshot) => snapshot.fetchedAt)?.listing ?? null
-      this.store.snapshots.push({ id: randomId('snap'), appId: app.id, workspaceId: workspace.id, fetchedAt: now, listing })
-      app.lastFetchedAt = now
+      current.lastError = null
+      const prev = (await this.store.snapshots.latest(workspace.id, current.id))?.listing ?? null
+      await this.store.snapshots.add({ id: randomId('snap'), appId: current.id, workspaceId: workspace.id, fetchedAt: now, listing })
+      current.lastFetchedAt = now
+      await this.store.apps.put(current)
       for (const event of diffListing(prev, listing)) {
-        const change = this.addChange(workspace.id, 'app', app.id, event.field, `${app.packageName}: ${event.field} changed`, event.before, event.after)
-        await this.deliver(workspace, 'app', app.id, event.field, change.summary, null)
+        const change = await this.addChange(workspace.id, 'app', current.id, event.field, `${current.packageName}: ${event.field} changed`, event.before, event.after)
+        await this.deliver(workspace, 'app', current.id, event.field, change.summary, null)
       }
       fetched++
     }
@@ -776,7 +807,7 @@ export class CloudService {
       throw new CloudError(400, 'apk', 'Send the APK set. Split APKs go together, and each file name ends in .apk.')
     }
     const facts = sealFacts(input.facts)
-    const previous = latest(this.store.analyses.filter((item) => item.workspaceId === principal.workspace.id && item.packageName === pkg), (item) => item.at)
+    const previous = await this.store.analyses.latest(principal.workspace.id, pkg)
     const analysis: Analysis = {
       ...facts,
       id: randomId('an'),
@@ -786,14 +817,16 @@ export class CloudService {
       at: this.now(),
       fileNames,
     }
-    this.store.analyses.push(analysis)
-    if (previous) await this.recordVersionDiff(principal.workspace, previous, analysis, pkg)
-    return { id: analysis.id, sdks: this.sdksOf(analysis) }
+    await this.store.analyses.add(analysis)
+    const fingerprints = await this.fingerprints()
+    if (previous) await this.recordVersionDiff(principal.workspace, previous, analysis, pkg, fingerprints)
+    return { id: analysis.id, sdks: this.sdksOf(analysis, fingerprints) }
   }
 
-  listAnalyses(principal: Principal) {
+  async listAnalyses(principal: Principal) {
     this.assertOwner(principal)
-    return this.store.analyses.filter((item) => item.workspaceId === principal.workspace.id).map((item) => this.publicAnalysis(item))
+    const fingerprints = await this.fingerprints()
+    return (await this.store.analyses.list(principal.workspace.id)).map((item) => this.publicAnalysis(item, fingerprints))
   }
 
   // --- watches ---
@@ -814,7 +847,7 @@ export class CloudService {
     }
     if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new CloudError(400, 'request', 'Only http and https requests can be watched.')
     const host = url.hostname.toLowerCase()
-    if (this.blocked(host)) throw new CloudError(403, 'block', `${host} is on the Sideglass block list, so a watch cannot call it.`)
+    if (await this.blocked(host)) throw new CloudError(403, 'block', `${host} is on the Sideglass block list, so a watch cannot call it.`)
     await assertPublicHost(host, this.resolve)
     const every = body.every as { value?: unknown; unit?: unknown } | undefined
     const unit = typeof every?.unit === 'string' ? UNIT[every.unit] : undefined
@@ -823,12 +856,12 @@ export class CloudService {
     const seconds = value * unit
     if (seconds < MIN_INTERVAL) throw new CloudError(400, 'interval', `Check at most every ${MIN_INTERVAL} seconds.`)
     if (seconds > MAX_INTERVAL) throw new CloudError(400, 'interval', 'Check at least every 30 days.')
-    const view = this.reconcile(principal.workspace)
-    const limits = this.limitsOf(view.plan)
+    const view = await this.reconcile(principal.workspace)
+    const limits = await this.limitsOf(view.plan)
     if (seconds < limits.minIntervalSeconds) {
       throw new CloudError(402, 'limit', `The ${limits.name} plan's fastest check is every ${everyLabel(limits.minIntervalSeconds)}. This watch is every ${everyLabel(seconds)}.`)
     }
-    const count = this.store.watches.filter((watch) => watch.workspaceId === principal.workspace.id).length
+    const count = (await this.store.watches.list(principal.workspace.id)).length
     if (count >= limits.watches) {
       throw new CloudError(402, 'limit', `The ${limits.name} plan allows ${limits.watches} watches. This workspace already has ${count}.`)
     }
@@ -858,89 +891,93 @@ export class CloudService {
       suggestionSent: false,
       lastBodyCipher: null,
     }
-    this.store.watches.push(watch)
+    await this.store.watches.put(watch)
     // Created under the limit, so it is wanted: a saved choice would otherwise plan-pause it on the next read.
-    this.store.choices.find((choice) => choice.workspaceId === principal.workspace.id)?.watchIds.push(watch.id)
+    const choice = await this.store.choices.get(principal.workspace.id)
+    if (choice) await this.store.choices.put({ ...choice, watchIds: [...choice.watchIds, watch.id] })
     return { id: watch.id, name: watch.name }
   }
 
-  listWatches(principal: Principal) {
+  async listWatches(principal: Principal) {
     this.assertOwner(principal)
-    return this.store.watches.filter((watch) => watch.workspaceId === principal.workspace.id).map((watch) => this.publicWatch(watch, principal.workspace))
+    return (await this.store.watches.list(principal.workspace.id)).map((watch) => this.publicWatch(watch, principal.workspace))
   }
 
-  getWatch(principal: Principal, watchId: string) {
-    return this.publicWatch(this.mustWatch(principal, watchId), principal.workspace)
+  async getWatch(principal: Principal, watchId: string) {
+    return this.publicWatch(await this.mustWatch(principal, watchId), principal.workspace)
   }
 
-  removeWatch(principal: Principal, watchId: string): { removed: true } {
-    this.mustWatch(principal, watchId)
-    this.store.watches = this.store.watches.filter((watch) => !(watch.id === watchId && watch.workspaceId === principal.workspace.id))
+  async removeWatch(principal: Principal, watchId: string): Promise<{ removed: true }> {
+    await this.mustWatch(principal, watchId)
+    await this.store.watches.remove(principal.workspace.id, watchId)
     return { removed: true }
   }
 
-  resumeWatch(principal: Principal, watchId: string) {
+  async resumeWatch(principal: Principal, watchId: string) {
     this.assertLive(principal.workspace)
-    const watch = this.mustWatch(principal, watchId)
+    const watch = await this.mustWatch(principal, watchId)
     if (watch.pauseReason === 'plan') throw new CloudError(402, 'limit', watch.pauseDetail ?? 'This watch is paused for the plan. Choose which watches stay active.')
-    if (watch.pauseReason === 'host' || this.blocked(watch.host)) throw new CloudError(403, 'block', `${watch.host} is on the Sideglass block list, so this watch stays paused.`)
+    if (watch.pauseReason === 'host' || (await this.blocked(watch.host))) throw new CloudError(403, 'block', `${watch.host} is on the Sideglass block list, so this watch stays paused.`)
     watch.paused = false
     watch.pauseReason = null
     watch.pauseDetail = null
     watch.authFails = 0
     watch.nextRunAt = this.now()
+    await this.store.watches.put(watch)
     return this.publicWatch(watch, principal.workspace)
   }
 
-  listRuns(principal: Principal, watchId: string) {
-    this.mustWatch(principal, watchId)
-    const view = this.reconcile(principal.workspace)
-    const cutoff = this.now() - this.limitsOf(view.plan).historyDays * 86_400_000
-    return newestFirst(
-      this.store.runs.filter((run) => run.watchId === watchId && run.workspaceId === principal.workspace.id && run.at >= cutoff),
-      (run) => run.at,
-    ).map(({ id, at, status, bytes, error, diff }) => ({ id, at, status, bytes, error, diff }))
+  async listRuns(principal: Principal, watchId: string) {
+    await this.mustWatch(principal, watchId)
+    const view = await this.reconcile(principal.workspace)
+    const cutoff = this.now() - (await this.limitsOf(view.plan)).historyDays * 86_400_000
+    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff }) => ({ id, at, status, bytes, error, diff }))
   }
 
-  listChanges(principal: Principal, since: number) {
+  async listChanges(principal: Principal, since: number) {
     this.assertOwner(principal)
-    return this.store.changes
-      .filter((change) => change.workspaceId === principal.workspace.id && change.at > since)
+    // A since that is not a number matches nothing, as it did before.
+    if (Number.isNaN(since)) return []
+    return (await this.store.changes.list(principal.workspace.id, { since }))
       .sort((a, b) => a.at - b.at)
       .map((change) => ({ id: change.id, subject: change.subject, subjectId: change.subjectId, at: change.at, type: change.type, summary: change.summary }))
   }
 
   async runDue(now = this.now(), limit = 20): Promise<number> {
-    const due = this.store.watches.filter((watch) => !watch.paused && watch.nextRunAt <= now).slice(0, limit)
+    const due = await this.store.watches.due(now, limit)
     let ran = 0
+    await this.store.hosts.pruneHits(now - 60_000 + 1)
     for (const watch of due) {
-      const workspace = this.store.workspaces.find((item) => item.id === watch.workspaceId)
+      const workspace = await this.store.workspaces.byId(watch.workspaceId)
       if (!workspace) continue
       if (workspace.suspendedAt) continue
-      if (this.blocked(watch.host)) {
+      if (await this.blocked(watch.host)) {
         watch.paused = true
         watch.pauseReason = 'host'
         watch.pauseDetail = `${watch.host} is on the Sideglass block list. This watch cannot run. Remove it, or ask for the host to be allowed.`
+        await this.store.watches.put(watch)
         continue
       }
-      const backoff = this.store.hostBackoffs.find((item) => item.host === watch.host)
+      const backoff = await this.store.hosts.backoff(watch.host)
       if (backoff && backoff.until > now) {
         watch.nextRunAt = backoff.until
+        await this.store.watches.put(watch)
         continue
       }
-      this.store.hostHits = this.store.hostHits.filter((hit) => hit.at > now - 60_000)
-      const recent = this.store.hostHits.filter((hit) => hit.host === watch.host).length
+      const recent = await this.store.hosts.hits(watch.host, now - 60_000 + 1)
       if (recent >= this.hostRpm) {
         watch.nextRunAt = now + 60_000
+        await this.store.watches.put(watch)
         continue
       }
-      this.store.hostHits.push({ host: watch.host, at: now })
+      await this.store.hosts.hit(watch.host, now)
       try {
         await this.runOne(workspace, watch, now)
       } catch (error) {
-        this.finishRun(watch, now, null, 0, (error as Error).message, null)
+        await this.finishRun(watch, now, null, 0, (error as Error).message, null)
         watch.nextRunAt = now + watch.everySeconds * 1000
       }
+      await this.store.watches.put(watch)
       ran++
     }
     return ran
@@ -966,35 +1003,30 @@ export class CloudService {
       await assertPublicHost(url.hostname.toLowerCase(), this.resolve)
     }
     const channel: AlertChannel = { id: randomId('ch'), workspaceId: principal.workspace.id, kind, target, createdAt: this.now() }
-    this.store.channels.push(channel)
+    await this.store.channels.put(channel)
     return channel
   }
 
-  listChannels(principal: Principal): AlertChannel[] {
+  async listChannels(principal: Principal): Promise<AlertChannel[]> {
     this.assertOwner(principal)
-    return this.store.channels.filter((channel) => channel.workspaceId === principal.workspace.id)
+    return this.store.channels.list(principal.workspace.id)
   }
 
-  removeChannel(principal: Principal, channelId: string): { removed: true } {
+  async removeChannel(principal: Principal, channelId: string): Promise<{ removed: true }> {
     this.assertOwner(principal)
-    const before = this.store.channels.length
-    this.store.channels = this.store.channels.filter((channel) => !(channel.id === channelId && channel.workspaceId === principal.workspace.id))
-    if (this.store.channels.length === before) throw new CloudError(404, 'channel', 'No such alert channel.')
+    if (!(await this.store.channels.remove(principal.workspace.id, channelId))) throw new CloudError(404, 'channel', 'No such alert channel.')
     return { removed: true }
   }
 
   /** Everything the watches page shows: each watch with its last run and recent response changes. */
-  watchBoard(principal: Principal, perWatch = 10) {
-    const watches = this.listWatches(principal)
-    const view = this.reconcile(principal.workspace)
-    const cutoff = this.now() - this.limitsOf(view.plan).historyDays * 86_400_000
-    return watches.map((watch) => {
-      const runs = this.store.runs.filter((run) => run.watchId === watch.id && run.workspaceId === principal.workspace.id)
-      const last = runs.reduce<(typeof runs)[number] | null>((best, run) => (!best || run.at > best.at ? run : best), null)
-      const changes = newestFirst(
-        this.store.changes.filter((change) => change.workspaceId === principal.workspace.id && change.subject === 'watch' && change.subjectId === watch.id && change.at >= cutoff),
-        (change) => change.at,
-      )
+  async watchBoard(principal: Principal, perWatch = 10) {
+    const watches = await this.listWatches(principal)
+    const view = await this.reconcile(principal.workspace)
+    const cutoff = this.now() - (await this.limitsOf(view.plan)).historyDays * 86_400_000
+    const board = []
+    for (const watch of watches) {
+      const last = await this.store.runs.latest(principal.workspace.id, watch.id)
+      const changes = newestFirst(await this.store.changes.list(principal.workspace.id, { subject: 'watch', subjectId: watch.id, from: cutoff }), (change) => change.at)
         .slice(0, perWatch)
         .map((change) => ({
           id: change.id,
@@ -1004,34 +1036,36 @@ export class CloudService {
           json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null,
           lines: Array.isArray(change.after) ? (change.after as string[]) : null,
         }))
-      return { ...watch, lastRun: last ? { at: last.at, status: last.status, error: last.error } : null, changes }
-    })
+      board.push({ ...watch, lastRun: last ? { at: last.at, status: last.status, error: last.error } : null, changes })
+    }
+    return board
   }
 
   async testChannel(principal: Principal, channelId: string): Promise<{ sent: true }> {
-    const channel = this.store.channels.find((item) => item.id === channelId && item.workspaceId === principal.workspace.id)
+    const channel = await this.store.channels.get(principal.workspace.id, channelId)
     if (!channel) throw new CloudError(404, 'channel', 'No such alert channel.')
     this.assertOwner(principal)
-    const view = this.reconcile(principal.workspace)
-    const max = this.limitsOf(view.plan).alertsPerHour
-    const recent = this.store.alertSends.filter((send) => send.channelId === channel.id && send.at > this.now() - 3600_000).length
+    const view = await this.reconcile(principal.workspace)
+    const max = (await this.limitsOf(view.plan)).alertsPerHour
+    const recent = await this.store.alertSends.countForChannel(principal.workspace.id, channel.id, this.now() - 3600_000)
     if (recent >= max) throw new CloudError(429, 'limit', `This channel already sent ${recent} alerts in the last hour. Try the test again later.`)
     const text = 'Sideglass Cloud test. If you can read this, the channel works.'
     await this.sendChannel(channel, text)
-    this.store.alertSends.push({ id: randomId('al'), workspaceId: principal.workspace.id, channelId: channel.id, watchId: null, subjectId: `test:${channel.id}`, at: this.now(), text })
+    await this.store.alertSends.add({ id: randomId('al'), workspaceId: principal.workspace.id, channelId: channel.id, watchId: null, subjectId: `test:${channel.id}`, at: this.now(), text })
     return { sent: true }
   }
 
-  putRule(principal: Principal, input: Record<string, unknown>) {
+  async putRule(principal: Principal, input: Record<string, unknown>) {
     this.assertOwner(principal)
     const subject: 'watch' | 'app' | null = input.subject === 'watch' || input.subject === 'app' ? input.subject : null
     const subjectId = typeof input.subjectId === 'string' ? input.subjectId : ''
     if (!subject || !subjectId) throw new CloudError(400, 'rule', 'Say which watch or app this rule is for.')
-    const view = this.reconcile(principal.workspace)
-    const maxDefault = this.limitsOf(view.plan).alertsPerHour
+    const view = await this.reconcile(principal.workspace)
+    const limits = await this.limitsOf(view.plan)
+    const maxDefault = limits.alertsPerHour
     const maxPerHour = Number.isInteger(input.maxPerHour) ? Number(input.maxPerHour) : maxDefault
     if (maxPerHour < 1 || maxPerHour > maxDefault) {
-      throw new CloudError(402, 'limit', `The ${this.limitsOf(view.plan).name} plan sends at most ${maxDefault} alerts an hour for one watch.`)
+      throw new CloudError(402, 'limit', `The ${limits.name} plan sends at most ${maxDefault} alerts an hour for one watch.`)
     }
     const rule: AlertRule = {
       id: randomId('rule'),
@@ -1043,33 +1077,32 @@ export class CloudService {
       quietEnd: minuteOf(input.quietEnd),
       maxPerHour,
     }
-    this.store.rules = this.store.rules.filter((item) => !(item.workspaceId === principal.workspace.id && item.subject === subject && item.subjectId === subjectId))
-    this.store.rules.push(rule)
+    await this.store.rules.put(rule)
     return rule
   }
 
-  listRules(principal: Principal) {
+  async listRules(principal: Principal) {
     this.assertOwner(principal)
-    return this.store.rules.filter((rule) => rule.workspaceId === principal.workspace.id)
+    return this.store.rules.list(principal.workspace.id)
   }
 
   async sendDigests(now = this.now()): Promise<number> {
     let sent = 0
-    for (const workspace of this.store.workspaces) {
+    for (const workspace of await this.store.workspaces.all()) {
       const week = weekKey(now)
-      if (this.store.digests.some((mark) => mark.workspaceId === workspace.id && mark.week === week)) continue
-      const user = this.store.users.find((item) => item.id === workspace.ownerId)
+      if (await this.store.digests.has(workspace.id, week)) continue
+      const user = await this.store.users.byId(workspace.ownerId)
       if (!user || user.deletion) continue
       const since = now - 7 * 86_400_000
-      const events = this.store.changes.filter((change) => change.workspaceId === workspace.id && change.at >= since && change.at <= now)
+      const events = await this.store.changes.list(workspace.id, { from: since, to: now })
       const sentences = await this.digestSentences(events)
       const text = renderDigest(this.origin, sentences)
-      const channels = this.store.channels.filter((channel) => channel.workspaceId === workspace.id && (channel.kind === 'email' || channel.kind === 'slack'))
+      const channels = (await this.store.channels.list(workspace.id)).filter((channel) => channel.kind === 'email' || channel.kind === 'slack')
       if (!channels.length && user.email && this.mailer) {
         await this.mailer.send({ to: user.email, subject: 'Sideglass weekly digest', text }).catch((error: Error) => console.error(`digest mail failed: ${error.message}`))
       }
       for (const channel of channels) await this.trySend(channel, text, 'Sideglass weekly digest')
-      this.store.digests.push({ workspaceId: workspace.id, week })
+      await this.store.digests.add(workspace.id, week)
       sent++
     }
     return sent
@@ -1077,8 +1110,8 @@ export class CloudService {
 
   async createShare(principal: Principal, input: { title?: unknown; calls?: unknown }): Promise<{ id: string; url: string }> {
     this.assertOwner(principal)
-    const view = this.reconcile(principal.workspace)
-    if (!this.limitsOf(view.plan).shareLinks) {
+    const view = await this.reconcile(principal.workspace)
+    if (!(await this.limitsOf(view.plan)).shareLinks) {
       throw new CloudError(402, 'limit', 'A share link lets someone open this capture in the browser without the file. The Free plan does not include it.')
     }
     const calls = Array.isArray(input.calls)
@@ -1088,32 +1121,37 @@ export class CloudService {
           .map((item) => ({ method: item.method, host: item.host, template: item.template }))
       : []
     const share = { id: randomId('sh'), workspaceId: principal.workspace.id, title: typeof input.title === 'string' ? input.title.slice(0, 120) : 'Capture', createdAt: this.now(), calls }
-    this.store.shares.push(share)
+    await this.store.shares.add(share)
     return { id: share.id, url: `${this.origin}/s/${share.id}` }
   }
 
-  getShare(id: string) {
-    const share = this.store.shares.find((item) => item.id === id)
+  async getShare(id: string) {
+    const share = await this.store.shares.byId(id)
     if (!share) throw new CloudError(404, 'share', 'This share link does not exist.')
     return { title: share.title, createdAt: share.createdAt, calls: share.calls }
   }
 
   /** Billing fold, grace expiry, deletion, listings, watches, held alerts, digest. */
   async tick(now = this.now()): Promise<{ skipped: boolean }> {
-    // The interval and the cron route can both call tick. A tick that is still running is not doubled.
+    // The cron and the cron route can both call tick. A tick that is still running is not doubled.
     if (this.ticking) return { skipped: true }
+    // Every cron delivery and the cron route build their own service, so the single flight is a D1 lease.
+    // It expires after TICK_LEASE_MS, so a run that died does not block the next one.
+    const started = Date.now()
+    if (!(await this.store.locks.claim('tick', started, started + TICK_LEASE_MS))) return { skipped: true }
     this.ticking = this.runTick(now)
     try {
       await this.ticking
     } finally {
       this.ticking = null
+      await this.store.locks.release('tick', started + TICK_LEASE_MS)
     }
     return { skipped: false }
   }
 
   private async runTick(now: number): Promise<void> {
     const steps: [string, () => unknown][] = [
-      ['billing', () => { for (const workspace of this.store.workspaces) this.reconcile(workspace) }],
+      ['billing', async () => { for (const workspace of await this.store.workspaces.all()) await this.reconcile(workspace) }],
       ['purge', () => this.purge(now)],
       ['listings', () => this.fetchDueListings(now)],
       ['watches', () => this.runDue(now)],
@@ -1149,20 +1187,19 @@ export class CloudService {
       suspendReason: null,
       phonesStoppedAt: null,
     }
-    this.store.users.push(user)
-    this.store.workspaces.push(workspace)
+    await this.store.users.put(user)
+    await this.store.workspaces.put(workspace)
     return user
   }
 
-  private workspaceOfUser(user: User): Workspace {
-    const workspace = this.store.workspaces.find((item) => item.ownerId === user.id)
+  private async workspaceOfUser(user: User): Promise<Workspace> {
+    const [workspace] = await this.store.workspaces.byOwner(user.id)
     if (!workspace) throw new CloudError(500, 'workspace', 'This account has no workspace.')
     return workspace
   }
 
-  private async issueSession(user: User, workspace: Workspace): Promise<string> {
-    const token = `sg_sess_${randomToken(32)}`
-    this.store.sessions.push({
+  private async issueSession(user: User, workspace: Workspace, token = newSessionToken()): Promise<string> {
+    await this.store.sessions.put({
       id: randomId('se'),
       userId: user.id,
       workspaceId: workspace.id,
@@ -1186,77 +1223,84 @@ export class CloudService {
     if (!this.adminToken || !safeEqual(token, this.adminToken)) throw new CloudError(401, 'admin', 'Admin sign-in did not match.')
   }
 
-  private mustWorkspace(id: string): Workspace {
-    const workspace = this.store.workspaces.find((item) => item.id === id)
+  private async mustWorkspace(id: string): Promise<Workspace> {
+    const workspace = await this.store.workspaces.byId(id)
     if (!workspace) throw new CloudError(404, 'workspace', 'No such workspace.')
     return workspace
   }
 
-  private mustWatch(principal: Principal, watchId: string): Watch {
+  private async mustWatch(principal: Principal, watchId: string): Promise<Watch> {
     this.assertOwner(principal)
-    const watch = this.store.watches.find((item) => item.id === watchId && item.workspaceId === principal.workspace.id)
+    const watch = await this.store.watches.get(principal.workspace.id, watchId)
     if (!watch) throw new CloudError(404, 'watch', 'No such watch.')
     return watch
   }
 
-  private reconcile(workspace: Workspace) {
-    const notices = this.store.notices.filter((notice) => notice.workspaceId === workspace.id)
-    const view = foldBilling(notices, this.now())
+  private async reconcile(workspace: Workspace): Promise<BillingView> {
+    const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
+    let changed = false
     if (view.customerId && view.customerId !== workspace.customerId) {
       workspace.customerId = view.customerId
+      changed = true
     }
+    await this.applyCapacity(workspace, view.plan)
     if (workspace.appliedPlan !== view.plan) {
-      this.applyCapacity(workspace, view.plan)
       workspace.appliedPlan = view.plan
-    } else this.applyCapacity(workspace, view.plan)
+      changed = true
+    }
+    if (changed) await this.store.workspaces.put(workspace)
     return view
   }
 
   /** A read that still expires grace and cancellation, used where we already hold the principal. */
-  private viewOnly(principal: Principal) {
-    const view = this.reconcile(principal.workspace)
-    const limits = this.limitsOf(view.plan)
-    const watches = this.store.watches.filter((watch) => watch.workspaceId === principal.workspace.id)
-    const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
+  private async viewOnly(principal: Principal) {
+    const view = await this.reconcile(principal.workspace)
+    const limits = await this.limitsOf(view.plan)
+    const watches = await this.store.watches.list(principal.workspace.id)
+    const apps = await this.store.apps.list(principal.workspace.id)
     return {
       plan: view.plan,
-      planName: this.planRecord(view.plan).name,
+      planName: (await this.planRecord(view.plan)).name,
       billingEnabled: this.enforcePlans,
       status: view.status,
       periodEnd: view.periodEnd,
       graceUntil: view.graceUntil,
       limits,
       usage: { watches: watches.length, trackedApps: apps.length },
-      phonesRunning: this.phonesRunning(principal.workspace, view.plan),
+      phonesRunning: await this.phonesRunning(principal.workspace, view.plan),
       asOf: this.now(),
     }
   }
 
-  private applyCapacity(workspace: Workspace, plan: PlanId): void {
-    const limits = this.limitsOf(plan)
-    const choice = this.store.choices.find((item) => item.workspaceId === workspace.id)
-    const watches = this.store.watches.filter((watch) => watch.workspaceId === workspace.id)
+  /** Pauses what is over the plan, in the order the workspace chose, and unpauses the rest. Writes only rows that changed. */
+  private async applyCapacity(workspace: Workspace, plan: PlanId): Promise<void> {
+    const limits = await this.limitsOf(plan)
+    const choice = await this.store.choices.get(workspace.id)
+    const watches = await this.store.watches.list(workspace.id)
     let active = 0
     for (const watch of orderBy(watches, choice?.watchIds, (watch) => watch.createdAt)) {
+      const before = [watch.paused, watch.pauseReason, watch.pauseDetail].join('\n')
       if (isHeld(watch)) {
         watch.paused = true
-        continue
-      }
-      const wanted = !choice || choice.watchIds.includes(watch.id)
-      if (wanted && active < limits.watches) {
-        watch.paused = false
-        watch.pauseReason = null
-        watch.pauseDetail = null
-        active++
       } else {
-        watch.paused = true
-        watch.pauseReason = 'plan'
-        watch.pauseDetail = `The ${limits.name} plan keeps ${limits.watches} watches active. Choose which ones stay on. The watch and its history are kept.`
+        const wanted = !choice || choice.watchIds.includes(watch.id)
+        if (wanted && active < limits.watches) {
+          watch.paused = false
+          watch.pauseReason = null
+          watch.pauseDetail = null
+          active++
+        } else {
+          watch.paused = true
+          watch.pauseReason = 'plan'
+          watch.pauseDetail = `The ${limits.name} plan keeps ${limits.watches} watches active. Choose which ones stay on. The watch and its history are kept.`
+        }
       }
+      if ([watch.paused, watch.pauseReason, watch.pauseDetail].join('\n') !== before) await this.store.watches.put(watch)
     }
-    const apps = this.store.apps.filter((app) => app.workspaceId === workspace.id)
+    const apps = await this.store.apps.list(workspace.id)
     let appsActive = 0
     for (const app of orderBy(apps, choice?.appIds, (app) => app.createdAt)) {
+      const before = [app.paused, app.pauseReason].join('\n')
       const wanted = !choice || choice.appIds.includes(app.id)
       if (wanted && appsActive < limits.trackedApps) {
         app.paused = false
@@ -1266,12 +1310,13 @@ export class CloudService {
         app.paused = true
         app.pauseReason = `The ${limits.name} plan keeps ${limits.trackedApps} tracked apps active. Choose which ones stay on. Listings already fetched are kept.`
       }
+      if ([app.paused, app.pauseReason].join('\n') !== before) await this.store.apps.put(app)
     }
   }
 
-  private phonesRunning(workspace: Workspace, plan: PlanId): boolean {
+  private async phonesRunning(workspace: Workspace, plan: PlanId): Promise<boolean> {
     if (workspace.suspendedAt || workspace.phonesStoppedAt) return false
-    return this.limitsOf(plan).phones > 0
+    return (await this.limitsOf(plan)).phones > 0
   }
 
   private pauseText(watch: Watch, workspace: Workspace): string {
@@ -1298,8 +1343,12 @@ export class CloudService {
     }
   }
 
-  private blocked(host: string): boolean {
-    return this.store.blocks.some((block) => host === block.host || host.endsWith(`.${block.host}`))
+  private async blocked(host: string): Promise<boolean> {
+    return (await this.store.blocks.list()).some((block) => host === block.host || host.endsWith(`.${block.host}`))
+  }
+
+  private async fingerprints(): Promise<SdkRule[]> {
+    return (await this.store.settings.fingerprints()) ?? DEFAULT_FINGERPRINTS
   }
 
   private async sealHeaders(workspace: Workspace, input: unknown): Promise<StoredHeader[]> {
@@ -1320,6 +1369,7 @@ export class CloudService {
     return headers
   }
 
+  /** Calls the watch once and records the run. Changes `watch` in place; runDue puts it back. */
   private async runOne(workspace: Workspace, watch: Watch, now: number): Promise<void> {
     const headers: Record<string, string> = {}
     for (const header of watch.headers) {
@@ -1330,7 +1380,7 @@ export class CloudService {
     try {
       response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'manual' })
     } catch (error) {
-      this.finishRun(watch, now, null, 0, (error as Error).message, null)
+      await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1338,11 +1388,10 @@ export class CloudService {
     const bytes = text.length
     if (response.status === 429 || response.status >= 500) {
       const until = now + Math.min(3600_000, 60_000 * 2)
-      const current = this.store.hostBackoffs.find((item) => item.host === watch.host)
-      if (current) current.until = Math.max(current.until, until)
-      else this.store.hostBackoffs.push({ host: watch.host, until })
+      const current = await this.store.hosts.backoff(watch.host)
+      await this.store.hosts.putBackoff({ host: watch.host, until: current ? Math.max(current.until, until) : until })
       watch.nextRunAt = until
-      this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null)
+      await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null)
       return
     }
     if (response.status === 401 || response.status === 403) {
@@ -1352,7 +1401,7 @@ export class CloudService {
         watch.pauseReason = 'auth'
         watch.pauseDetail = `${watch.host} answered ${response.status} three times in a row. Update the captured login, then resume the watch.`
       }
-      this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null)
+      await this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null)
       if (!watch.paused) watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1361,7 +1410,7 @@ export class CloudService {
     // The first response is the baseline. A diff starts on the next run.
     if (!watch.lastBodyCipher) {
       watch.lastBodyCipher = await encryptText(this.masterKey, workspace.wrappedKey, kept)
-      this.finishRun(watch, now, response.status, bytes, null, null)
+      await this.finishRun(watch, now, response.status, bytes, null, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1369,7 +1418,7 @@ export class CloudService {
     const diff = diffBody(previous, kept, watch.ignoreKeys)
     await this.noteDiff(workspace, watch, diff, now)
     watch.lastBodyCipher = await encryptText(this.masterKey, workspace.wrappedKey, kept)
-    this.finishRun(watch, now, response.status, bytes, null, diff)
+    await this.finishRun(watch, now, response.status, bytes, null, diff)
     watch.nextRunAt = now + watch.everySeconds * 1000
   }
 
@@ -1392,45 +1441,45 @@ export class CloudService {
       if (!watch.suggestionSent) {
         watch.suggestionSent = true
         const summary = `${watch.name} changes on every run. Ignore ${paths.join(', ')} instead of alerting each time.`
-        this.addChange(workspace.id, 'watch', watch.id, 'ignore-suggestion', summary, null, paths)
+        await this.addChange(workspace.id, 'watch', watch.id, 'ignore-suggestion', summary, null, paths)
         await this.deliver(workspace, 'watch', watch.id, 'ignore-suggestion', summary, watch.id)
       }
       return
     }
     const summary = diff.kind === 'json' ? `${watch.name}: ${diff.changes.length} JSON field${diff.changes.length === 1 ? '' : 's'} changed` : `${watch.name}: the response text changed`
-    const change = this.addChange(workspace.id, 'watch', watch.id, 'response', summary, diff.kind === 'json' ? diff.changes : null, diff.kind === 'text' ? diff.lines : null)
+    const change = await this.addChange(workspace.id, 'watch', watch.id, 'response', summary, diff.kind === 'json' ? diff.changes : null, diff.kind === 'text' ? diff.lines : null)
     await this.deliver(workspace, 'watch', watch.id, 'response', change.summary, watch.id)
   }
 
-  private finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff): void {
-    this.store.runs.push({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff })
+  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff): Promise<void> {
+    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff })
   }
 
-  private addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown): ChangeEvent {
+  private async addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown): Promise<ChangeEvent> {
     const change: ChangeEvent = { id: randomId('chng'), workspaceId, subject, subjectId, at: this.now(), type, summary, before, after }
-    this.store.changes.push(change)
+    await this.store.changes.add(change)
     return change
   }
 
   private async deliver(workspace: Workspace, subject: 'app' | 'watch', subjectId: string, type: string, text: string, watchId: string | null): Promise<void> {
     if (this.rawSecretIn(text)) return
-    const rules = this.store.rules.filter((rule) => rule.workspaceId === workspace.id && rule.subject === subject)
+    const rules = (await this.store.rules.list(workspace.id)).filter((rule) => rule.subject === subject)
     const rule = rules.find((item) => item.subjectId === subjectId) ?? rules.find((item) => item.subjectId === '*')
     if (rule && rule.changeTypes.length && !rule.changeTypes.includes(type)) return
-    const view = foldBilling(this.store.notices.filter((notice) => notice.workspaceId === workspace.id), this.now())
-    const max = rule?.maxPerHour ?? this.limitsOf(view.plan).alertsPerHour
+    const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
+    const max = rule?.maxPerHour ?? (await this.limitsOf(view.plan)).alertsPerHour
     const key = watchId ?? subjectId
-    const recent = this.store.alertSends.filter((send) => send.workspaceId === workspace.id && (send.subjectId ?? send.watchId) === key && send.at > this.now() - 3600_000).length
+    const recent = await this.store.alertSends.countForSubject(workspace.id, key, this.now() - 3600_000)
     if (recent >= max) return
     const quiet = rule ? quietUntil(rule.quietStart, rule.quietEnd, this.now()) : null
-    for (const channel of this.store.channels.filter((item) => item.workspaceId === workspace.id)) {
+    for (const channel of await this.store.channels.list(workspace.id)) {
       if (quiet) {
-        this.store.held.push({ id: randomId('hold'), workspaceId: workspace.id, channelId: channel.id, watchId, at: this.now(), notBefore: quiet, text })
+        await this.store.held.add({ id: randomId('hold'), workspaceId: workspace.id, channelId: channel.id, watchId, at: this.now(), notBefore: quiet, text })
         continue
       }
       // A failing channel is recorded on the channel. It does not stop the other channels or the run.
       if (!(await this.trySend(channel, text))) continue
-      this.store.alertSends.push({ id: randomId('al'), workspaceId: workspace.id, channelId: channel.id, watchId, subjectId: key, at: this.now(), text })
+      await this.store.alertSends.add({ id: randomId('al'), workspaceId: workspace.id, channelId: channel.id, watchId, subjectId: key, at: this.now(), text })
     }
   }
 
@@ -1444,8 +1493,11 @@ export class CloudService {
       const response = await this.outboundFetch(channel.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), redirect: 'manual' })
       if (!response.ok) throw new CloudError(502, 'channel', `The channel answered ${response.status}.`)
     }
-    channel.lastError = null
-    channel.lastErrorAt = null
+    if (channel.lastError || channel.lastErrorAt) {
+      channel.lastError = null
+      channel.lastErrorAt = null
+      await this.store.channels.put(channel)
+    }
   }
 
   /** sendChannel for the scheduler: a failure is recorded on the channel instead of thrown. */
@@ -1456,6 +1508,7 @@ export class CloudService {
     } catch (error) {
       channel.lastError = (error as Error).message
       channel.lastErrorAt = this.now()
+      await this.store.channels.put(channel)
       return false
     }
   }
@@ -1465,13 +1518,11 @@ export class CloudService {
   }
 
   private async flushHeld(now: number): Promise<void> {
-    const ready = this.store.held.filter((alert) => alert.notBefore <= now)
-    this.store.held = this.store.held.filter((alert) => alert.notBefore > now)
-    for (const alert of ready) {
-      const channel = this.store.channels.find((item) => item.id === alert.channelId)
+    for (const alert of await this.store.held.takeReady(now)) {
+      const channel = await this.store.channels.get(alert.workspaceId, alert.channelId)
       if (!channel) continue
       if (!(await this.trySend(channel, alert.text))) continue
-      this.store.alertSends.push({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, at: now, text: alert.text })
+      await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, at: now, text: alert.text })
     }
   }
 
@@ -1488,12 +1539,12 @@ export class CloudService {
     }
   }
 
-  private async recordVersionDiff(workspace: Workspace, previous: Analysis, next: Analysis, packageName: string): Promise<void> {
+  private async recordVersionDiff(workspace: Workspace, previous: Analysis, next: Analysis, packageName: string, fingerprints: SdkRule[]): Promise<void> {
     const endpoints = (analysis: Analysis) => analysis.hosts.flatMap((host) => analysis.paths.map((path) => `${host}${path.startsWith('/') ? '' : '/'}${path}`))
     const groups: { type: string; summary: string; before: unknown; after: unknown }[] = []
     const endpointDiff = diffObfuscated(endpoints(previous), endpoints(next))
     if (endpointDiff.added.length || endpointDiff.removed.length) groups.push({ type: 'endpoints', summary: `${next.packageName}: endpoints changed`, before: endpointDiff.removed, after: endpointDiff.added })
-    const sdkDiff = diffExact(this.sdksOf(previous), this.sdksOf(next))
+    const sdkDiff = diffExact(this.sdksOf(previous, fingerprints), this.sdksOf(next, fingerprints))
     if (sdkDiff.added.length || sdkDiff.removed.length) groups.push({ type: 'sdks', summary: `${next.packageName}: SDKs changed`, before: sdkDiff.removed, after: sdkDiff.added })
     const permissionDiff = diffExact(previous.permissions, next.permissions)
     if (permissionDiff.added.length || permissionDiff.removed.length) groups.push({ type: 'permissions', summary: `${next.packageName}: permissions changed`, before: permissionDiff.removed, after: permissionDiff.added })
@@ -1501,48 +1552,26 @@ export class CloudService {
     if (stringDiff.added.length || stringDiff.removed.length) groups.push({ type: 'strings', summary: `${next.packageName}: user-facing strings changed`, before: stringDiff.removed, after: stringDiff.added })
     const secretDiff = diffExact(previous.secrets.map((secret) => secret.masked), next.secrets.map((secret) => secret.masked))
     if (secretDiff.added.length) groups.push({ type: 'secrets', summary: `${next.packageName}: new secret-shaped strings, shown masked`, before: [], after: next.secrets })
-    const tracked = this.store.apps.find((app) => app.workspaceId === workspace.id && app.packageName === packageName)
+    const tracked = await this.store.apps.byPackage(workspace.id, packageName)
     for (const group of groups) {
-      const change = this.addChange(workspace.id, 'app', tracked?.id ?? next.id, group.type, group.summary, group.before, group.after)
+      const change = await this.addChange(workspace.id, 'app', tracked?.id ?? next.id, group.type, group.summary, group.before, group.after)
       await this.deliver(workspace, 'app', packageName, group.type, change.summary, null)
     }
   }
 
-  private sdksOf(analysis: Analysis): string[] {
-    return matchSdks(this.store.fingerprints ?? DEFAULT_FINGERPRINTS, analysis.hosts, analysis.packageHits)
+  private sdksOf(analysis: Analysis, fingerprints: SdkRule[]): string[] {
+    return matchSdks(fingerprints, analysis.hosts, analysis.packageHits)
   }
 
-  private publicAnalysis(analysis: Analysis) {
-    return { ...analysis, sdks: this.sdksOf(analysis), secrets: analysis.secrets }
+  private publicAnalysis(analysis: Analysis, fingerprints: SdkRule[]) {
+    return { ...analysis, sdks: this.sdksOf(analysis, fingerprints), secrets: analysis.secrets }
   }
 
-  private eraseWorkspace(workspaceId: string): void {
-    const drop = <T extends { workspaceId: string }>(rows: T[]) => rows.filter((row) => row.workspaceId !== workspaceId)
-    this.store.workspaces = this.store.workspaces.filter((workspace) => workspace.id !== workspaceId)
-    this.store.tokens = drop(this.store.tokens)
-    this.store.notices = this.store.notices.filter((notice) => notice.workspaceId !== workspaceId)
-    this.store.apps = drop(this.store.apps)
-    this.store.snapshots = drop(this.store.snapshots)
-    this.store.changes = drop(this.store.changes)
-    this.store.watches = drop(this.store.watches)
-    this.store.runs = drop(this.store.runs)
-    this.store.channels = drop(this.store.channels)
-    this.store.rules = drop(this.store.rules)
-    this.store.alertSends = drop(this.store.alertSends)
-    this.store.held = drop(this.store.held)
-    this.store.analyses = drop(this.store.analyses)
-    this.store.choices = drop(this.store.choices)
-    this.store.digests = drop(this.store.digests)
-    this.store.shares = drop(this.store.shares)
-  }
-
-  private pruneRuns(now: number): void {
-    this.store.runs = this.store.runs.filter((run) => {
-      const workspace = this.store.workspaces.find((item) => item.id === run.workspaceId)
-      if (!workspace) return false
-      const view = foldBilling(this.store.notices.filter((notice) => notice.workspaceId === workspace.id), now)
-      return run.at >= now - this.limitsOf(view.plan).historyDays * 86_400_000
-    })
+  private async pruneRuns(now: number): Promise<void> {
+    for (const workspace of await this.store.workspaces.all()) {
+      const view = foldBilling(await this.store.notices.list(workspace.id), now)
+      await this.store.runs.prune(workspace.id, now - (await this.limitsOf(view.plan)).historyDays * 86_400_000)
+    }
   }
 }
 
@@ -1582,6 +1611,10 @@ function minuteOf(input: unknown): number | null {
   const [hour, minute] = input.split(':').map(Number)
   if (hour > 23 || minute > 59) return null
   return hour * 60 + minute
+}
+
+function newSessionToken(): string {
+  return `sg_sess_${randomToken(32)}`
 }
 
 /** Paused for a reason the plan picker does not decide: failing auth, the block list, or the user. */
