@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
 import { NetworkExitSettings } from './NetworkExit'
 import { UpdateSettings } from './Update'
+import { AccountSettings } from './Account'
 import { AnalyticsSettings } from './Analytics'
 
 /**
@@ -157,6 +158,7 @@ export function SettingsDialog({
           <h3>Updates</h3>
           <UpdateSettings />
           <AnalyticsSettings />
+          <AccountSettings />
         </div>
       </div>
     </div>

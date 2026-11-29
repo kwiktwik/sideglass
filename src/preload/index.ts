@@ -78,6 +78,11 @@ contextBridge.exposeInMainWorld('api', {
   installUpdate: invoke('update:install'),
   cancelUpdateInstall: invoke('update:cancel-install'),
   openReleaseNotes: invoke('update:notes'),
+  accountState: invoke('account:state'),
+  signIn: invoke('account:sign-in'),
+  openSignIn: invoke('account:open'),
+  cancelSignIn: invoke('account:cancel'),
+  signOut: invoke('account:sign-out'),
   on: (channel: string, cb: (...args: unknown[]) => void) => {
     const listener = (_: unknown, ...args: unknown[]) => cb(...args)
     ipcRenderer.on(channel, listener)

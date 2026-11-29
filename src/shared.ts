@@ -14,11 +14,13 @@ import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
+import type { AccountState, AccountUser, AccountWorkspace } from './main/account'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
 export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
+export type { AccountState, AccountUser, AccountWorkspace }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
@@ -218,6 +220,15 @@ export interface Api {
   cancelUpdateInstall(): Promise<void>
   /** Open the new version's release page in the browser. */
   openReleaseNotes(): Promise<void>
+  /** Sideglass Cloud sign-in. `available` is false in builds with no cloud and on the lab server. */
+  accountState(): Promise<AccountState>
+  /** Start the device-code sign-in: opens the browser and returns while it waits for approval. */
+  signIn(): Promise<AccountState>
+  /** Open the approval page again, while waiting. */
+  openSignIn(): Promise<void>
+  cancelSignIn(): Promise<AccountState>
+  /** Delete the token on this computer and revoke it on the server. */
+  signOut(): Promise<AccountState>
   on(channel: 'progress', cb: (p: Progress) => void): () => void
   on(channel: 'setup-log', cb: (line: string) => void): () => void
   on(channel: 'exchanges', cb: (batch: ExchangeSummary[]) => void): () => void
@@ -235,6 +246,7 @@ export interface Api {
   on(channel: 'app-refusal', cb: (refusal: Refusal) => void): () => void
   on(channel: 'code-progress', cb: (progress: CodeProgress) => void): () => void
   on(channel: 'update-state', cb: (state: UpdateState) => void): () => void
+  on(channel: 'account-state', cb: (state: AccountState) => void): () => void
 }
 
 declare global {

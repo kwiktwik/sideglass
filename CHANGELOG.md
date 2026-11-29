@@ -10,6 +10,9 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Optional Sideglass Cloud sign-in (Settings → Sideglass Cloud) by the device-code flow: the browser
+  approves, the token is kept with the OS keychain, and signing out revokes it on the server. Builds
+  without `SIDEGLASS_CLOUD_URL` have no sign-in. See `docs/account.md`.
 - `CONTRIBUTING.md`, `SECURITY.md`, this changelog, issue templates and a pull request template.
 - README: prerequisites table, clone-to-setup quick start, and how the Android SDK and Java are
   found or downloaded.

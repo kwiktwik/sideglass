@@ -1,6 +1,8 @@
 import { writeFileSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, Notification, safeStorage, shell } from 'electron'
+import { Account, cloudOrigin } from './account'
 import { Controller, unusedFolderIn, type Host } from './controller'
 import { Analytics, buildConfig, errorAreaForChannel, featureForChannel, featuresForMcpTool } from './analytics'
 import { classifyError, FEATURES } from './analytics-schema'
@@ -192,6 +194,21 @@ ipcMain.handle('analytics:feature', (_, feature: unknown) => {
   if ((FEATURES as readonly unknown[]).includes(feature)) analytics.featureUsed(feature as (typeof FEATURES)[number])
 })
 
+// Sideglass Cloud sign-in (desktop only). No cloud URL in the build or SIDEGLASS_CLOUD_URL: no sign-in.
+// Nothing local waits for it or asks for it.
+const account = new Account({
+  origin: cloudOrigin(process.env.SIDEGLASS_CLOUD_URL || (typeof __SIDEGLASS_CLOUD_URL__ === 'string' ? __SIDEGLASS_CLOUD_URL__ : '')),
+  file: join(app.getPath('userData'), 'account.json'),
+  cipher: tokenCipher,
+  openExternal: (url) => shell.openExternal(url),
+  deviceName: `Sideglass on ${hostname()}`,
+  send,
+  log: (line) => controller.log(line),
+})
+for (const [channel, handler] of Object.entries(account.handlers)) {
+  ipcMain.handle(channel, (_, ...args: unknown[]) => handler(...args))
+}
+
 // Auto-update (desktop only; the lab server has none). Restarts only on the user's say-so.
 const updater = new Updater({
   activity: () => controller.activity(),
@@ -215,6 +232,7 @@ app.whenReady().then(() => {
   analytics.track({ event: 'app_opened' })
   createWindow()
   updater.start()
+  void account.start()
   // MCP for agents (Claude Code, Cursor...), on this computer only. SIDEGLASS_MCP=0 turns it off.
   if (process.env.SIDEGLASS_MCP !== '0') {
     startMcpHttp(controller, {

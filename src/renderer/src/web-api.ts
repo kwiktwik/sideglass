@@ -200,6 +200,12 @@ export function installWebApi(): void {
     installUpdate: async () => ({ started: false, decision: { kind: 'now' } }),
     cancelUpdateInstall: async () => undefined,
     openReleaseNotes: async () => undefined,
+    // Cloud sign-in is desktop only: a lab server has no account.
+    accountState: async () => ({ available: false }),
+    signIn: async () => ({ available: false }),
+    openSignIn: async () => undefined,
+    cancelSignIn: async () => ({ available: false }),
+    signOut: async () => ({ available: false }),
     // A lab server sends no analytics, so the browser never asks.
     analyticsState: async () => ({ available: false, consent: 'off' }),
     setAnalytics: async () => ({ available: false, consent: 'off' }),

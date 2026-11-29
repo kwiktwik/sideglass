@@ -8,6 +8,8 @@ export default defineConfig({
     define: {
       __SIDEGLASS_ANALYTICS_HOST__: JSON.stringify(process.env.SIDEGLASS_ANALYTICS_HOST ?? ''),
       __SIDEGLASS_ANALYTICS_KEY__: JSON.stringify(process.env.SIDEGLASS_ANALYTICS_KEY ?? ''),
+      // Sideglass Cloud (docs/account.md). Missing: no sign-in in this build.
+      __SIDEGLASS_CLOUD_URL__: JSON.stringify(process.env.SIDEGLASS_CLOUD_URL ?? ''),
     },
     build: {
       // Tango is ESM-only. Bundle it into the main process instead of require().
