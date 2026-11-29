@@ -47,6 +47,12 @@ left; the phone is on the right, and you click and drag on it to use it.
 - **Refused TLS:** hosts that rejected our certificate, which usually means certificate
   pinning. On the rooted virtual phone, **Unpin** (or **Retry with unpinning**) restarts
   that app under Frida so those calls can be read.
+- **HTTP/3 (QUIC):** the proxy only carries TCP, so on a rooted phone Sideglass rejects UDP 443
+  (iptables, removed again on stop for a USB phone) and apps fall back to HTTP/2, which shows
+  up. The Phone bar says **QUIC off**, **QUIC off (IPv4 only)** when ip6tables did not take, or **QUIC not blocked** when the phone kernel has no
+  iptables filter table (the Redroid image on the lab box is one). `block_quic` turns it on or off.
+  Chrome also gets `--disable-quic` in its command-line file, which stays on the phone after Sideglass quits. Capturing real UDP/QUIC would take a MASQUE or SOCKS5 UDP
+  relay plus a QUIC terminator that trusts our CA; not built.
 - **Phone:** live H.264 video; press, drag, long-press, scroll, and type with the keyboard.
   If the video stream cannot start, it falls back to screenshots (click = tap, drag = swipe).
 - **Record:** **● Record** in the phone toolbar records the screen to a video; **■ Stop** asks where to
@@ -215,7 +221,7 @@ An agent can then drive the phone and read what it sent:
 
 | Group | Tools |
 |---|---|
-| Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
+| Phone | `status`, `start_phone`, `block_quic`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
 | Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `ws_frames` (WebSocket messages), `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |

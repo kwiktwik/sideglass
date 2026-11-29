@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- HTTP/3 handling: on a rooted phone, UDP 443 is rejected so QUIC apps fall back to TCP and show in the capture. The Phone bar shows **QUIC off** (or **QUIC not blocked**), `status` reports it, and a new `block_quic` MCP tool turns it on or off.
 - WebSocket frame capture (T-4): each connection now shows as a request, and its **Messages** tab lists every frame with direction, time, size and decoded body (JSON pretty-printed, binary as protobuf field numbers or by type with a loaded `.proto`). Handles masking, fragmentation, ping/pong, close and permessage-deflate; the newest 500 frames per connection are kept for the live session. New MCP tool `ws_frames`.
 - Settings → Sideglass Cloud: after a downgrade, "Choose which stay active" lists every cloud watch and tracked app with a checkbox. The plan's limit is shown and enforced by the server; unticked items are paused, not deleted.
 - Screen-flow map (T-2): a Screens tab and `screen_map` MCP tool. Each screen the app shows becomes one node (same activity and layout, text ignored) with its screenshot, UI tree and the calls it made; the taps between screens are the edges, in order. Saved with the session, exports as PNG and JSON.

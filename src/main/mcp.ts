@@ -219,6 +219,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           requests: s ? s.proxy.exchanges.size : 0,
           refusedTls: s ? s.proxy.tlsFailures.length : 0,
           hooks: s?.device ? s.hooksState() : null,
+          quic: s?.device ? s.hooksState().quic ?? null : null,
           recording: s?.recordingState() ?? null,
           networkExit: controller.upstream.state,
         })
@@ -685,6 +686,16 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         if (pkg && !pid) return fail(`${pkg} is not running.`)
         return text(await adb().shell(`logcat -d -t ${n}${pid ? ` --pid=${pid}` : ''}`, 30_000))
       }),
+  )
+
+  server.registerTool(
+    'block_quic',
+    {
+      description:
+        'Reject HTTP/3 (UDP 443) on the rooted phone so apps fall back to HTTP/2 over TCP and their calls are captured. On by default at start; pass block=false to allow QUIC again. Returns the state; "unavailable" means the phone kernel has no iptables filter table.',
+      inputSchema: { block: z.boolean().optional().describe('Default true') },
+    },
+    ({ block }) => guarded(async () => text(await session().setQuicBlocked(block ?? true))),
   )
 
   server.registerTool('start_recording', { description: 'Start recording the phone screen to a video.' }, () =>

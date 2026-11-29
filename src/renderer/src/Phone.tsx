@@ -41,11 +41,13 @@ export function Phone({
   const [hooksMsg, setHooksMsg] = useState('')
   /** Root on this phone: the virtual phone always; a USB or network device when it allowed root. */
   const [rooted, setRooted] = useState(mode === 'virtual')
+  const [quic, setQuic] = useState<{ state: string; reason?: string } | undefined>()
   const [refusal, setRefusal] = useState<Refusal | null>(null)
   useEffect(() => void window.api.apps().then(setApps), [])
   useEffect(() => {
-    const showHooks = (s: { enabled: boolean; ready: boolean; starting: boolean; message: string; rooted?: boolean }) => {
+    const showHooks = (s: { enabled: boolean; ready: boolean; starting: boolean; message: string; rooted?: boolean; quic?: { state: string; reason?: string } }) => {
       if (s.rooted !== undefined) setRooted(s.rooted)
+      if (s.quic !== undefined) setQuic(s.quic)
       setHooksOn(s.enabled)
       setHooksStarting(s.starting)
       // Only an enabled switch that failed to start is "unavailable". Turning it off is not a failure.
@@ -144,6 +146,21 @@ export function Phone({
           >
             Hooks {hooksOn ? (hooksStarting ? 'starting…' : 'on') : 'off'}
           </button>
+        )}
+        {quic?.state === 'blocked' && (
+          <span className="muted" title="UDP 443 is rejected on the phone so apps fall back from HTTP/3 to HTTP/2 over TCP, which Sideglass can capture.">
+            QUIC off
+          </span>
+        )}
+        {quic?.state === 'partial' && (
+          <span className="muted" title={`HTTP/3 is blocked over IPv4 only (${quic.reason ?? 'ip6tables failed'}). Apps may still use QUIC over IPv6 and not show those calls.`}>
+            QUIC off (IPv4 only)
+          </span>
+        )}
+        {quic?.state === 'unavailable' && (
+          <span className="muted" title={`Could not block HTTP/3 on this phone${quic.reason ? `: ${quic.reason}` : ''}. Apps that use QUIC and ignore the proxy may not show their calls.`}>
+            QUIC not blocked
+          </span>
         )}
         <label title="Spawn the next app with the unpinning script when Hooks are off. Needs the rooted virtual phone.">
           <input type="checkbox" checked={unpin} onChange={(e) => setUnpin(e.target.checked)} />
