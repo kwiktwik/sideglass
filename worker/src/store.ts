@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, gt, gte, lt, lte, or, sql, type SQL } from 'drizzle-orm'
+import { and, asc, desc, eq, getTableColumns, gt, gte, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1'
 import type { SQLiteTable } from 'drizzle-orm/sqlite-core'
 import type {
@@ -68,19 +68,30 @@ export interface Store {
     removeForUser(userId: string): Promise<void>
   }
   magicLinks: {
-    byHash(tokenHash: string): Promise<MagicLink | null>
     put(link: MagicLink): Promise<void>
+    /** Marks an unused, unexpired link used in one statement. Null when it was already used, expired, or unknown, so only one caller wins. */
+    claim(tokenHash: string, now: number): Promise<MagicLink | null>
     removeByHash(tokenHash: string): Promise<void>
   }
   devices: {
     byHash(deviceHash: string): Promise<DeviceGrant | null>
     pendingByCode(userCode: string): Promise<DeviceGrant | null>
     put(grant: DeviceGrant): Promise<void>
+    /** Approves a grant only while it is still pending. False when another approval got there first. */
+    approve(grant: DeviceGrant): Promise<boolean>
+    /** Clears the sealed session only if it is still `sealed`. True for exactly one caller. */
+    takeSession(deviceHash: string, sealed: string): Promise<boolean>
   }
   oauthStates: {
-    find(provider: string, state: string): Promise<OAuthState | null>
     put(state: OAuthState): Promise<void>
-    remove(id: string): Promise<void>
+    /** Deletes the state and returns it, in one statement, so a state is used once. */
+    take(provider: string, state: string): Promise<OAuthState | null>
+  }
+  /** Named leases across Worker invocations, such as the cron tick. */
+  locks: {
+    /** True when the lease was free or expired and is now held until `until`. */
+    claim(name: string, now: number, until: number): Promise<boolean>
+    release(name: string): Promise<void>
   }
   tokens: {
     /** The token itself is the credential. */
@@ -293,7 +304,14 @@ export function d1Store(binding: D1Database): Store {
     },
 
     magicLinks: {
-      byHash: async (tokenHash) => first(await db.select().from(t.magicLinks).where(eq(t.magicLinks.tokenHash, tokenHash))),
+      claim: async (tokenHash, now) =>
+        first(
+          await db
+            .update(t.magicLinks)
+            .set({ usedAt: now })
+            .where(and(eq(t.magicLinks.tokenHash, tokenHash), isNull(t.magicLinks.usedAt), gt(t.magicLinks.expiresAt, now)))
+            .returning(),
+        ),
       put: (link) => upsert(t.magicLinks, link, t.magicLinks.id),
       removeByHash: async (tokenHash) => {
         await db.delete(t.magicLinks).where(eq(t.magicLinks.tokenHash, tokenHash))
@@ -305,13 +323,42 @@ export function d1Store(binding: D1Database): Store {
       pendingByCode: async (userCode) =>
         first(await db.select().from(t.deviceGrants).where(and(eq(t.deviceGrants.userCode, userCode), eq(t.deviceGrants.status, 'pending'))).orderBy(asc(t.deviceGrants.createdAt)).limit(1)),
       put: (grant) => upsert(t.deviceGrants, grant, t.deviceGrants.id),
+      approve: async (grant) => {
+        const { id, status, userId, workspaceId, sessionToken } = grant
+        const done = await db
+          .update(t.deviceGrants)
+          .set({ status, userId, workspaceId, sessionToken })
+          .where(and(eq(t.deviceGrants.id, id), eq(t.deviceGrants.status, 'pending')))
+          .returning({ id: t.deviceGrants.id })
+        return done.length > 0
+      },
+      takeSession: async (deviceHash, sealed) => {
+        const done = await db
+          .update(t.deviceGrants)
+          .set({ sessionToken: null })
+          .where(and(eq(t.deviceGrants.deviceHash, deviceHash), eq(t.deviceGrants.sessionToken, sealed)))
+          .returning({ id: t.deviceGrants.id })
+        return done.length > 0
+      },
     },
 
     oauthStates: {
-      find: async (provider, state) => first(await db.select().from(t.oauthStates).where(and(eq(t.oauthStates.provider, provider as OAuthState['provider']), eq(t.oauthStates.state, state))).limit(1)),
       put: (state) => upsert(t.oauthStates, state, t.oauthStates.id),
-      remove: async (id) => {
-        await db.delete(t.oauthStates).where(eq(t.oauthStates.id, id))
+      take: async (provider, state) =>
+        first(await db.delete(t.oauthStates).where(and(eq(t.oauthStates.provider, provider as OAuthState['provider']), eq(t.oauthStates.state, state))).returning()),
+    },
+
+    locks: {
+      claim: async (name, now, until) => {
+        const held = await db
+          .insert(t.locks)
+          .values({ name, until })
+          .onConflictDoUpdate({ target: t.locks.name, set: { until }, setWhere: lte(t.locks.until, now) })
+          .returning({ name: t.locks.name })
+        return held.length > 0
+      },
+      release: async (name) => {
+        await db.delete(t.locks).where(eq(t.locks.name, name))
       },
     },
 

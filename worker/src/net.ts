@@ -6,7 +6,10 @@ import { CloudError } from './errors'
  * multicast, or documentation ranges, and never the cloud metadata address.
  *
  * Workers have no socket-level lookup, so names are resolved over DNS-over-HTTPS and every
- * address must be public before the call. KWIK-1104 hardens this further (every redirect hop).
+ * address must be public before the call. `fetch` then resolves the name again itself, so this
+ * does not pin the address the connection uses: a DNS rebind between the check and the connect is
+ * not caught here, as the old Node socket lookup did. Literal addresses and the DoH answers are
+ * refused, and redirects are never followed. KWIK-1104 owns the rest (every hop, rebinding).
  */
 
 const V4_BLOCKED: [string, number][] = [
@@ -159,7 +162,8 @@ const TIMEOUT_MS = 20_000
 
 /**
  * fetch for addresses a workspace controls. Redirects are never followed: a 3xx comes back
- * as it is. The host is checked right before the call, and the body is capped.
+ * as it is. The host's DoH answers are checked right before the call (see the note at the top
+ * on rebinding), and the body is capped.
  */
 export function publicFetcher(resolve: Resolver = dnsResolve): typeof fetch {
   return async (input, init = {}) => {

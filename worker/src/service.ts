@@ -36,6 +36,8 @@ const LINK_MS = 15 * 60_000
 /** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
 const WEB_LINK_MS = 2 * 60_000
 const DELETION_MS = 30 * 86_400_000
+/** Longest a tick may hold the lease before another run may start. A Worker cron run has at most 15 minutes. */
+const TICK_LEASE_MS = 15 * 60_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const SENSITIVE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key)$/i
@@ -202,11 +204,9 @@ export class CloudService {
   }
 
   async consumeMagicLink(token: string): Promise<{ token: string; email: string; workspaceId: string; next: string }> {
-    const hash = await sha256(token)
-    const link = await this.store.magicLinks.byHash(hash)
-    if (!link || link.usedAt || link.expiresAt <= this.now()) throw new CloudError(400, 'link', 'This sign-in link has expired or was already used.')
-    link.usedAt = this.now()
-    await this.store.magicLinks.put(link)
+    // Claimed in one statement, so two requests with the same link cannot both get a session.
+    const link = await this.store.magicLinks.claim(await sha256(token), this.now())
+    if (!link) throw new CloudError(400, 'link', 'This sign-in link has expired or was already used.')
     let user = await this.store.users.byEmail(link.email)
     if (!user) {
       if (!link.legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
@@ -239,9 +239,9 @@ export class CloudService {
   async finishOAuth(input: { provider?: unknown; code?: unknown; state?: unknown }): Promise<{ token: string; email: string; workspaceId: string; next: string }> {
     const provider = input.provider === 'google' || input.provider === 'github' ? input.provider : null
     const oauth = provider ? this.oauth[provider] : undefined
-    const state = provider && typeof input.state === 'string' ? await this.store.oauthStates.find(provider, input.state) : null
+    // Taken (deleted) in one statement, so a state is used once even when callbacks overlap.
+    const state = provider && typeof input.state === 'string' ? await this.store.oauthStates.take(provider, input.state) : null
     if (!provider || !oauth || !state || state.expiresAt <= this.now()) throw new CloudError(400, 'oauth', 'This sign-in has expired. Start again.')
-    await this.store.oauthStates.remove(state.id)
     if (typeof input.code !== 'string' || !input.code) throw new CloudError(400, 'oauth', 'The sign-in provider did not return a code.')
     const identity = await oauth.exchange(input.code, `${this.origin}/auth/${provider}/callback`)
     const email = identity.email.trim().toLowerCase()
@@ -285,8 +285,8 @@ export class CloudService {
     if (!grant || grant.expiresAt <= this.now()) throw new CloudError(400, 'device', 'This code has expired. Start sign-in again.')
     if (grant.status !== 'approved' || !grant.sessionToken || !grant.userId) return { status: 'pending' }
     const sealed = grant.sessionToken
-    grant.sessionToken = null
-    await this.store.devices.put(grant)
+    // Only the poll that clears the sealed session gets it; an overlapping poll sees pending.
+    if (!(await this.store.devices.takeSession(hash, sealed))) return { status: 'pending' }
     const user = await this.store.users.byId(grant.userId)
     const workspace = grant.workspaceId ? await this.store.workspaces.byId(grant.workspaceId) : null
     if (!user || !workspace) throw new CloudError(400, 'device', 'This code has expired. Start sign-in again.')
@@ -307,7 +307,7 @@ export class CloudService {
     grant.workspaceId = principal.workspace.id
     // Held only until the device polls. Sealed, so the database never holds a live session.
     grant.sessionToken = await encryptText(this.masterKey, principal.workspace.wrappedKey, token)
-    await this.store.devices.put(grant)
+    if (!(await this.store.devices.approve(grant))) throw new CloudError(404, 'device', 'That code is not waiting for approval.')
     return { approved: true }
   }
 
@@ -1133,11 +1133,16 @@ export class CloudService {
   async tick(now = this.now()): Promise<{ skipped: boolean }> {
     // The cron and the cron route can both call tick. A tick that is still running is not doubled.
     if (this.ticking) return { skipped: true }
+    // Every cron delivery and the cron route build their own service, so the single flight is a D1 lease.
+    // It expires after TICK_LEASE_MS, so a run that died does not block the next one.
+    const started = Date.now()
+    if (!(await this.store.locks.claim('tick', started, started + TICK_LEASE_MS))) return { skipped: true }
     this.ticking = this.runTick(now)
     try {
       await this.ticking
     } finally {
       this.ticking = null
+      await this.store.locks.release('tick')
     }
     return { skipped: false }
   }
