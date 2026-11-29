@@ -13,6 +13,7 @@ import type {
   Analysis,
   BillingNotice,
   ChangeEvent,
+  JsonChange,
   Listing,
   RunDiff,
   SdkRule,
@@ -22,7 +23,7 @@ import type {
   Workspace,
 } from './model'
 import type { OAuthProvider } from './oauth'
-import { PLANS, everyLabel, isPlan, type PlanId } from './plans'
+import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
 import { MemoryStore } from './store'
 
@@ -32,6 +33,8 @@ const MAX_BODY = 256 * 1024
 const AUTH_FAILS = 3
 const SESSION_MS = 30 * 86_400_000
 const LINK_MS = 15 * 60_000
+/** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
+const WEB_LINK_MS = 2 * 60_000
 const DELETION_MS = 30 * 86_400_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -136,9 +139,19 @@ export class CloudService {
     this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits()
   }
 
+  /** Plan records as stored now. Read on every call, so an admin change applies to the next request. */
+  private plans(): PlanRecord[] {
+    return this.store.plans ?? DEFAULT_PLANS
+  }
+
+  private planRecord(plan: PlanId): PlanRecord {
+    const plans = this.plans()
+    return plans.find((item) => item.id === plan) ?? DEFAULT_PLANS.find((item) => item.id === plan)!
+  }
+
   /** The limits a workspace is actually held to. With billing off, that is every feature. */
-  private limitsOf(plan: PlanId): (typeof PLANS)[PlanId] {
-    return this.enforcePlans ? PLANS[plan] : PLANS.team
+  private limitsOf(plan: PlanId): PlanLimits {
+    return limitsFrom(this.planRecord(this.enforcePlans ? plan : 'team'))
   }
 
   private now(): number {
@@ -334,6 +347,27 @@ export class CloudService {
     return { user, workspace, kind: 'session' }
   }
 
+  /**
+   * A one-time link that signs a browser in as the desktop app's account and lands on `next`.
+   * Only a session token (the one device approval gave the app) may mint it, never an API token.
+   */
+  async webLink(principal: Principal, next: unknown): Promise<{ url: string; expiresIn: number }> {
+    if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Open the dashboard from the signed-in desktop app, not with an API token.')
+    const token = randomToken(32)
+    const now = this.now()
+    this.store.magic.push({
+      id: randomId('ml'),
+      email: principal.user.email,
+      tokenHash: await sha256(token),
+      legal: null,
+      next: safeNext(next),
+      createdAt: now,
+      expiresAt: now + WEB_LINK_MS,
+      usedAt: null,
+    })
+    return { url: `${this.origin}/auth/magic?token=${token}`, expiresIn: WEB_LINK_MS / 1000 }
+  }
+
   // --- tokens, entitlements, billing ---
 
   async createToken(principal: Principal, name: string): Promise<{ id: string; name: string; token: string; prefix: string }> {
@@ -379,12 +413,13 @@ export class CloudService {
     const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
     return {
       plan: view.plan,
-      planName: PLANS[view.plan].name,
+      planName: this.planRecord(view.plan).name,
       billingEnabled: this.enforcePlans,
       status: view.status,
       periodEnd: view.periodEnd,
       graceUntil: view.graceUntil,
       suspended: Boolean(principal.workspace.suspendedAt),
+      priceUsdMonthPerUser: this.planRecord(view.plan).priceUsdMonthPerUser,
       limits: {
         watches: limits.watches,
         minIntervalSeconds: limits.minIntervalSeconds,
@@ -574,6 +609,24 @@ export class CloudService {
     workspace.phonesStoppedAt = null
     this.reconcile(workspace)
     return { suspended: false }
+  }
+
+  listPlans(adminToken: string): { plans: PlanRecord[]; custom: boolean } {
+    this.assertAdmin(adminToken)
+    return { plans: this.plans(), custom: this.store.plans !== null }
+  }
+
+  /** Replaces the plan records. Workspaces over a lowered limit are paused on their next read, never deleted. */
+  setPlans(adminToken: string, input: unknown): { plans: PlanRecord[] } {
+    this.assertAdmin(adminToken)
+    let plans: PlanRecord[]
+    try {
+      plans = validPlans(input)
+    } catch (error) {
+      throw new CloudError(400, 'plans', (error as Error).message)
+    }
+    this.store.plans = plans
+    return { plans }
   }
 
   setFingerprints(adminToken: string, input: unknown): { count: number } {
@@ -899,6 +952,39 @@ export class CloudService {
     return this.store.channels.filter((channel) => channel.workspaceId === principal.workspace.id)
   }
 
+  removeChannel(principal: Principal, channelId: string): { removed: true } {
+    this.assertOwner(principal)
+    const before = this.store.channels.length
+    this.store.channels = this.store.channels.filter((channel) => !(channel.id === channelId && channel.workspaceId === principal.workspace.id))
+    if (this.store.channels.length === before) throw new CloudError(404, 'channel', 'No such alert channel.')
+    return { removed: true }
+  }
+
+  /** Everything the watches page shows: each watch with its last run and recent response changes. */
+  watchBoard(principal: Principal, perWatch = 10) {
+    const watches = this.listWatches(principal)
+    const view = this.reconcile(principal.workspace)
+    const cutoff = this.now() - this.limitsOf(view.plan).historyDays * 86_400_000
+    return watches.map((watch) => {
+      const runs = this.store.runs.filter((run) => run.watchId === watch.id && run.workspaceId === principal.workspace.id)
+      const last = runs.reduce<(typeof runs)[number] | null>((best, run) => (!best || run.at > best.at ? run : best), null)
+      const changes = newestFirst(
+        this.store.changes.filter((change) => change.workspaceId === principal.workspace.id && change.subject === 'watch' && change.subjectId === watch.id && change.at >= cutoff),
+        (change) => change.at,
+      )
+        .slice(0, perWatch)
+        .map((change) => ({
+          id: change.id,
+          at: change.at,
+          type: change.type,
+          summary: change.summary,
+          json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null,
+          lines: Array.isArray(change.after) ? (change.after as string[]) : null,
+        }))
+      return { ...watch, lastRun: last ? { at: last.at, status: last.status, error: last.error } : null, changes }
+    })
+  }
+
   async testChannel(principal: Principal, channelId: string): Promise<{ sent: true }> {
     const channel = this.store.channels.find((item) => item.id === channelId && item.workspaceId === principal.workspace.id)
     if (!channel) throw new CloudError(404, 'channel', 'No such alert channel.')
@@ -1111,7 +1197,7 @@ export class CloudService {
     const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
     return {
       plan: view.plan,
-      planName: PLANS[view.plan].name,
+      planName: this.planRecord(view.plan).name,
       billingEnabled: this.enforcePlans,
       status: view.status,
       periodEnd: view.periodEnd,
