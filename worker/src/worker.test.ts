@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -171,6 +172,59 @@ test('a revoked API token is refused on the next request', async () => {
   await cloud.revokeToken(who, created.id)
   await assert.rejects(() => cloud.me(created.token), /revoked/)
   assert.ok(!JSON.stringify(await cloud.listTokens(who)).includes(created.token))
+})
+
+test('API tokens: shown once, stored as a hash, refused right after revoke, and only a signed-in owner manages them (P2-03)', async () => {
+  const { cloud, mailer, clock } = setup()
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const session = await signUp(cloud, mailer, 'tokens@example.com')
+  const owner = { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' }
+
+  const createdRes = await call('/v1/workspaces/current/tokens', { method: 'POST', headers: owner, body: JSON.stringify({ name: 'CI' }) })
+  assert.equal(createdRes.status, 201)
+  const created = (await createdRes.json()) as { id: string; token: string; prefix: string }
+  assert.match(created.token, /^sg_live_[0-9a-f]{48}$/)
+  assert.equal(created.prefix, created.token.slice(0, 12))
+
+  // Only the SHA-256 is stored (X-10), and the list never shows the token again.
+  const [row] = rows(cloud, 'api_tokens')
+  assert.equal(row.hash, createHash('sha256').update(created.token).digest('hex'))
+  assert.equal(dump(cloud).includes(created.token), false)
+  const listed = await (await call('/v1/workspaces/current/tokens', { headers: owner })).text()
+  assert.equal(listed.includes(created.token), false)
+  assert.equal(listed.includes(String(row.hash)), false)
+
+  // The token works as its workspace, but cannot list, mint or revoke tokens.
+  const ci = { authorization: `Bearer ${created.token}`, 'content-type': 'application/json' }
+  assert.equal((await call('/v1/workspaces/current/entitlements', { headers: ci })).status, 200)
+  assert.equal((await call('/v1/workspaces/current/tokens', { headers: ci })).status, 403)
+  assert.equal((await call('/v1/workspaces/current/tokens', { method: 'POST', headers: ci, body: JSON.stringify({ name: 'spare' }) })).status, 403)
+  assert.equal((await call(`/v1/workspaces/current/tokens/${created.id}`, { method: 'DELETE', headers: ci })).status, 403)
+  assert.equal(rows(cloud, 'api_tokens').length, 1)
+
+  // Last use is written once a minute, not on every request.
+  const firstUse = rows(cloud, 'api_tokens')[0].last_used_at
+  assert.equal(firstUse, clock.t)
+  clock.t += 30_000
+  await call('/v1/workspaces/current/entitlements', { headers: ci })
+  assert.equal(rows(cloud, 'api_tokens')[0].last_used_at, firstUse)
+  clock.t += 30_000
+  await call('/v1/workspaces/current/entitlements', { headers: ci })
+  assert.equal(rows(cloud, 'api_tokens')[0].last_used_at, clock.t)
+
+  // Another workspace cannot revoke it.
+  const other = await signUp(cloud, mailer, 'other@example.com')
+  const otherAuth = { authorization: `Bearer ${other.token}` }
+  assert.equal((await call(`/v1/workspaces/current/tokens/${created.id}`, { method: 'DELETE', headers: otherAuth })).status, 404)
+  assert.equal((await call('/v1/workspaces/current/entitlements', { headers: ci })).status, 200)
+
+  // Revoked: the very next request is refused, with no wait; a second revoke keeps the first time.
+  const revokedAt = clock.t
+  assert.equal((await call(`/v1/workspaces/current/tokens/${created.id}`, { method: 'DELETE', headers: owner })).status, 200)
+  assert.equal((await call('/v1/workspaces/current/entitlements', { headers: ci })).status, 401)
+  clock.t += 5_000
+  assert.equal((await call(`/v1/workspaces/current/tokens/${created.id}`, { method: 'DELETE', headers: owner })).status, 200)
+  assert.equal(rows(cloud, 'api_tokens')[0].revoked_at, revokedAt)
 })
 
 test('checkout applies on the webhook, cancel keeps access until period end, and a failed payment lasts seven days', async () => {

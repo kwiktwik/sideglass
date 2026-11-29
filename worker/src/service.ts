@@ -35,6 +35,8 @@ const SESSION_MS = 30 * 86_400_000
 const LINK_MS = 15 * 60_000
 /** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
 const WEB_LINK_MS = 2 * 60_000
+/** An API token's last use is written at most this often, not on every request. */
+const TOKEN_TOUCH_MS = 60_000
 const DELETION_MS = 30 * 86_400_000
 /** Longest a tick may hold the lease before another run may start. A Worker cron run has at most 15 minutes. */
 const TICK_LEASE_MS = 15 * 60_000
@@ -358,9 +360,12 @@ export class CloudService {
     const now = this.now()
     if (token.startsWith('sg_live_')) {
       const api = await this.store.tokens.byHash(hash)
+      // Read from D1 on every request with no cache, so a revoke applies on the next call (P2-03: within 60 s).
       if (!api || api.revokedAt) throw new CloudError(401, 'auth', 'This token was revoked.')
-      api.lastUsedAt = now
-      await this.store.tokens.put(api)
+      if (api.lastUsedAt === null || now - api.lastUsedAt >= TOKEN_TOUCH_MS) {
+        api.lastUsedAt = now
+        await this.store.tokens.put(api)
+      }
       const workspace = await this.store.workspaces.byId(api.workspaceId)
       const user = workspace && (await this.store.users.byId(workspace.ownerId))
       if (!workspace || !user) throw new CloudError(401, 'auth', 'This token was revoked.')
@@ -398,7 +403,7 @@ export class CloudService {
   // --- tokens, entitlements, billing ---
 
   async createToken(principal: Principal, name: string): Promise<{ id: string; name: string; token: string; prefix: string }> {
-    this.assertOwner(principal)
+    this.assertTokenManager(principal)
     const label = name.trim().slice(0, 80)
     if (!label) throw new CloudError(400, 'name', 'Give the token a name.')
     const token = `sg_live_${randomToken(24)}`
@@ -418,16 +423,19 @@ export class CloudService {
   }
 
   async listTokens(principal: Principal): Promise<{ id: string; name: string; prefix: string; createdAt: number; revokedAt: number | null; lastUsedAt: number | null }[]> {
-    this.assertOwner(principal)
+    this.assertTokenManager(principal)
     return (await this.store.tokens.list(principal.workspace.id)).map(({ id, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id, name, prefix, createdAt, revokedAt, lastUsedAt }))
   }
 
   async revokeToken(principal: Principal, tokenId: string): Promise<{ revoked: true }> {
-    this.assertOwner(principal)
+    this.assertTokenManager(principal)
     const token = await this.store.tokens.get(principal.workspace.id, tokenId)
     if (!token) throw new CloudError(404, 'token', 'No such token.')
-    token.revokedAt = this.now()
-    await this.store.tokens.put(token)
+    // Revoking again keeps the first revoke time.
+    if (token.revokedAt === null) {
+      token.revokedAt = this.now()
+      await this.store.tokens.put(token)
+    }
     return { revoked: true }
   }
 
@@ -1201,6 +1209,15 @@ export class CloudService {
 
   private assertOwner(principal: Principal): void {
     if (principal.workspace.ownerId !== principal.user.id) throw new CloudError(404, 'workspace', 'No such workspace.')
+  }
+
+  /**
+   * Tokens are managed by the signed-in owner (dashboard or desktop session). An API token
+   * cannot list, mint or revoke tokens, so a leaked CI token cannot make itself a replacement.
+   */
+  private assertTokenManager(principal: Principal): void {
+    this.assertOwner(principal)
+    if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Manage API tokens from the signed-in dashboard, not with an API token.')
   }
 
   private assertLive(workspace: Workspace): void {
