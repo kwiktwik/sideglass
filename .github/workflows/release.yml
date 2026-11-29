@@ -3,10 +3,10 @@ name: Release
 # A v* tag (v<package.json version>) builds every installer and publishes one public GitHub
 # Release with them and the latest*.yml + .blockmap files electron-updater reads.
 #
-# Signing is used when its secrets are set. A tag on kwiktwik/sideglass (the update feed
-# electron-updater reads) fails when macOS or Windows signing secrets are missing, so no unsigned
-# installer is ever published there. Forks and workflow_dispatch dry runs only warn and still
-# produce unsigned installers:
+# Signing is used when its secrets are set and skipped (with a warning) when they are not, on
+# every repo and tag: there are no signing certificates yet, so official releases ship unsigned
+# until they exist. To make a kwiktwik/sideglass tag refuse to publish unsigned installers later,
+# turn the warnings below into `exit 1` when SIDEGLASS_OFFICIAL_RELEASE is 1:
 #   macOS sign:      CSC_LINK (base64 .p12, Developer ID Application), CSC_KEY_PASSWORD
 #   macOS notarise:  APPLE_API_KEY_P8 + APPLE_API_KEY_ID + APPLE_API_ISSUER (preferred), or
 #                    APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID
@@ -51,7 +51,7 @@ jobs:
             args: --win --x64
     runs-on: ${{ matrix.os }}
     env:
-      # 1 on a tag of the official repo: its release is the auto-update feed, so it must be signed.
+      # 1 on a tag of the official repo (its release is the auto-update feed). Unused until signing is required.
       SIDEGLASS_OFFICIAL_RELEASE: ${{ (github.repository == 'kwiktwik/sideglass' && startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}
     defaults:
       run:
@@ -97,10 +97,6 @@ jobs:
         run: |
           put() { { echo "$1<<__SIDEGLASS_EOF__"; printf '%s\n' "$2"; echo "__SIDEGLASS_EOF__"; } >> "$GITHUB_ENV"; }
           if [ -z "$CSC_LINK" ]; then
-            if [ "${SIDEGLASS_OFFICIAL_RELEASE:-}" = "1" ]; then
-              echo "::error::CSC_LINK is not set. A kwiktwik/sideglass tag publishes the auto-update feed and must not ship an unsigned macOS app. Add the signing secrets and re-run."
-              exit 1
-            fi
             echo "::warning::CSC_LINK is not set: building an UNSIGNED, un-notarised macOS app. Gatekeeper will block it on other Macs."
             echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
             exit 0
@@ -156,10 +152,6 @@ jobs:
             put WIN_CSC_KEY_PASSWORD "$WIN_CSC_KEY_PASSWORD"
             echo "Windows: signing with the certificate in WIN_CSC_LINK."
           else
-            if [ "${SIDEGLASS_OFFICIAL_RELEASE:-}" = "1" ]; then
-              echo "::error::No Windows signing secrets (Azure Trusted Signing or WIN_CSC_LINK). A kwiktwik/sideglass tag publishes the auto-update feed and must not ship an unsigned installer. Add the signing secrets and re-run."
-              exit 1
-            fi
             echo "::warning::No Windows signing secrets: building an UNSIGNED installer. SmartScreen will warn on first run."
             echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
           fi
