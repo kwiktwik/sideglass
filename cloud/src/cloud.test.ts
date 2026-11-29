@@ -810,3 +810,77 @@ test('OAuth refuses an email the provider has not verified', async () => {
   })
   await assert.rejects(() => unverified.exchange('code', 'https://cloud.test/cb'), /did not share/)
 })
+
+test('the desktop token mints a one-time link to the watches page, which lists changes and adds alert channels', async () => {
+  let body = JSON.stringify({ price: 1, at: 'a' })
+  const { cloud, mailer, clock } = setup(async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }))
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const session = await signUp(cloud, mailer, 'watcher@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  await cloud.createWatch(who, { name: 'Prices', request: { method: 'GET', url: 'https://api.example.com/prices', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: ['at'] })
+  cloud.store.watches[0].nextRunAt = clock.t
+  await cloud.runDue(clock.t)
+  body = JSON.stringify({ price: 2, at: 'b' })
+  clock.t += 3600_000
+  await cloud.runDue(clock.t)
+
+  // An API token cannot mint a browser session.
+  const api = await cloud.createToken(who, 'ci')
+  const refused = await call('/v1/auth/web-link', { method: 'POST', headers: { authorization: `Bearer ${api.token}` }, body: JSON.stringify({ next: '/dashboard/watches' }) })
+  assert.equal(refused.status, 403)
+  assert.equal((await call('/v1/auth/web-link', { method: 'POST', body: '{}' })).status, 401)
+
+  // A browser with no cookie is sent to sign in.
+  const bare = await call('/dashboard/watches')
+  assert.equal(bare.status, 303)
+  assert.match(bare.headers.get('location') ?? '', /^\/login/)
+  const signIn = await (await call(bare.headers.get('location') ?? '')).text()
+  assert.match(signIn, /name="next" value="\/dashboard\/watches"/, 'signing in returns to the watches page')
+
+  const minted = await call('/v1/auth/web-link', { method: 'POST', headers: { authorization: `Bearer ${session.token}` }, body: JSON.stringify({ next: '/dashboard/watches' }) })
+  assert.equal(minted.status, 200)
+  const link = new URL(((await minted.json()) as { url: string }).url)
+  assert.equal(link.origin, 'https://cloud.test')
+  const landed = await call(`${link.pathname}${link.search}`)
+  assert.equal(landed.status, 303)
+  assert.equal(landed.headers.get('location'), '/dashboard/watches')
+  const cookie = (landed.headers.get('set-cookie') ?? '').split(';')[0]
+  assert.match(cookie, /^sg_session=/)
+  assert.equal((await call(`${link.pathname}${link.search}`)).status, 400, 'the link works once')
+
+  const page = await call('/dashboard/watches', { headers: { cookie } })
+  const html = await page.text()
+  assert.equal(page.status, 200)
+  assert.match(html, /Prices/)
+  assert.match(html, /GET https:\/\/api\.example\.com\/prices/)
+  assert.match(html, /<code>price<\/code>: <code>1<\/code> → <code>2<\/code>/)
+  assert.match(html, /No alert channels yet/)
+
+  const added = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=email&target=alerts%40example.com' })
+  assert.equal(added.status, 303)
+  assert.deepEqual(cloud.listChannels(who).map((channel) => channel.target), ['alerts@example.com'])
+  const bad = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=webhook&target=http%3A%2F%2Fexample.com' })
+  assert.equal(bad.status, 400)
+  assert.match(await bad.text(), /https URL/)
+
+  const channelId = cloud.listChannels(who)[0].id
+  const tested = await call('/dashboard/channels/test', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
+  assert.equal(tested.status, 303)
+  assert.equal(mailer.sent.at(-1)?.to, 'alerts@example.com')
+  const after = await (await call('/dashboard/watches?done=tested', { headers: { cookie } })).text()
+  assert.match(after, /alerts@example.com/)
+  assert.match(after, /Test sent\./)
+
+  // The next change goes to the new channel.
+  body = JSON.stringify({ price: 3, at: 'c' })
+  clock.t += 3600_000
+  const sentBefore = mailer.sent.length
+  await cloud.runDue(clock.t)
+  assert.ok(mailer.sent.slice(sentBefore).some((mail) => mail.to === 'alerts@example.com' && /Prices/.test(mail.text)))
+
+  const removed = await call('/dashboard/channels/remove', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
+  assert.equal(removed.status, 303)
+  assert.equal(cloud.listChannels(who).length, 0)
+  const dashboard = await (await call('/dashboard', { headers: { cookie } })).text()
+  assert.match(dashboard, /href="\/dashboard\/watches"/)
+})

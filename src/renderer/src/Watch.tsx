@@ -76,10 +76,11 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
       {ready && created && (
         <div className="watch-done">
           <span>
-            Watching <b>{created.name}</b>. The first response is the baseline.
+            Watching <b>{created.name}</b>. The first response is the baseline. Add an email, Slack, or webhook alert on the watches page to hear
+            about changes.
           </span>
           <button type="button" className="primary" onClick={() => void window.api.openWatcher()}>
-            Open dashboard
+            Open watches and alerts
           </button>
           <button type="button" onClick={() => setCreated(null)}>
             Watch again
@@ -128,12 +129,12 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
   )
 }
 
-/** Top-bar button: opens the Sideglass Cloud dashboard (watches and their changes) in the browser. */
+/** Top-bar button: opens the Sideglass Cloud watches page (watches, their changes, alert channels) in the browser, signed in. */
 export function WatchersButton() {
   const [error, setError] = useState('')
   return (
     <button
-      title={error || 'Open your watches in the Sideglass Cloud dashboard'}
+      title={error || 'Open your watches, their changes, and alert channels in Sideglass Cloud'}
       onClick={() => void window.api.openWatcher().then(() => setError(''), (e: Error) => setError(e.message))}
     >
       Watchers

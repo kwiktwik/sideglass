@@ -62,8 +62,10 @@ left; the phone is on the right, and you click and drag on it to use it.
   an interval, every N seconds, minutes, hours or days. The cloud re-sends the request with its
   captured headers and keeps a diff each time the response changes, also while Sideglass is closed.
   Ignore volatile JSON keys such as `timestamp`. Your plan sets the fastest interval and how many
-  watches you can have. **Watchers** opens the Cloud dashboard in your browser; alerts go to the
-  email or webhook channels set up there.
+  watches you can have. **Watchers** opens the Cloud watches page in your browser, already signed
+  in as the desktop account: each watch, its last check, and the response changes it found. Add an
+  email, Slack, or webhook alert channel on that page to be told about changes; with no channel,
+  changes only show there.
 - **Saved sessions:** captures are kept in a local SQLite file. Search them, open one, or open
   a HAR file.
 - **Code:** decompile an installed app with [jadx](https://github.com/skylot/jadx) (Apache-2.0, downloaded on

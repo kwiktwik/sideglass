@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Sideglass Cloud watches page (`/dashboard/watches`): every watch with its last check and the JSON fields or text lines each change touched, plus alert channels (email, Slack, webhook) you can add, test, and remove. **Watchers** in the desktop app opens it signed in, through a one-time link (`POST /v1/auth/web-link`, two minutes, session tokens only) minted from the saved account token.
 - Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `cloud/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud accounts: email magic link, Google and GitHub, a personal workspace, device-code sign-in from the desktop (token in the OS keychain, sign-out revokes it), workspace API tokens, entitlements, hosted checkout and billing portal, webhooks with a seven-day grace period, downgrade that pauses rather than deletes, versioned terms, deletion with an email, and an admin suspend that stops watches and cloud phones. The desktop app still runs with no account and no network, and Settings shows the last known plan when offline.
 - Tracked Play apps with listing snapshots and one change event per changed field, APK fact extraction and version diffs (obfuscated renames dropped, secrets masked), multi-tenant cloud watches with plan limits, host safety caps, encrypted credentials, alert channels, and a weekly digest that cites each change.
@@ -45,10 +46,10 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 ### Removed
 
 - The self-hosted API Watcher (the `thecurio-watcher` Cloudflare Worker). Watches now run only in
-  Sideglass Cloud: **Watch…** needs a signed-in account, **Watchers** opens the Cloud dashboard in
-  the browser, and the MCP tools `watcher_status` and `watcher_configure` are gone. The saved
+  Sideglass Cloud: **Watch…** needs a signed-in account, **Watchers** opens the Cloud watches page
+  in the browser (signed in from the desktop account), and the MCP tools `watcher_status` and `watcher_configure` are gone. The saved
   watcher URL and token (`watcher.json`) are deleted on start. Desktop notifications for watch
-  changes went with it; use the Cloud's email or webhook alerts.
+  changes went with it; add an email, Slack, or webhook alert on the watches page instead.
 
 ### Fixed
 

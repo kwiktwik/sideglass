@@ -21,7 +21,7 @@ import { SessionAnalytics, type Analytics } from './analytics'
 import { parseWatchOptions, type TokenCipher } from './watcher'
 import {
   beginDeviceSignIn,
-  cloudDashboardUrl,
+  openWatchesUrl,
   cloudOrigin,
   createCloudWatch,
   createShareLink,
@@ -523,8 +523,8 @@ export class Controller {
         if (!exchange) throw new Error('That request is no longer in this session')
         return createCloudWatch(this.accountFile, host.tokenCipher, exchange, parseWatchOptions(options))
       },
-      'watcher:open': () => {
-        const url = cloudDashboardUrl(this.accountFile, host.tokenCipher)
+      'watcher:open': async () => {
+        const url = await openWatchesUrl(this.accountFile, host.tokenCipher)
         host.openExternal?.(url)
         return url
       },

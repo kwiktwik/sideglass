@@ -82,7 +82,7 @@ export class Slot implements Host {
   private readonly video = new Map<string, VideoCache>()
   private readonly screenMode = new Map<string, unknown>()
   readonly tokenCipher = {
-    // No OS keychain on a server: the watcher token is a file only this user can read.
+    // No OS keychain on a server: the Sideglass Cloud account token is a file only this user can read.
     available: () => false,
     encrypt: (text: string) => text,
     decrypt: (stored: string) => stored,

@@ -7,7 +7,7 @@ import { HmacBilling } from '../../cloud/src/billing'
 import { handle } from '../../cloud/src/http'
 import { LEGAL } from '../../cloud/src/legal'
 import { CloudService, type Mail } from '../../cloud/src/service'
-import { beginDeviceSignIn, clearAccount, cloudDashboardUrl, cloudOrigin, dismissPrompt, loadAccount, saveAccount, pollDeviceSignIn, readAccount, signOutAccount, visiblePrompts } from './account'
+import { beginDeviceSignIn, clearAccount, cloudDashboardUrl, cloudOrigin, openWatchesUrl, dismissPrompt, loadAccount, saveAccount, pollDeviceSignIn, readAccount, signOutAccount, visiblePrompts } from './account'
 import { promptToShow } from './prompts'
 import type { TokenCipher as Cipher } from './watcher'
 
@@ -76,13 +76,49 @@ test('an upgrade prompt can be dismissed for good, and it stays hidden when the 
   }
 })
 
-test('the Watchers dashboard is on the signed-in cloud, or the default cloud when signed out', () => {
+test('the Watchers page is on the signed-in cloud, or the default cloud when signed out', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sg-dashboard-'))
   const file = join(dir, 'account.json')
   try {
-    assert.equal(cloudDashboardUrl(file, cipher), `${cloudOrigin()}/dashboard`)
+    assert.equal(cloudDashboardUrl(file, cipher), `${cloudOrigin()}/dashboard/watches`)
     saveAccount(file, cipher, { origin: 'http://127.0.0.1:8787', email: 'a@example.com', token: 'sgt_x' })
-    assert.equal(cloudDashboardUrl(file, cipher), 'http://127.0.0.1:8787/dashboard')
+    assert.equal(cloudDashboardUrl(file, cipher), 'http://127.0.0.1:8787/dashboard/watches')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Watchers opens a signed-in link minted from the account token, and falls back to the plain page', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-watches-'))
+  const file = join(dir, 'account.json')
+  try {
+    let fetched = 0
+    const never: typeof fetch = async () => {
+      fetched++
+      return new Response('{}')
+    }
+    assert.equal(await openWatchesUrl(file, cipher, never), `${cloudOrigin()}/dashboard/watches`)
+    assert.equal(fetched, 0, 'signed out does not call the cloud')
+
+    saveAccount(file, cipher, { origin: 'https://cloud.test', email: 'a@example.com', token: 'sg_sess_x' })
+    const seen: { url: string; auth: string | null; body: string }[] = []
+    const ok: typeof fetch = async (input, init) => {
+      seen.push({ url: String(input), auth: new Headers(init?.headers).get('authorization'), body: String(init?.body) })
+      return new Response(JSON.stringify({ url: 'https://cloud.test/auth/magic?token=abc' }))
+    }
+    assert.equal(await openWatchesUrl(file, cipher, ok), 'https://cloud.test/auth/magic?token=abc')
+    assert.equal(seen[0].url, 'https://cloud.test/v1/auth/web-link')
+    assert.equal(seen[0].auth, 'Bearer sg_sess_x')
+    assert.deepEqual(JSON.parse(seen[0].body), { next: '/dashboard/watches' })
+
+    const elsewhere: typeof fetch = async () => new Response(JSON.stringify({ url: 'https://evil.test/auth/magic?token=abc' }))
+    assert.equal(await openWatchesUrl(file, cipher, elsewhere), 'https://cloud.test/dashboard/watches')
+    const down: typeof fetch = async () => {
+      throw new Error('offline')
+    }
+    assert.equal(await openWatchesUrl(file, cipher, down), 'https://cloud.test/dashboard/watches')
+    const old: typeof fetch = async () => new Response(JSON.stringify({ error: 'No such page.' }), { status: 404 })
+    assert.equal(await openWatchesUrl(file, cipher, old), 'https://cloud.test/dashboard/watches')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

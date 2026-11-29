@@ -99,9 +99,30 @@ export function loadAccount(file: string, cipher: TokenCipher): { token: string;
   }
 }
 
-/** The cloud dashboard (watches, tracked apps, changes) for the signed-in account's cloud, or the default one. */
+export const WATCHES_PATH = '/dashboard/watches'
+
+/** The Cloud watches page (each watch, its response changes, and alert channels) on the signed-in account's cloud, or the default one. */
 export function cloudDashboardUrl(file: string, cipher: TokenCipher): string {
-  return `${loadAccount(file, cipher)?.stored.origin || cloudOrigin()}/dashboard`
+  return `${loadAccount(file, cipher)?.stored.origin || cloudOrigin()}${WATCHES_PATH}`
+}
+
+/**
+ * The URL the Watchers button opens. Signed in, it is a one-time link minted from the saved account
+ * token, so the browser lands on the watches page already signed in as this account. Signed out, or
+ * when the cloud cannot be reached, it is the plain page, which asks the browser to sign in.
+ */
+export async function openWatchesUrl(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<string> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) return cloudDashboardUrl(file, cipher)
+  const origin = loaded.stored.origin || cloudOrigin()
+  try {
+    const data = await cloudJson<{ url?: unknown }>(origin, '/v1/auth/web-link', loaded.token, { method: 'POST', body: JSON.stringify({ next: WATCHES_PATH }) }, fetcher)
+    // Only follow a link back to the same cloud, never to a host the response names.
+    if (typeof data.url === 'string' && new URL(data.url).origin === new URL(origin).origin) return data.url
+  } catch {
+    // Fall back to the plain page below.
+  }
+  return `${origin}${WATCHES_PATH}`
 }
 
 export function saveAccount(file: string, cipher: TokenCipher, stored: StoredAccount & { token: string }): void {
