@@ -57,10 +57,36 @@ export function trustedServerXz(arch: string, bytes: Uint8Array): boolean {
   return Boolean(want) && sha256(bytes) === want
 }
 
-/** xz via Python. macOS and Linux have python3; the Frida release files are xz-compressed. */
-export function decompressXz(bytes: Buffer): Promise<Buffer> {
+/**
+ * Ways to start Python 3. macOS and Linux have python3; on Windows it is the `py` launcher or
+ * `python` (python3.exe is usually only the Microsoft Store stub).
+ */
+export function pythonCommands(platformName: NodeJS.Platform = process.platform): [string, string[]][] {
+  if (platformName === 'win32') return [['py', ['-3']], ['python', []], ['python3', []]]
+  return [['python3', []]]
+}
+
+/** xz via Python; the Frida release files are xz-compressed. */
+export async function decompressXz(bytes: Buffer): Promise<Buffer> {
+  let lastError: Error = new Error('Python 3 was not found. It is needed to unpack frida-server.')
+  for (const [command, prefix] of pythonCommands()) {
+    try {
+      return await decompressXzWith(command, prefix, bytes)
+    } catch (error) {
+      lastError = error as Error
+    }
+  }
+  if ((lastError as NodeJS.ErrnoException).code === 'ENOENT') {
+    throw new Error('Python 3 was not found. It is needed to unpack frida-server: install it from python.org.')
+  }
+  throw lastError
+}
+
+function decompressXzWith(command: string, prefix: string[], bytes: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', ['-c', 'import lzma,sys; sys.stdout.buffer.write(lzma.decompress(sys.stdin.buffer.read()))'])
+    const child = spawn(command, [...prefix, '-c', 'import lzma,sys; sys.stdout.buffer.write(lzma.decompress(sys.stdin.buffer.read()))'], {
+      windowsHide: true,
+    })
     const chunks: Buffer[] = []
     let error = ''
     child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
@@ -69,6 +95,8 @@ export function decompressXz(bytes: Buffer): Promise<Buffer> {
     })
     child.on('error', reject)
     child.on('close', (code) => (code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(error.trim() || `xz decode failed (${code})`))))
+    // A command that is missing fails on spawn; its stdin then errors too, which must not crash the app.
+    child.stdin.on('error', () => undefined)
     child.stdin.write(bytes)
     child.stdin.end()
   })

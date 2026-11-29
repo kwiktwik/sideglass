@@ -12,6 +12,9 @@ import { parseProxyUrl, parseSshTarget, settingsWithUpstream, sshReason, upstrea
 
 const exit: UpstreamExit = { ip: '203.0.113.8', country: 'IN', city: 'Mumbai', org: 'Test' }
 
+/** The fake ssh is a `#!/usr/bin/env node` script on PATH, which Windows cannot start. */
+const fakeSshSkip = process.platform === 'win32' ? 'the fake ssh needs a POSIX shebang' : false
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -165,7 +168,7 @@ test('an unusable ssh target fails closed on the discard port', async () => {
   route.stop()
 })
 
-test('a tunnel that is up stays up when the exit lookup fails, and the lookup is retried', async () => {
+test('a tunnel that is up stays up when the exit lookup fails, and the lookup is retried', { skip: fakeSshSkip }, async () => {
   const fake = fakeSsh('listen')
   let calls = 0
   const route = new UpstreamRoute({
@@ -194,7 +197,7 @@ test('a tunnel that is up stays up when the exit lookup fails, and the lookup is
   }
 })
 
-test('a successful lookup records the exit, and stop closes the tunnel', async () => {
+test('a successful lookup records the exit, and stop closes the tunnel', { skip: fakeSshSkip }, async () => {
   const fake = fakeSsh('listen')
   const route = new UpstreamRoute({ env: fake.env, probe: async () => exit })
   try {
@@ -211,7 +214,7 @@ test('a successful lookup records the exit, and stop closes the tunnel', async (
   }
 })
 
-test('ssh that exits is retried, and Check again does not replace that error while the tunnel is down', async () => {
+test('ssh that exits is retried, and Check again does not replace that error while the tunnel is down', { skip: fakeSshSkip }, async () => {
   const fake = fakeSsh('die')
   const route = new UpstreamRoute({ env: fake.env, probe: async () => exit })
   try {
@@ -228,7 +231,7 @@ test('ssh that exits is retried, and Check again does not replace that error whi
   }
 })
 
-test('overlapping apply calls leave one ssh process, on the latest target', async () => {
+test('overlapping apply calls leave one ssh process, on the latest target', { skip: fakeSshSkip }, async () => {
   const fake = fakeSsh('listen')
   const route = new UpstreamRoute({ env: fake.env, probe: async () => exit })
   try {
@@ -249,7 +252,7 @@ test('overlapping apply calls leave one ssh process, on the latest target', asyn
   }
 })
 
-test('stop during apply does not leave an ssh process', async () => {
+test('stop during apply does not leave an ssh process', { skip: fakeSshSkip }, async () => {
   const fake = fakeSsh('listen')
   const route = new UpstreamRoute({ env: fake.env, probe: async () => exit })
   try {

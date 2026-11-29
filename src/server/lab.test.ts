@@ -51,7 +51,7 @@ test('audit files cannot leave their upload folder', () => {
   assert.equal(audits.list().length, 1)
 })
 
-test('an audit zip with links or ../ names cannot reach files outside its upload', async () => {
+test('an audit zip with links or ../ names cannot reach files outside its upload', { skip: process.platform === 'win32' && 'the lab runs on Linux; the fixture needs python3 and symlinks' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sg-audits-'))
   const work = mkdtempSync(join(tmpdir(), 'sg-zip-'))
   writeFileSync(join(dir, 'lab-token'), 'secret')

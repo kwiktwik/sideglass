@@ -1,8 +1,8 @@
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Adb } from './adb'
+import { readEntry } from './clone/zip'
 
 /**
  * Root for the capture phone: Magisk on a Play Store image.
@@ -143,12 +143,13 @@ export async function ensureArtifacts(dataDir: string, log: (l: string) => void,
   if (missing.length || !existsSync(bin)) {
     rmSync(bin, { recursive: true, force: true })
     mkdirSync(bin, { recursive: true })
-    const result = spawnSync('unzip', ['-o', '-q', apk, `lib/${abi}/*`, '-d', dir], { timeout: 120_000 })
-    if (result.status !== 0) throw new Error(`Could not unzip the Magisk APK (is unzip installed?): ${result.stderr}`)
+    // Read the APK in-process: Windows has no unzip.
+    const zip = readFileSync(apk)
     for (const [lib, name] of Object.entries(APK_LIBS)) {
-      copyFileSync(join(dir, 'lib', abi, lib), join(bin, name))
+      const bytes = readEntry(zip, `lib/${abi}/${lib}`)
+      if (!bytes) throw new Error(`The Magisk APK has no lib/${abi}/${lib}`)
+      writeFileSync(join(bin, name), bytes)
     }
-    rmSync(join(dir, 'lib'), { recursive: true, force: true })
   }
   return { dir, apk, binaries: Object.values(APK_LIBS).map((n) => join(bin, n)) }
 }

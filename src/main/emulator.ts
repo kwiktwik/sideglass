@@ -6,7 +6,7 @@ import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Adb } from './adb'
-import { sdkEnv, type Sdk } from './sdk'
+import { sdkEnv, spawnTool, type Sdk } from './sdk'
 
 const run = promisify(execFile)
 
@@ -174,12 +174,50 @@ async function lockOwners(spec: PhoneSpec): Promise<number[]> {
   const owners: number[] = []
   for (const pid of pids) {
     // Never signal a reused pid: only one whose command line runs this exact AVD.
-    const command = await run('ps', ['-p', String(pid), '-o', 'command='])
-      .then((result) => result.stdout)
-      .catch(() => '')
+    const command = await processCommandLine(pid)
     if (new RegExp(`(^|\\s)-avd\\s+${spec.avd}(\\s|$)`).test(command)) owners.push(pid)
   }
   return owners
+}
+
+/** A process's command line, or '' when it cannot be read. Windows has no `ps`; CIM has the command line. */
+function processCommandLine(pid: number): Promise<string> {
+  const lookup =
+    process.platform === 'win32'
+      ? run(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+          { windowsHide: true, timeout: 15_000 },
+        )
+      : run('ps', ['-p', String(pid), '-o', 'command='])
+  return lookup.then((result) => result.stdout).catch(() => '')
+}
+
+/**
+ * Why the emulator cannot use hardware acceleration on Windows, or null when it can (or the check
+ * could not run). Without WHPX or the Android Emulator hypervisor driver the emulator either
+ * refuses to start or crawls, so say how to fix it before trying a boot that would time out.
+ */
+export async function windowsAccelProblem(sdk: Sdk): Promise<string | null> {
+  try {
+    await run(sdk.emulator, ['-accel-check'], { env: sdkEnv(sdk), windowsHide: true, timeout: 60_000 })
+    return null
+  } catch (error) {
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string }
+    if (typeof failure.code !== 'number') return null
+    const detail = `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && line !== 'accel' && !/^\d+$/.test(line))
+      .join(' ')
+    return (
+      'The Android emulator cannot use hardware acceleration on this PC' +
+      (detail ? ` (${detail})` : '') +
+      '. Turn on virtualisation (Intel VT-x or AMD-V/SVM) in the BIOS/UEFI settings, then turn on ' +
+      '"Windows Hypervisor Platform" in Windows Features (or install the Android Emulator hypervisor ' +
+      'driver from the SDK Manager), and restart Windows.'
+    )
+  }
 }
 
 function signal(pids: number[], sig: NodeJS.Signals): void {
@@ -240,7 +278,7 @@ export async function ensureAvd(sdk: Sdk, spec: PhoneSpec, log: Log): Promise<vo
     if (!sdk.sdkmanager) throw new Error('Android cmdline-tools (sdkmanager) not found')
     log(`Downloading ${image} (about 1.5 GB, first time only)...`)
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(sdk.sdkmanager, ['--install', image, 'platform-tools', 'emulator'], { env: sdkEnv(sdk) })
+      const child = spawnTool(sdk.sdkmanager, ['--install', image, 'platform-tools', 'emulator'], { env: sdkEnv(sdk) })
       child.stdin.write('y\n'.repeat(20))
       child.stdin.end()
       child.stdout.on('data', (d: Buffer) => log(d.toString().trim()))
@@ -255,7 +293,7 @@ export async function ensureAvd(sdk: Sdk, spec: PhoneSpec, log: Log): Promise<vo
   if (!sdk.avdmanager) throw new Error('Android cmdline-tools (avdmanager) not found')
   log(`Creating virtual phone ${spec.avd}...`)
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(
+    const child = spawnTool(
       sdk.avdmanager,
       ['create', 'avd', '--name', spec.avd, '--package', image, '--device', 'pixel_7', '--force'],
       { env: sdkEnv(sdk) },
@@ -324,6 +362,10 @@ export async function startEmulator(
   // The exiting emulator writes its old config back. Repair the flag only after it is gone.
   const configChanged = enablePlayStore(spec)
   const coldBoot = forceColdBoot || configChanged || (play && !playStoreRuntimeEnabled(spec))
+  if (process.platform === 'win32') {
+    const problem = await windowsAccelProblem(sdk)
+    if (problem) throw new Error(problem)
+  }
   log(`Starting ${spec.avd} on ${serial}...`)
   const args = ['-avd', spec.avd, '-port', String(spec.port), '-no-window', '-no-boot-anim', '-no-audio', '-gpu', 'auto']
   if (ramdisk) args.push('-ramdisk', ramdisk, '-no-snapshot')

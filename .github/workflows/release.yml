@@ -1,16 +1,56 @@
 name: Release
 
+# A v* tag (v<package.json version>) builds every installer and publishes one public GitHub
+# Release with them and the latest*.yml + .blockmap files electron-updater reads.
+#
+# Signing is used when its secrets are set and skipped (with a warning) when they are not, so
+# forks and dry runs still produce unsigned installers:
+#   macOS sign:      CSC_LINK (base64 .p12, Developer ID Application), CSC_KEY_PASSWORD
+#   macOS notarise:  APPLE_API_KEY_P8 + APPLE_API_KEY_ID + APPLE_API_ISSUER (preferred), or
+#                    APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID
+#   Windows sign:    Azure Trusted Signing: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
+#                    secrets + AZURE_SIGN_ENDPOINT, AZURE_SIGN_ACCOUNT, AZURE_SIGN_PROFILE,
+#                    AZURE_SIGN_PUBLISHER repository variables; or a .pfx in
+#                    WIN_CSC_LINK (base64) + WIN_CSC_KEY_PASSWORD.
+
 on:
   push:
     tags: ['v*']
+  # A dry run: builds (and signs, if secrets exist) without publishing anything.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   pack:
+    name: pack (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        include:
+          # frida's ~120 MB native binding is installed for the runner's own arch only, so each
+          # macOS arch builds on a runner of that arch (see npmRebuild in electron-builder.yml).
+          - name: mac-arm64
+            os: macos-15
+            args: --mac --arm64
+          - name: mac-x64
+            os: macos-15-intel
+            args: --mac --x64
+          - name: linux-x64
+            os: ubuntu-24.04
+            args: --linux --x64
+          - name: win-x64
+            os: windows-2025
+            args: --win --x64
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -20,11 +60,174 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${version} (expected v${version}). electron-updater compares these."
+            exit 1
+          fi
+
       - run: pnpm install --frozen-lockfile
+      - name: Make sure frida's native binding is installed
+        run: |
+          node node_modules/frida/scripts/install.js
+          test -f node_modules/frida/build/frida_binding.node
+
       - run: pnpm build
-      - run: pnpm pack
+
+      - name: Configure macOS signing and notarisation
+        if: runner.os == 'macOS'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          put() { { echo "$1<<__SIDEGLASS_EOF__"; printf '%s\n' "$2"; echo "__SIDEGLASS_EOF__"; } >> "$GITHUB_ENV"; }
+          if [ -z "$CSC_LINK" ]; then
+            echo "::warning::CSC_LINK is not set: building an UNSIGNED, un-notarised macOS app. Gatekeeper will block it on other Macs."
+            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          put CSC_LINK "$CSC_LINK"
+          put CSC_KEY_PASSWORD "$CSC_KEY_PASSWORD"
+          echo "SIDEGLASS_MAC_SIGNED=1" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_API_KEY_P8" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then
+            key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+            put APPLE_API_KEY "$key"
+            put APPLE_API_KEY_ID "$APPLE_API_KEY_ID"
+            put APPLE_API_ISSUER "$APPLE_API_ISSUER"
+            echo "SIDEGLASS_MAC_NOTARISED=1" >> "$GITHUB_ENV"
+            echo "macOS: signing with Developer ID, notarising with an App Store Connect API key."
+          elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            put APPLE_ID "$APPLE_ID"
+            put APPLE_APP_SPECIFIC_PASSWORD "$APPLE_APP_SPECIFIC_PASSWORD"
+            put APPLE_TEAM_ID "$APPLE_TEAM_ID"
+            echo "SIDEGLASS_MAC_NOTARISED=1" >> "$GITHUB_ENV"
+            echo "macOS: signing with Developer ID, notarising with an Apple ID."
+          else
+            echo "::warning::macOS app is signed but NOT notarised (no APPLE_API_KEY_P8/APPLE_API_KEY_ID/APPLE_API_ISSUER or APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID). Gatekeeper will warn on first open."
+          fi
+
+      - name: Configure Windows signing
+        if: runner.os == 'Windows'
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGN_ENDPOINT: ${{ vars.AZURE_SIGN_ENDPOINT }}
+          AZURE_SIGN_ACCOUNT: ${{ vars.AZURE_SIGN_ACCOUNT }}
+          AZURE_SIGN_PROFILE: ${{ vars.AZURE_SIGN_PROFILE }}
+          AZURE_SIGN_PUBLISHER: ${{ vars.AZURE_SIGN_PUBLISHER }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          put() { { echo "$1<<__SIDEGLASS_EOF__"; printf '%s\n' "$2"; echo "__SIDEGLASS_EOF__"; } >> "$GITHUB_ENV"; }
+          if [ -n "$AZURE_CLIENT_SECRET" ] && [ -n "$AZURE_SIGN_ENDPOINT" ]; then
+            put AZURE_TENANT_ID "$AZURE_TENANT_ID"
+            put AZURE_CLIENT_ID "$AZURE_CLIENT_ID"
+            put AZURE_CLIENT_SECRET "$AZURE_CLIENT_SECRET"
+            # The build step passes these as -c.win.azureSignOptions.*.
+            put AZURE_SIGN_ENDPOINT "$AZURE_SIGN_ENDPOINT"
+            put AZURE_SIGN_ACCOUNT "$AZURE_SIGN_ACCOUNT"
+            put AZURE_SIGN_PROFILE "$AZURE_SIGN_PROFILE"
+            put AZURE_SIGN_PUBLISHER "$AZURE_SIGN_PUBLISHER"
+            echo "SIDEGLASS_AZURE_SIGN=1" >> "$GITHUB_ENV"
+            echo "Windows: signing with Azure Trusted Signing."
+          elif [ -n "$WIN_CSC_LINK" ]; then
+            put WIN_CSC_LINK "$WIN_CSC_LINK"
+            put WIN_CSC_KEY_PASSWORD "$WIN_CSC_KEY_PASSWORD"
+            echo "Windows: signing with the certificate in WIN_CSC_LINK."
+          else
+            echo "::warning::No Windows signing secrets: building an UNSIGNED installer. SmartScreen will warn on first run."
+            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build installers
+        env:
+          ARCH_ARGS: ${{ matrix.args }}
+        run: |
+          read -r -a args <<< "$ARCH_ARGS"
+          if [ "${SIDEGLASS_AZURE_SIGN:-}" = "1" ]; then
+            args+=(
+              "-c.win.azureSignOptions.endpoint=$AZURE_SIGN_ENDPOINT"
+              "-c.win.azureSignOptions.codeSigningAccountName=$AZURE_SIGN_ACCOUNT"
+              "-c.win.azureSignOptions.certificateProfileName=$AZURE_SIGN_PROFILE"
+              "-c.win.azureSignOptions.publisherName=$AZURE_SIGN_PUBLISHER"
+            )
+          fi
+          pnpm exec electron-builder --publish never "${args[@]}"
+
+      - name: Verify the macOS signature and notarisation
+        if: runner.os == 'macOS' && env.SIDEGLASS_MAC_SIGNED == '1'
+        run: |
+          app="$(find release -maxdepth 2 -name 'Sideglass.app' -type d | head -n 1)"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d --entitlements - "$app"
+          if [ "${SIDEGLASS_MAC_NOTARISED:-}" = "1" ]; then
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+          fi
+
+      - name: Collect release files
+        run: |
+          mkdir -p dist-release
+          shopt -s nullglob
+          for f in release/*.dmg release/*.zip release/*.AppImage release/*.deb release/*.exe release/*.blockmap release/latest*.yml; do
+            cp "$f" dist-release/
+          done
+          ls -la dist-release
+          test -n "$(ls dist-release)"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: sideglass-${{ matrix.os }}
-          path: release/*
+          name: sideglass-${{ matrix.name }}
+          path: dist-release/*
           if-no-files-found: error
+
+  publish:
+    needs: pack
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble the release files
+        run: |
+          mkdir -p files
+          # Each macOS build wrote a latest-mac.yml listing only its own arch. x64 first: its
+          # top-level path is what old updaters on Intel Macs read.
+          node scripts/merge-latest-mac.mjs files/latest-mac.yml \
+            artifacts/sideglass-mac-x64/latest-mac.yml artifacts/sideglass-mac-arm64/latest-mac.yml
+          find artifacts -type f ! -name 'latest-mac.yml' -exec cp {} files/ \;
+          ls -la files
+          for pattern in '*.dmg' '*.zip' '*.AppImage' '*.deb' '*.exe' '*.blockmap' 'latest.yml' 'latest-mac.yml' 'latest-linux.yml'; do
+            compgen -G "files/$pattern" > /dev/null || { echo "::error::No $pattern in the release files"; exit 1; }
+          done
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG exists; replacing its files."
+            gh release upload "$TAG" files/* --clobber
+          else
+            gh release create "$TAG" files/* --verify-tag --title "Sideglass ${TAG#v}" --generate-notes "${prerelease[@]}"
+          fi

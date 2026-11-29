@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { X509Certificate } from '@peculiar/x509'
 import { generateCACertificate } from 'mockttp'
@@ -44,10 +45,11 @@ export function subjectHashOld(pem: string): string {
 export async function installSystemCa(adb: Adb, ca: CaFiles): Promise<void> {
   const remotePem = `/data/local/tmp/${ca.androidName}`
   const script = '/data/local/tmp/sideglass-ca.sh'
-  const local = join(process.env.TMPDIR ?? '/tmp', `sideglass-${ca.androidName}`)
+  // tmpdir(), not $TMPDIR or /tmp: Windows has neither.
+  const local = join(tmpdir(), `sideglass-${ca.androidName}`)
   writeFileSync(local, ca.cert)
   await adb.exec(['push', local, remotePem])
-  const scriptLocal = join(process.env.TMPDIR ?? '/tmp', 'sideglass-ca.sh')
+  const scriptLocal = join(tmpdir(), 'sideglass-ca.sh')
   writeFileSync(scriptLocal, caScript(ca.androidName))
   await adb.exec(['push', scriptLocal, script])
   // The script mounts over /system and enters other processes' mount namespaces: root only,
