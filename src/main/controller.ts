@@ -37,6 +37,7 @@ import {
   visiblePrompts,
 } from './account'
 import { extractApkFiles } from './apk-facts'
+import { profileApks, profileJson, profileMarkdown, profileName, type AppProfile } from './app-profile'
 import { diffVersions, versionDiffJson, versionDiffMarkdown, versionDiffName, type VersionDiff, type VersionInput } from './version-diff'
 import { VersionStore } from './versions'
 import { enforcePlanLimits } from '../../worker/src/billing-flag'
@@ -57,6 +58,9 @@ export interface SaveFileOptions {
 }
 /** One side of a version diff: a saved version, APK files on this machine, or the copy installed on the phone. */
 export type VersionPick = { id: string } | { apks: string[] } | { installed: string }
+
+/** The app to profile: an APK set on this computer, or the copy installed on the phone. */
+export type ProfilePick = { apks: string[] } | { installed: string }
 
 /** Two versions to diff, and optionally the same flow captured on each (two saved session ids). */
 export interface VersionDiffRequest {
@@ -633,6 +637,29 @@ export class Controller {
         host.showItem?.(path)
         return { path }
       },
+      'profile:installed': async (pkg: unknown) => {
+        if (typeof pkg !== 'string' || !pkg) throw new Error('Pick an app.')
+        return this.appProfile({ installed: pkg })
+      },
+      'profile:apk': async (given?: unknown) => {
+        const file = await host.openFile({ title: 'Choose an APK to profile', filterName: 'APK', extensions: ['apk'] }, given)
+        if (!file) return null
+        return this.appProfile({ apks: [file] })
+      },
+      'profile:export': async () => {
+        const profile = this.lastProfile
+        if (!profile) throw new Error('Open an app profile first.')
+        const name = profileName(profile)
+        const at = new Date()
+        const path = await host.saveFolder({ title: 'Export the app profile', buttonLabel: 'Export here', name }, (folder) => {
+          mkdirSync(folder, { recursive: true })
+          writeFileSync(join(folder, `${name}.json`), profileJson(profile, at))
+          writeFileSync(join(folder, `${name}.md`), profileMarkdown(profile, at))
+        })
+        if (!path) return null
+        host.showItem?.(path)
+        return { path }
+      },
       'calls:share': async (title: unknown, calls: unknown) => {
         const name = typeof title === 'string' && title.trim() ? title.trim() : 'Capture'
         const rows = Array.isArray(calls) ? calls.flatMap((call) => {
@@ -689,6 +716,17 @@ export class Controller {
       diff.sessions = { ...compare, beforeSession: request.beforeSession, afterSession: request.afterSession }
     }
     return diff
+  }
+
+  /** The profile shown last, so the window can export it without reading the APKs again. */
+  private lastProfile: AppProfile | null = null
+
+  /** Permissions, components, deep links, SDKs and signing certificate of one app. */
+  async appProfile(pick: ProfilePick): Promise<AppProfile> {
+    const paths = 'apks' in pick ? pick.apks : await this.requireSession().copyInstalledApks(pick.installed)
+    const profile = await profileApks(paths, 'installed' in pick ? { source: 'installed on the phone' } : {})
+    this.lastProfile = profile
+    return profile
   }
 
   private get accountFile(): string {

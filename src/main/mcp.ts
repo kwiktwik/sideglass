@@ -22,6 +22,7 @@ import { loadSettings, saveSettings } from './settings'
 import type { Adb } from './adb'
 import type { VersionPick } from './controller'
 import { versionDiffJson, versionDiffMarkdown, versionDiffName } from './version-diff'
+import { profileJson, profileMarkdown, profileName } from './app-profile'
 import { describeMap } from './screen-map'
 import { parseUiDump, type UiNode } from './ui-dump'
 
@@ -1017,6 +1018,35 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         const name = versionDiffName(diff)
         const json = await artifacts.save(`${name}.json`, (path) => writeFileSync(path, versionDiffJson(diff, at)))
         const markdown = await artifacts.save(`${name}.md`, (path) => writeFileSync(path, versionDiffMarkdown(diff, at)))
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ json, markdown }, null, 2) }, { type: 'text' as const, text: body }] }
+      }),
+  )
+
+  server.registerTool(
+    'app_profile',
+    {
+      description:
+        'One page on an app: permissions (dangerous and special marked), every component and what it exports (and why), deep links ' +
+        'as a route map (URI → screen, browsable, verified App Link), SDKs and libraries in the code, native libraries, and the signing ' +
+        'certificate (schemes v1/v2/v3/v3.1, SHA-256/SHA-1/MD5, key-rotation lineage). An official build and a re-signed copy show ' +
+        'different certificates. Reads the APK files only (no jadx, no Java). export saves the report as JSON and Markdown.',
+      inputSchema: {
+        apk_paths: z.array(z.string()).optional().describe('The APK set, split APKs included (desktop: absolute paths; lab: upload ids)'),
+        installed_package: z.string().optional().describe('The copy installed on the phone now'),
+        format: z.enum(['markdown', 'json']).optional().describe('Default markdown'),
+        export: z.boolean().optional(),
+      },
+    },
+    ({ apk_paths, installed_package, format, export: save }) =>
+      guarded(async () => {
+        if (Boolean(apk_paths?.length) === Boolean(installed_package)) throw new Error('Give exactly one of apk_paths, installed_package.')
+        const profile = await controller.appProfile(apk_paths?.length ? { apks: artifacts.localFiles(apk_paths) } : { installed: installed_package! })
+        const at = new Date()
+        const body = format === 'json' ? profileJson(profile, at) : profileMarkdown(profile, at)
+        if (!save) return text(body)
+        const name = profileName(profile)
+        const json = await artifacts.save(`${name}.json`, (path) => writeFileSync(path, profileJson(profile, at)))
+        const markdown = await artifacts.save(`${name}.md`, (path) => writeFileSync(path, profileMarkdown(profile, at)))
         return { content: [{ type: 'text' as const, text: JSON.stringify({ json, markdown }, null, 2) }, { type: 'text' as const, text: body }] }
       }),
   )

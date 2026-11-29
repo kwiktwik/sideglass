@@ -21,12 +21,15 @@ const TYPE_INT_DEC = 0x10
 const TYPE_INT_HEX = 0x11
 const TYPE_INT_BOOLEAN = 0x12
 
-/** android:* attributes we touch, by resource id (names can be stripped by obfuscators). */
+/** android:* attributes we touch or report, by resource id (names can be stripped by obfuscators). */
 const ATTR_IDS: Record<number, string> = {
   0x01010001: 'label',
   0x01010003: 'name',
   0x01010010: 'exported',
+  0x0101021b: 'versionCode',
   0x0101021c: 'versionName',
+  0x0101020c: 'minSdkVersion',
+  0x01010270: 'targetSdkVersion',
   0x01010004: 'manageSpaceActivity',
   0x01010006: 'permission',
   0x01010007: 'readPermission',
@@ -36,6 +39,16 @@ const ATTR_IDS: Record<number, string> = {
   0x01010018: 'authorities',
   0x01010202: 'targetActivity',
   0x0101027f: 'backupAgent',
+  0x01010009: 'protectionLevel',
+  0x0101000e: 'enabled',
+  0x0101000f: 'debuggable',
+  0x01010026: 'mimeType',
+  0x01010027: 'scheme',
+  0x01010028: 'host',
+  0x01010029: 'port',
+  0x0101002a: 'path',
+  0x0101002b: 'pathPrefix',
+  0x0101002c: 'pathPattern',
 }
 
 /** Elements whose android:name is a class, which Android resolves against the manifest package. */
@@ -264,6 +277,8 @@ export interface ManifestNode {
   attrs: Record<string, string | null>
   bools: Record<string, boolean>
   ints: Record<string, number>
+  /** Resource ids of attributes given as references (@string/deep_link_host), whose text is in resources.arsc. */
+  refs: Record<string, number>
   children: ManifestNode[]
 }
 
@@ -275,6 +290,7 @@ export function manifestTree(axml: Buffer): ManifestNode[] {
     attrs: Object.fromEntries(element.attrs.map((attr) => [attr.name, attr.value])),
     bools: Object.fromEntries(element.attrs.filter((attr) => attr.bool !== null).map((attr) => [attr.name, attr.bool as boolean])),
     ints: Object.fromEntries(element.attrs.filter((attr) => attr.int !== null).map((attr) => [attr.name, attr.int as number])),
+    refs: Object.fromEntries(element.attrs.filter((attr) => attr.ref !== null).map((attr) => [attr.name, attr.ref as number])),
     children: [],
   }))
   const roots: ManifestNode[] = []

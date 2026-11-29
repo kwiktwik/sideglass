@@ -150,3 +150,34 @@ fixture releases in `src/main/version-diff.test.ts` (CAMERA → POST_NOTIFICATIO
 3. **Export.** **Export JSON + Markdown**, pick a folder. Expect a new folder with one `.json` and
    one `.md`, both naming the source app.
 4. **Lab server.** Repeat 1 and 3 from a browser on `pnpm lab`; **Add APK file…** uploads the APK.
+
+## Run 3: 2026-11-29, Linux server (T-6 app profile, KWIK-1092)
+
+- **Machine:** the same server as Run 1 (no phone, no display, no Java, no apksigner).
+- **Sideglass commit:** `a9160f1` (main) plus this pull request.
+- **What was run:** `profileApks` and `readApkSignature` on real releases from F-Droid and GitHub.
+
+| APK | Took | Result |
+|---|---|---|
+| F-Droid 2.0.3 (2000053), 12.8 MB | 0.19 s | pass: v1, v2 and v3 all read, SHA-256 `43238d51…c9ccab` (F-Droid's published fingerprint); 31 permissions, 10 of 36 components exported, 10 deep links (7 verified App Links on `f-droid.org`), 16 libraries |
+| Binary Eye 1.76.1 (184) from the F-Droid repo | under 0.2 s | pass: v1, v2, v3, signed `CN=FDroid`, SHA-256 `9ecdbf06…fe5d57` |
+| Binary Eye 1.76.1 from the GitHub release | under 0.2 s | pass: v1, v2, signed `CN=Markus Fisch`, SHA-256 `dda92196…40cf8e`, the same as `openssl pkcs7 -print_certs` gives for `META-INF/CERT.RSA` |
+
+The two Binary Eye files are the same release signed by two parties, so they stand in for an
+official build and a re-signed repack: the report shows two different certificates. Key rotation
+(v3 lineage) and v3.1 were checked with the fixtures in `src/main/app-profile.test.ts`; none of
+these releases rotated a key.
+
+### Steps for a person
+
+1. **Profile tab, installed copy.** Launch an app you are allowed to test, open **Profile**, press
+   **Profile installed**. Expect the version, permissions, exported components, deep links, SDKs and
+   certificate within 10 seconds.
+2. **APK file and a repack.** Press **Open APK file…** with the store build, note the SHA-256. Sign a
+   copy with your own key (`apksigner sign --ks debug.keystore copy.apk`) and open it: the SHA-256 and
+   subject differ, and a debug key says "(Android debug key)".
+3. **Rotated key.** Open an APK signed with `apksigner rotate` + `--lineage`: expect a "Key rotation"
+   list, oldest key first.
+4. **Export.** **Export JSON + Markdown**, pick a folder. Expect one `.json` and one `.md`, both
+   naming the source app.
+5. **Lab server.** Repeat 2 and 4 from a browser on `pnpm lab`; **Open APK file…** uploads the APK.

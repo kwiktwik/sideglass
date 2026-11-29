@@ -8,6 +8,7 @@ import { Refused } from './Refused'
 import { Setup } from './Setup'
 import { Storage } from './Storage'
 import { Versions } from './Versions'
+import { Profile } from './Profile'
 import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
 import { Notifications } from './Notifications'
@@ -17,7 +18,7 @@ import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
 import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
-type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code' | 'versions'
+type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code' | 'versions' | 'profile'
 
 export function App() {
   const [progress, setProgress] = useState<Record<string, Progress>>({})
@@ -180,6 +181,9 @@ export function App() {
           <button className={tab === 'versions' ? 'on' : ''} onClick={() => setTab('versions')} title="Diff two versions of an app">
             Versions
           </button>
+          <button className={tab === 'profile' ? 'on' : ''} onClick={() => setTab('profile')} title="Permissions, exported components, deep links, SDKs and signing certificate of an app">
+            Profile
+          </button>
           <div className="spacer" />
           <DeviceSwitch current={settings} onSave={(s) => void choose(s)} />
           <UpstreamBadge onOpen={() => setShowSettings(true)} />
@@ -234,6 +238,7 @@ export function App() {
         {tab === 'refused' && <Refused list={refused} onUnpin={(pkg) => setUnpinRequest({ pkg, n: Date.now() })} />}
         {tab === 'storage' && <Storage pkg={focusApp} />}
         {tab === 'versions' && <Versions focusApp={focusApp} />}
+        {tab === 'profile' && <Profile focusApp={focusApp} />}
         {/* Kept mounted so the open file, tree and search survive a trip to another tab. */}
         <div className={tab === 'code' ? 'code-host' : 'code-host hidden'}>
           <Code focusApp={focusApp} request={codeRequest} />

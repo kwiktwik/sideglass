@@ -5,26 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { extractApkFiles } from './apk-facts'
 import { dexStrings, resourceStrings } from './string-tables'
-import { storedZip } from './test-apk'
-
-/** A dex file with only a header and a string table, which is all dexStrings reads. */
-function dex(strings: string[]): Buffer {
-  const header = Buffer.alloc(0x70)
-  header.write('dex\n035\0', 0, 'latin1')
-  const ids = Buffer.alloc(strings.length * 4)
-  const data: Buffer[] = []
-  let at = 0x70 + ids.length
-  strings.forEach((value, i) => {
-    ids.writeUInt32LE(at, i * 4)
-    // Plain UTF-8 equals MUTF-8 for these test strings (no NUL, nothing outside the BMP).
-    const bytes = Buffer.concat([Buffer.from([value.length]), Buffer.from(value, 'utf8'), Buffer.from([0])])
-    data.push(bytes)
-    at += bytes.length
-  })
-  header.writeUInt32LE(strings.length, 0x38)
-  header.writeUInt32LE(0x70, 0x3c)
-  return Buffer.concat([header, ids, ...data])
-}
+import { dex, storedZip } from './test-apk'
 
 /** resources.arsc with only its global UTF-8 string pool. */
 function arsc(strings: string[]): Buffer {
