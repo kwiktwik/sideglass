@@ -76,11 +76,20 @@ test('an upgrade prompt can be dismissed for good, and it stays hidden when the 
   }
 })
 
-test('after a downgrade the account panel lists paused watches and keeps the ones the user picks', async () => {
+test('after a downgrade the account panel lists paused watches and apps and keeps the ones the user picks', async () => {
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const billing = new HmacBilling('secret')
   const mailer = new Inbox()
-  const cloud = new CloudService({ mailer, billing, clock, masterKey: 'test-master', origin: 'https://cloud.test', enforcePlans: true, resolve: async () => ['93.184.216.34'] })
+  const cloud = new CloudService({
+    mailer,
+    billing,
+    clock,
+    masterKey: 'test-master',
+    origin: 'https://cloud.test',
+    enforcePlans: true,
+    resolve: async () => ['93.184.216.34'],
+    fetch: async () => new Response(JSON.stringify({ version: '1.0.0', updatedAt: '2026-05-01', changelog: '', description: 'An app', rating: 4, screenshots: [], price: 'USD 0', iapMin: null, iapMax: null })),
+  })
   await cloud.requestMagicLink({ email: 'down@example.com', legal: { ...LEGAL } })
   const session = await cloud.consumeMagicLink(/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? '')
   const who = await cloud.principalFromToken(session.token)
@@ -92,6 +101,7 @@ test('after a downgrade the account panel lists paused watches and keeps the one
   for (let i = 0; i < 4; i++) {
     await cloud.createWatch(who, { name: `w${i}`, request: { method: 'GET', url: `https://api.example.com/${i}`, headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
   }
+  for (const pkg of ['com.one.app', 'com.two.app', 'com.three.app']) await cloud.addApp(who, pkg)
   const end = clock.t + 86_400_000
   await notice({ id: 'evt_cancel', occurredAt: clock.t + 1, type: 'subscription.canceled', periodEnd: end })
   clock.t = end
@@ -111,13 +121,21 @@ test('after a downgrade the account panel lists paused watches and keeps the one
     const capacity = await readCapacity(file, cipher, fetcher)
     assert.equal(capacity.watches.length, 4)
     assert.equal(capacity.limits.watches, limit)
+    const appLimit = capacity.limits.trackedApps
+    assert.equal(capacity.apps.length, 3)
+    assert.ok(appLimit > 0 && appLimit < 3)
+    assert.equal(account.pausedApps.length, 3 - appLimit)
     const keep = capacity.watches.filter((watch) => watch.paused).map((watch) => watch.id).slice(0, limit)
-    const chosen = await chooseActive(file, cipher, { watchIds: keep, appIds: [] }, fetcher)
+    const keepApps = [...capacity.apps.filter((app) => app.paused), ...capacity.apps.filter((app) => !app.paused)].map((app) => app.id).slice(0, appLimit)
+    const chosen = await chooseActive(file, cipher, { watchIds: keep, appIds: keepApps }, fetcher)
+    assert.deepEqual(chosen.apps.filter((app) => !app.paused).map((app) => app.id).sort(), [...keepApps].sort())
+    await assert.rejects(() => chooseActive(file, cipher, { watchIds: keep, appIds: capacity.apps.map((app) => app.id) }, fetcher), new RegExp(`keeps ${appLimit} tracked apps`))
     assert.deepEqual(chosen.watches.filter((watch) => !watch.paused).map((watch) => watch.id).sort(), [...keep].sort())
     assert.equal(chosen.watches.length, 4)
     await assert.rejects(() => chooseActive(file, cipher, { watchIds: capacity.watches.map((watch) => watch.id), appIds: [] }, fetcher), new RegExp(`keeps ${limit} watches`))
     const after = await readAccount(file, cipher, fetcher)
     assert.deepEqual(after.pausedWatches.map((watch) => watch.id).sort(), capacity.watches.map((watch) => watch.id).filter((id) => !keep.includes(id)).sort())
+    assert.deepEqual(after.pausedApps.map((app) => app.id).sort(), capacity.apps.map((app) => app.id).filter((id) => !keepApps.includes(id)).sort())
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

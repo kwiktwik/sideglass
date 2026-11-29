@@ -65,6 +65,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Fixed
 
+- Choosing which watches stay active no longer pauses a watch you could not tick (failing auth, the block list, or paused by hand). Once resumed, it runs again if a slot is free. A suspended workspace can no longer save an empty pick, and a watch or tracked app added after a pick stays active. The picker has a Cancel button and closes if it fails to load.
 - Add app → Play Store link showed a blank phone, so you could not sign in to Google Play from
   that dialog.
 - Windows setup: run `sdkmanager`/`avdmanager` `.bat` files through cmd.exe with quoted

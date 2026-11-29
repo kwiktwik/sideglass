@@ -242,6 +242,46 @@ test('downgrade keeps data, pauses items over the Free limit, and the user choos
   assert.throws(() => cloud.setCapacity(who, { appIds: cloud.listApps(who).map((app) => app.id), watchIds: [] }), /2 tracked apps/)
 })
 
+test('saving the active pick never plan-pauses a watch the user could not pick, and new items join the pick', async () => {
+  const { cloud, mailer } = setup(async () => new Response(listing('1.0.0'), { status: 200 }))
+  const session = await signUp(cloud, mailer, 'held@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const make = (name: string) => cloud.createWatch(who, { name, request: { method: 'GET', url: `https://api.example.com/${name}`, headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const limit = (await cloud.entitlements(who)).limits.watches
+  assert.ok(limit >= 2)
+  const made = []
+  for (let i = 0; i < limit; i++) made.push(await make(`w${i}`))
+  const a = made[0]
+  const b = made[limit - 1]
+  const held = cloud.store.watches.find((watch) => watch.id === b.id)!
+  held.paused = true
+  held.pauseReason = 'auth'
+  held.pauseDetail = 'The API answered 401 three times.'
+  // The picker can only tick the running watch. Saving that must not give away the held watch's free slot.
+  cloud.setCapacity(who, { watchIds: made.slice(0, -1).map((watch) => watch.id), appIds: [] })
+  assert.equal(cloud.getWatch(who, b.id).pauseReason, 'auth')
+  cloud.resumeWatch(who, b.id)
+  await cloud.entitlements(who)
+  assert.equal(cloud.getWatch(who, b.id).paused, false)
+  assert.equal(cloud.getWatch(who, a.id).paused, false)
+
+  // A watch or app created under the limit after a pick was saved stays active.
+  cloud.removeWatch(who, b.id)
+  const c = await make('c')
+  const app = await cloud.addApp(who, 'com.after.pick')
+  await cloud.entitlements(who)
+  assert.equal(cloud.getWatch(who, c.id).paused, false)
+  assert.equal(cloud.listApps(who).find((item) => item.id === app.id)?.paused, false)
+
+  // A suspended workspace shows every watch paused; it cannot save a pick, so lifting the suspension restores them.
+  cloud.suspend('admin-secret', who.workspace.id, 'review')
+  assert.throws(() => cloud.setCapacity(who, { watchIds: [], appIds: [] }), /suspended/)
+  cloud.unsuspend('admin-secret', who.workspace.id)
+  await cloud.entitlements(who)
+  assert.equal(cloud.getWatch(who, a.id).paused, false)
+  assert.equal(cloud.getWatch(who, c.id).paused, false)
+})
+
 test('deletion removes captures, watches and reports at the deadline and confirms by email', async () => {
   const { cloud, mailer, clock } = setup(async () => new Response(listing('1'), { status: 200 }))
   const session = await signUp(cloud, mailer, 'gone@example.com')
