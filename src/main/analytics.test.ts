@@ -259,6 +259,8 @@ test('errors are classified without their message', () => {
   assert.equal(classifyError(new Error('Magisk download failed: HTTP 503')), 'root_failed')
   assert.equal(classifyError(new Error('ENOSPC: no space left on device')), 'disk_full')
   assert.equal(classifyError(new Error('something odd')), 'unknown')
+  assert.equal(classifyError(new Error('Rooting the phone failed')), 'root_failed')
+  assert.equal(classifyError(new Error('rootfs download failed: HTTP 503')), 'download_failed')
 })
 
 test('IPC channels map only to the fixed feature list', () => {

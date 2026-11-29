@@ -95,9 +95,13 @@ export function mayInstall(decision: InstallDecision, force: boolean): boolean {
   return decision.kind === 'now' || (decision.kind === 'confirm' && force)
 }
 
-/** A pending "restart when the capture stops" fires once nothing would be lost. */
+/**
+ * A pending "restart when the capture is done" fires only once nothing runs at all: no recording,
+ * setup or install, and no phone session. A running capture keeps it waiting; only "Restart anyway"
+ * stops a capture.
+ */
 export function pendingInstallReady(decision: InstallDecision): boolean {
-  return decision.kind !== 'wait'
+  return decision.kind === 'now'
 }
 
 export interface UpdateEnvironment {

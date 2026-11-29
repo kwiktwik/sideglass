@@ -24,7 +24,9 @@ test('a running capture needs the user to confirm, and says the requests are kep
   assert.match(decision.kind === 'confirm' ? decision.reasons[0] : '', /12 requests .* History/)
   assert.equal(mayInstall(decision, false), false)
   assert.equal(mayInstall(decision, true), true)
-  assert.equal(pendingInstallReady(decision), true)
+  // "Restart when done" waits for the capture to stop; it never cuts a running session.
+  assert.equal(pendingInstallReady(decision), false)
+  assert.equal(pendingInstallReady(installDecision(idle)), true)
   const one = installDecision({ ...idle, sessionRunning: true, capturedRequests: 1 })
   assert.match(one.kind === 'confirm' ? one.reasons[0] : '', /The 1 request captured/)
 })

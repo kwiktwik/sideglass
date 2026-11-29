@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import { test } from 'node:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -234,7 +234,9 @@ test('a .proto may import files next to it, nothing else, and the error shows no
   writeFileSync(join(dir, 'api.proto'), 'syntax = "proto3"; package shop; import "common.proto"; message Item { Money price = 1; }')
   assert.deepEqual(new ProtoSchema().loadFile(join(dir, 'api.proto')).sort(), ['shop.Item', 'shop.Money'])
 
-  for (const target of [join(outside, 'secret.txt'), `../${outside.split('/').pop()}/secret.txt`]) {
+  // Forward slashes: a .proto string treats \\ as an escape, so a Windows path must be written as C:/...
+  const absolute = join(outside, 'secret.txt').split(sep).join('/')
+  for (const target of [absolute, `../${basename(outside)}/secret.txt`]) {
     writeFileSync(join(dir, 'evil.proto'), `syntax = "proto3"; import "${target}"; message A {}`)
     assert.throws(
       () => new ProtoSchema().loadFile(join(dir, 'evil.proto')),

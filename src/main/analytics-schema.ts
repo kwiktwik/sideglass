@@ -168,7 +168,7 @@ export function classifyError(error: unknown): ErrorClass {
     [/unauthori[sz]ed|allow USB debugging|accept the prompt/i, 'device_unauthorized'],
     [/no (phone|device)|device not found|not connected|no devices/i, 'no_device'],
     [/did not finish booting|boot.*time/i, 'boot_timeout'],
-    [/magisk|ramdisk|\bsu\b|root/i, 'root_failed'],
+    [/magisk|ramdisk|\bsu\b|\broot(ed|ing)?\b/i, 'root_failed'],
     [/certificate|CA install|\bCA\b/i, 'certificate_failed'],
     [/download|SHA-256|HTTP \d{3}/i, 'download_failed'],
     [/EACCES|EPERM|permission denied/i, 'permission_denied'],

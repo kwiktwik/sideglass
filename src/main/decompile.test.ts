@@ -25,10 +25,19 @@ test('packageVersion changes when the app is updated', () => {
 })
 
 test('insideOutput refuses paths that leave the folder', () => {
-  assert.equal(insideOutput('/data/out', 'sources/a/B.java'), '/data/out/sources/a/B.java')
-  assert.throws(() => insideOutput('/data/out', '../meta.json'))
-  assert.throws(() => insideOutput('/data/out', '/etc/passwd'))
-  assert.throws(() => insideOutput('/data/out', '../out2/x'))
+  // A real absolute root, so the check runs with this platform's separators (C:\... on Windows).
+  const parent = mkdtempSync(join(tmpdir(), 'sg-inside-'))
+  const root = join(parent, 'out')
+  try {
+    assert.equal(insideOutput(root, 'sources/a/B.java'), join(root, 'sources', 'a', 'B.java'))
+    assert.equal(insideOutput(root, '.'), root)
+    assert.throws(() => insideOutput(root, '../meta.json'))
+    assert.throws(() => insideOutput(root, 'sources/../../meta.json'))
+    assert.throws(() => insideOutput(root, join(parent, 'elsewhere', 'x')))
+    assert.throws(() => insideOutput(root, '../out2/x'))
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
 })
 
 test('isLibraryPath only matches well-known packages under sources/', () => {
