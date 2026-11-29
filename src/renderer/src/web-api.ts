@@ -208,6 +208,10 @@ export function installWebApi(): void {
     signOut: async () => ({ available: false }),
     refreshAccount: async () => ({ available: false }),
     openManagePlan: async () => undefined,
+    // With no account there are no upgrade prompts.
+    openPlans: async () => undefined,
+    upsellsDismissed: async () => [],
+    dismissUpsell: async () => [],
     // A lab server sends no analytics, so the browser never asks.
     analyticsState: async () => ({ available: false, consent: 'off' }),
     setAnalytics: async () => ({ available: false, consent: 'off' }),

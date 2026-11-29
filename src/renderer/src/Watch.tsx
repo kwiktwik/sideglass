@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Exchange, IntervalUnit, WatchCreated, WatcherStatus } from '../../shared'
+import { Upsell } from './Upsell'
 
 const UNITS: { id: IntervalUnit; label: string }[] = [
   { id: 'sec', label: 'seconds' },
@@ -119,6 +120,7 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
           ×
         </button>
       </div>
+      <Upsell id="watch" />
       {(!configured || setup) && (
         <WatcherSetup
           status={status}

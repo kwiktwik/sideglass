@@ -1,4 +1,4 @@
-import type { Entitlements } from '../../shared'
+import type { AccountState, Entitlements, UpsellId } from '../../shared'
 
 /** Words for the account panel (Settings → Sideglass Cloud). */
 
@@ -26,4 +26,19 @@ export function planNote(plan: Entitlements['plan']): string | null {
   if (plan.endsAt) return `Ends ${day(plan.endsAt)}.`
   if (plan.renewsAt) return `${plan.status === 'trialing' ? 'Trial ends' : 'Renews'} ${day(plan.renewsAt)}.`
   return null
+}
+
+/** The plan ids that cost nothing. Anything else counts as paid, and paid users see no upgrade prompts. */
+const FREE_PLANS = new Set(['free'])
+
+/**
+ * Whether to show an upgrade prompt: only in builds with a cloud, never once dismissed, and never to
+ * a workspace on a paid plan. Signed in before the plan is read: not yet, so a payer never sees one.
+ */
+export function upsellVisible(account: AccountState | null, dismissed: readonly UpsellId[] | null, id: UpsellId): boolean {
+  if (!account?.available || !dismissed || dismissed.includes(id)) return false
+  if (account.status !== 'signed-in') return true
+  // A cancelled paid plan keeps its features until `ends_at`; the cloud reports Free after that.
+  const plan = account.entitlements?.plan
+  return plan !== undefined && FREE_PLANS.has(plan.id)
 }

@@ -46,7 +46,12 @@ export interface Settings {
   upstream?: Upstream
   /** Opt-in analytics. Missing means the user has not been asked yet: nothing is sent. */
   analytics?: 'on' | 'off'
+  /** Upgrade prompts the user chose never to see again. */
+  upsellsDismissed?: UpsellId[]
 }
+/** Where Sideglass shows a Sideglass Cloud upgrade prompt: the Watch… panel, the device menu, and Save. */
+export const UPSELLS = ['watch', 'cloud-phone', 'share-link'] as const
+export type UpsellId = (typeof UPSELLS)[number]
 export type { Feature }
 export type AnalyticsConsent = 'undecided' | 'on' | 'off'
 export interface AnalyticsState {
@@ -233,6 +238,12 @@ export interface Api {
   refreshAccount(force?: boolean): Promise<AccountState>
   /** Open the cloud's plan and billing page in the browser. */
   openManagePlan(): Promise<void>
+  /** Open the cloud's plans: the billing page when signed in, the pricing page otherwise. */
+  openPlans(): Promise<void>
+  /** Upgrade prompts the user chose never to see again. */
+  upsellsDismissed(): Promise<UpsellId[]>
+  /** Never show this upgrade prompt again. Returns the new list. */
+  dismissUpsell(id: UpsellId): Promise<UpsellId[]>
   on(channel: 'progress', cb: (p: Progress) => void): () => void
   on(channel: 'setup-log', cb: (line: string) => void): () => void
   on(channel: 'exchanges', cb: (batch: ExchangeSummary[]) => void): () => void

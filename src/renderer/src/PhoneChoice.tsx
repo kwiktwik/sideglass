@@ -4,6 +4,7 @@ import { NetworkExitSettings } from './NetworkExit'
 import { UpdateSettings } from './Update'
 import { AccountSettings } from './Account'
 import { AnalyticsSettings } from './Analytics'
+import { UpsellNote, useUpsell } from './Upsell'
 
 /**
  * Whether this computer can run the virtual phone. null while asking. Only offered once the
@@ -165,6 +166,9 @@ export function SettingsDialog({
   )
 }
 
+/** The device menu's upgrade entry; never a device value. */
+const CLOUD_PHONE = 'upsell:cloud-phone'
+
 /** Top-bar switcher: Sideglass's virtual phone or any connected device. Choosing one restarts the session. */
 export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (s: Settings) => void }) {
   const virtualOk = useVirtualPhone()
@@ -173,29 +177,57 @@ export function DeviceSwitch({ current, onSave }: { current: Settings; onSave: (
   useEffect(refresh, [])
   const value = current.phone === 'usb' ? `usb:${current.usbSerial ?? ''}` : 'virtual'
   const listed = phones.some((p) => `usb:${p.serial}` === value)
+  const cloudPhone = useUpsell('cloud-phone')
+  const [cloudPrompt, setCloudPrompt] = useState(false)
   return (
-    <select
-      className="device-switch"
-      title="Which phone Sideglass watches"
-      value={value}
-      // Devices come and go; look again whenever the list is opened.
-      onMouseDown={refresh}
-      onFocus={refresh}
-      onChange={(e) => {
-        const next = e.target.value
-        if (next === value) return
-        onSave(next === 'virtual' ? { phone: 'virtual' } : { phone: 'usb', usbSerial: next.slice(4) || undefined })
-      }}
-    >
-      {(virtualOk === true || current.phone === 'virtual') && <option value="virtual">Sideglass virtual phone</option>}
-      {current.phone === 'usb' && !listed && (
-        <option value={value}>{current.usbSerial ? `${current.usbSerial} (not connected)` : 'Any connected device'}</option>
+    <>
+      <select
+        className="device-switch"
+        title="Which phone Sideglass watches"
+        value={value}
+        // Devices come and go; look again whenever the list is opened.
+        onMouseDown={refresh}
+        onFocus={refresh}
+        onChange={(e) => {
+          const next = e.target.value
+          if (next === value) return
+          // Not a device: the prompt opens and the session keeps its phone.
+          if (next === CLOUD_PHONE) return setCloudPrompt(true)
+          onSave(next === 'virtual' ? { phone: 'virtual' } : { phone: 'usb', usbSerial: next.slice(4) || undefined })
+        }}
+      >
+        {(virtualOk === true || current.phone === 'virtual') && <option value="virtual">Sideglass virtual phone</option>}
+        {current.phone === 'usb' && !listed && (
+          <option value={value}>{current.usbSerial ? `${current.usbSerial} (not connected)` : 'Any connected device'}</option>
+        )}
+        {phones.map((p) => (
+          <option key={p.serial} value={`usb:${p.serial}`}>
+            {p.model} ({p.emulator ? 'emulator' : 'USB'}, {p.serial})
+          </option>
+        ))}
+        {cloudPhone.visible && <option value={CLOUD_PHONE}>Cloud phone (Sideglass Cloud)…</option>}
+      </select>
+      {cloudPrompt && (
+        <div className="modal-back" onClick={() => setCloudPrompt(false)}>
+          <div className="modal upsell-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <b>Cloud phone</b>
+              <button className="close" onClick={() => setCloudPrompt(false)}>
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              <UpsellNote
+                id="cloud-phone"
+                onDismiss={() => {
+                  cloudPhone.dismiss()
+                  setCloudPrompt(false)
+                }}
+              />
+            </div>
+          </div>
+        </div>
       )}
-      {phones.map((p) => (
-        <option key={p.serial} value={`usb:${p.serial}`}>
-          {p.model} ({p.emulator ? 'emulator' : 'USB'}, {p.serial})
-        </option>
-      ))}
-    </select>
+    </>
   )
 }

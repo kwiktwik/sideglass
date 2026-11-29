@@ -10,6 +10,7 @@ import { startMcpHttp } from './mcp'
 import { appendLog, installQuietLog } from './quiet'
 import { Updater } from './updater'
 import type { TokenCipher } from './watcher'
+import { dismissUpsell, loadSettings } from './settings'
 
 let window: BrowserWindow | null = null
 
@@ -208,6 +209,9 @@ const account = new Account({
 for (const [channel, handler] of Object.entries(account.handlers)) {
   ipcMain.handle(channel, (_, ...args: unknown[]) => handler(...args))
 }
+// Upgrade prompts: which ones the user turned off for good. They never gate a local feature.
+ipcMain.handle('upsell:list', () => loadSettings(controller.settingsFile).upsellsDismissed ?? [])
+ipcMain.handle('upsell:dismiss', (_, id: unknown) => dismissUpsell(controller.settingsFile, id))
 
 // Auto-update (desktop only; the lab server has none). Restarts only on the user's say-so.
 const updater = new Updater({

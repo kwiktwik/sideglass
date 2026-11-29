@@ -357,9 +357,9 @@ export class Controller {
         this.session = null
         await previous?.stop().catch(() => undefined)
         // The phone choice screens do not carry the network exit; keep the saved one.
-        // Nor the analytics answer, which only its own toggle changes.
-        const { upstream: kept, analytics } = loadSettings(this.settingsFile)
-        return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept, analytics })
+        // Nor the analytics answer, which only its own toggle changes, nor dismissed upgrade prompts.
+        const { upstream: kept, analytics, upsellsDismissed } = loadSettings(this.settingsFile)
+        return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept, analytics, upsellsDismissed })
       },
       'upstream:state': () => this.upstream.state,
       'upstream:set': async (next: Upstream) => {

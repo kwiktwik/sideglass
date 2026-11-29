@@ -65,7 +65,7 @@ function PlanPanel({ state, onRefresh }: { state: SignedIn; onRefresh: () => voi
 }
 
 /** Live sign-in state from the main process. Null while loading. */
-function useAccountState(): [AccountState | null, (next: AccountState) => void] {
+export function useAccountState(): [AccountState | null, (next: AccountState) => void] {
   const [state, setState] = useState<AccountState | null>(null)
   useEffect(() => {
     let stale = false

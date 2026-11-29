@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Exchange, ExchangeSummary, ProxyRule, SavedSession, SaveFormat, SaveLayout } from '../../shared'
 import { toCurl } from '../../main/curl'
 import { codeQueryFor } from './codequery'
+import { Upsell } from './Upsell'
 import { WatchPanel } from './Watch'
 import { FILTER_KEYS, parseFilter, RESOURCE_TYPES, resourceType, TYPE_LABELS, type ResourceType } from './netfilter'
 
@@ -365,6 +366,7 @@ export function Requests({
               ? 'You pick the file name next.'
               : 'You pick a folder next. Sideglass adds a new folder inside it, with one file per request.'}
           </p>
+          <Upsell id="share-link" />
           {saveError && <p className="save-error">{saveError}</p>}
           <div className="save-actions">
             <button type="button" className="primary" disabled={saving || saveCount === 0} onClick={() => void save()}>
