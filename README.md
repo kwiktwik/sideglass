@@ -95,6 +95,20 @@ left; the phone is on the right, and you click and drag on it to use it.
   The result is kept per app version, so it opens instantly next time.
   For a Flutter app, jadx only has the Android wrapper. Sideglass also reads `libapp.so` for URLs and API paths,
   copies bundled `.env` files and `shorebird.yaml` into `flutter/`, and lists credential-shaped strings in `flutter/secrets.txt`.
+- **Native code (REA):** jadx stops at the JNI boundary. Decompile also lists the app's native files under
+  `native/` in the tree: `.so` libraries (one ABI, arm64 first), Unity IL2CPP metadata, .NET assemblies,
+  the Dart AOT snapshot and a Hermes bundle. Open one and [REA](https://github.com/morluto/rea) (MIT) reads it:
+  a library's functions (JNI entry points first) and, on click, a function as pseudocode; IL2CPP type and
+  method names (linked to `libil2cpp.so` addresses when REA can); .NET method signatures; Dart `package:`
+  URIs and class names; apktool's reading of the resources. Hermes bundles show their strings, read by
+  Sideglass. Results are labelled **static, may not have run**, with a link to the Timeline to check what
+  the app actually did, and are kept per app version.
+  REA is **not bundled** (about 200 MB, its own Node version). Install it with
+  `npm install --global rea-agents` (Node 22.23+ or 24.22+); Sideglass finds `rea` on `PATH`, in the usual
+  npm, Homebrew, Volta and Bun folders, or at `SIDEGLASS_REA` (`SIDEGLASS_REA=off` turns it off). Pseudocode
+  also needs an engine REA can drive: Ghidra 12.2+ (`GHIDRA_INSTALL_DIR`, runs on JDK 25), Hopper, IDA or
+  Kuna. Without one, a library shows its exported functions only. IL2CPP, .NET, Dart and Hermes need no engine.
+  An app decompiled before this needs **Decompile again** (the APKs are now kept for REA).
 - **Versions:** save each release of an app (**Save installed** reads the copy on the phone, **Add APK
   file…** reads a file), then pick two to see what the newer one added or removed: endpoints (ids in
   paths templated, so `/notes/123` and `/notes/456` are one endpoint), hosts, permissions, hardware
@@ -251,7 +265,7 @@ An agent can then drive the phone and read what it sent:
 | Analytics | `analytics_events` (events Firebase / GA4, AppsFlyer, Adjust and Amplitude sent, with properties and user properties; filter by `sdk`, `package`, `name`), `remote_config` (Firebase Remote Config and Amplitude Experiment: latest value per key, experiment, rollout and flag variants, and each fetch). Both read a saved `session` too |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
-| Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
+| Code | `decompile`, `search_code`, `read_code`, `read_native_code` (native, Unity, .NET, Dart and Hermes files through REA: no `file` lists them, `file` gives functions or names, `file` + `function` gives pseudocode), `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
 | Versions | `list_versions`, `diff_versions` (each side a saved `version_id`, `apk_paths` or the `installed_package`; optional `before_session`/`after_session`; `format` markdown or json; `export` saves both) |
 | Profile | `app_profile` (`apk_paths` or the `installed_package`; permissions, exported components, deep links, SDKs, signing certificate and rotation lineage; `format` markdown or json; `export` saves both) |
 | Watch | `watch_request` (needs a signed-in Sideglass Cloud account) |
@@ -351,6 +365,7 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
 | Screen | [scrcpy](https://github.com/Genymobile/scrcpy) server (Apache-2.0, downloaded on first use) via [Tango](https://tangoadb.dev/scrcpy/) (MIT): H.264, decoded with WebCodecs. Screenshots if the stream cannot start |
 | Clone app | Binary manifest and resource table rewritten in place; [apktool](https://apktool.org) only when the dex has the names too; SDK `zipalign` and `apksigner` |
 | Decompiler | [jadx](https://github.com/skylot/jadx) 1.5.6 (Apache-2.0), downloaded on first use and checked against its release digest; run with the same Java as Clone app |
+| Native code | [REA](https://github.com/morluto/rea) (`rea-agents`, MIT) if installed, started as `rea mcp` and called over MCP stdio (`src/main/rea.ts`, `src/main/native-code.ts`). Native files are copied out of the kept APKs on first open; REA's results are cached in `code/<package>/rea/` |
 | History | `node:sqlite` |
 | MCP | [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) (MIT), Streamable HTTP, stateless |
 | Lab server | Node `http` and [ws](https://github.com/websockets/ws) (MIT). `src/main/controller.ts` is shared by the desktop window and the lab; the browser gets `window.api` from `src/renderer/src/web-api.ts` |
@@ -377,6 +392,11 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
   `socks5` and `socks4` resolve it on this computer. A proxy URL is stored in the settings file,
   and one that contains a username or password is plain text — prefer SSH, or a URL without a password.
   The SSH path needs OpenSSH installed and on `PATH` (Windows has not been run).
+- Native code is static: REA reads the file, it does not run it. Hermes bytecode is only partly readable
+  (its strings, not its code), obfuscated or stripped names stay obfuscated, a packed or encrypted
+  `global-metadata.dat` is not decoded, and .NET 8+ assembly stores (`assemblies.blob`) are not unpacked.
+  A big library's first pass in Ghidra can take minutes. Decompiled apps now keep their APK files
+  (about the app's size on disk) so REA can read them.
 - Releases are built by `.github/workflows/release.yml` on a `v*` tag: macOS (arm64 and x64) is
   signed and notarised and Windows is signed when the repository's signing secrets are set;
   without them the installers are unsigned (macOS then needs `xattr -cr /Applications/Sideglass.app`,

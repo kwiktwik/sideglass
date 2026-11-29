@@ -28,6 +28,7 @@ import { ProtoSchema } from './schema'
 import { ensureSdk, findAdbOnly } from './sdk'
 import { readAppStorage, type StorageEntry } from './storage'
 import { Decompiler, type CodeIndex, type CodeSearch, type CodeSearchOptions } from './decompile'
+import type { NativeView, ReaStatus } from './rea'
 import { installApks, isPackageName, pullApp } from './store/apk'
 import { cloneApp, type CloneOptions, type CloneResult } from './clone'
 import { hasPlayStore, needsPlayLicense } from './playstore'
@@ -1087,6 +1088,19 @@ export class Session extends EventEmitter {
 
   searchCode(pkg: string, query: string, options?: CodeSearchOptions): Promise<CodeSearch> {
     return this.decompiler.search(this.requirePackage(pkg), query, options)
+  }
+
+  /** Whether REA is installed for native code, and its engines. */
+  reaStatus(): Promise<ReaStatus> {
+    return this.decompiler.reaStatus()
+  }
+
+  nativeView(pkg: string, path: string): Promise<NativeView> {
+    return this.decompiler.nativeView(this.requirePackage(pkg), path)
+  }
+
+  nativePseudocode(pkg: string, path: string, fn: string): Promise<string> {
+    return this.decompiler.nativePseudocode(this.requirePackage(pkg), path, fn)
   }
 
   storage(pkg: string): Promise<StorageEntry[]> {

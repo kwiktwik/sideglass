@@ -10,6 +10,7 @@ import type { ReplayEdit } from './main/replay'
 import type { Progress } from './main/session'
 import type { StorageEntry } from './main/storage'
 import type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions } from './main/decompile'
+import type { NativeView, ReaStatus } from './main/rea'
 import type { Refusal, RefusalKind } from './main/refusal'
 import type { HooksSnapshot } from './main/hooks'
 import type { StoreApp } from './main/store/fdroid'
@@ -42,6 +43,7 @@ export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
+export type { NativeFunction, NativeTarget, NativeView, ReaStatus } from './main/rea'
 export type WsFrameView = Omit<WsFrame, 'bytes'>
 export type { ScreenMapData, ScreenNode }
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, NotificationEntry, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
@@ -228,6 +230,12 @@ export interface Api {
   /** The decompiled copy of an app, or null if it was never decompiled. */
   codeIndex(pkg: string): Promise<CodeIndex | null>
   codeFile(pkg: string, file: string): Promise<string>
+  /** Whether REA (reverse-engineering MCP, optional install) is there for native code, and its engines. */
+  reaStatus(): Promise<ReaStatus>
+  /** A native file under native/ in the tree, read by REA: its functions, or names as text. */
+  nativeView(pkg: string, path: string): Promise<NativeView>
+  /** Pseudocode of one function of a native library (needs an engine in REA). */
+  nativePseudocode(pkg: string, path: string, fn: string): Promise<string>
   searchCode(pkg: string, query: string, options?: CodeSearchOptions): Promise<CodeSearch>
   /** Copy the decompiled code into a new folder the user picks. Null when the dialog is cancelled. */
   exportCode(pkg: string): Promise<{ path: string; count: number } | null>

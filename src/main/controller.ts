@@ -484,6 +484,9 @@ export class Controller {
       'code:cancel': (pkg: string) => req().cancelDecompile(pkg),
       'code:index': (pkg: string) => req().codeIndex(pkg),
       'code:file': (pkg: string, file: string) => req().codeFile(pkg, String(file)),
+      'code:rea': () => req().reaStatus(),
+      'code:native': (pkg: string, path: string) => req().nativeView(pkg, String(path)),
+      'code:pseudo': (pkg: string, path: string, fn: string) => req().nativePseudocode(pkg, String(path), String(fn)),
       'code:search': (pkg: string, query: string, options?: CodeSearchOptions) =>
         req().searchCode(pkg, String(query), { skipLibraries: Boolean(options?.skipLibraries), matchCase: Boolean(options?.matchCase) }),
       'code:export': async (pkg: string) => {

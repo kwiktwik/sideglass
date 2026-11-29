@@ -832,6 +832,44 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   )
 
   server.registerTool(
+    'read_native_code',
+    {
+      description:
+        'Read the code jadx cannot: native .so libraries (functions and pseudocode), Unity IL2CPP type/method names, .NET assemblies, ' +
+        'Dart AOT snapshots and Hermes strings, through REA when it is installed on the Sideglass computer. Run decompile first. ' +
+        'No file: lists the native files and whether REA and a native engine are ready. file (a native/… path from that list): its functions or names. ' +
+        'file + function (name or address): that function as pseudocode. Static: the code may not have run; check list_requests or the timeline.',
+      inputSchema: { package: z.string(), file: z.string().optional(), function: z.string().optional(), from_line: z.number().optional(), lines: z.number().optional() },
+    },
+    ({ package: pkg, file, function: fn, from_line, lines }) =>
+      guarded(async () => {
+        const s = session()
+        if (!file) {
+          const index = await s.codeIndex(pkg)
+          if (!index) return fail(`${pkg} has not been decompiled. Call decompile first.`)
+          const rea = await s.reaStatus()
+          const list = index.native.map((t) => `${t.path}  (${t.kind}${t.size ? `, ${Math.round(t.size / 1024).toLocaleString()} KB` : ''})`)
+          const missing = index.nativeListed ? '' : 'This copy was decompiled before native files were listed: call decompile with force.\n'
+          return text(`${rea.message}\n${missing}${list.length ? list.join('\n') : 'No native, Unity, .NET, Dart or Hermes files in this app.'}`)
+        }
+        if (fn) return text(await s.nativePseudocode(pkg, file, fn))
+        const view = await s.nativeView(pkg, file)
+        if (view.kind === 'functions') {
+          const shown = view.functions.slice(0, lines ?? 2000)
+          return text(
+            `${view.header}\n// ${view.note}${view.pseudocode ? '' : ' Pseudocode is not available without an engine.'}\n` +
+              shown.map((f) => `${f.address}\t${f.name}`).join('\n') +
+              (view.functions.length > shown.length ? `\n… ${view.functions.length - shown.length} more (raise lines)` : ''),
+          )
+        }
+        const all = `${view.header}\n${view.text}`.split('\n')
+        const start = Math.max(0, (from_line ?? 1) - 1)
+        const end = Math.min(all.length, start + (lines ?? 400))
+        return text(all.slice(start, end).map((l, i) => `${start + i + 1}\t${l}`).join('\n') + (end < all.length ? `\n… ${all.length - end} more lines` : ''))
+      }),
+  )
+
+  server.registerTool(
     'read_storage',
     { description: "An app's databases and shared preferences (rooted phone, or a debuggable app).", inputSchema: { package: z.string() } },
     ({ package: pkg }) => guarded(async () => text(await session().storage(pkg))),
