@@ -438,6 +438,7 @@ export class CloudService {
 
   async createToken(principal: Principal, name: string): Promise<{ id: string; name: string; token: string; prefix: string }> {
     this.assertOwner(principal)
+    if (principal.user.deletion) throw new CloudError(409, 'deletion', 'This account is waiting to be deleted, so it cannot make API tokens. Cancel the deletion first.')
     const label = name.trim().slice(0, 80)
     if (!label) throw new CloudError(400, 'name', 'Give the token a name.')
     const token = `sg_live_${randomToken(24)}`
@@ -523,6 +524,8 @@ export class CloudService {
   async portal(principal: Principal): Promise<{ url: string }> {
     this.assertOwner(principal)
     if (!this.billing) return { url: `${this.origin}/dashboard/billing` }
+    // The portal can renew a subscription the deletion set to end, so it stays closed until the deletion is cancelled.
+    if (principal.user.deletion) return { url: `${this.origin}/dashboard` }
     const view = await this.reconcile(principal.workspace)
     // A paused workspace cannot start a checkout, so it has no billing page to open yet.
     if (!view.customerId) return principal.workspace.suspendedAt ? { url: `${this.origin}/dashboard` } : this.checkout(principal, 'pro')
@@ -600,30 +603,27 @@ export class CloudService {
   // --- account lifecycle ---
 
   /**
-   * Schedules the account for deletion in 30 days and stops it now: paid subscriptions are set to
-   * end at the period end (so nothing renews after the data is gone), every owned workspace is
-   * paused like a suspension (watches, listing checks and alerts stop), API tokens are revoked, and
-   * the owner gets an email with the date. The session that asked stays signed in so it can cancel.
+   * Schedules the account for deletion in 30 days and stops it now: subscriptions are set to end
+   * at the period end (so nothing renews after the data is gone), every owned workspace is paused
+   * like a suspension (watches, listing checks and alerts stop), API tokens are revoked, and the
+   * owner gets an email with the date. The session that asked stays signed in so it can cancel.
+   * Asking again keeps the date and sends no second email, but finishes the stop, so a request
+   * that failed part way can be retried.
    */
   async requestDeletion(principal: Principal): Promise<{ dueAt: number; subscriptionsEnding: number }> {
     this.assertOwner(principal)
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Delete the account from the dashboard, not with an API token.')
-    if (principal.user.deletion) return { dueAt: principal.user.deletion.dueAt, subscriptionsEnding: 0 }
     const workspaces = await this.store.workspaces.byOwner(principal.user.id)
-    // Billing first: if the provider refuses, nothing has changed and the person can try again.
-    let subscriptionsEnding = 0
-    for (const workspace of workspaces) {
-      const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
-      if (view.plan === 'free' || view.status === 'canceled' || !view.subscriptionId) continue
-      if (!this.billing?.cancelAtPeriodEnd) continue
-      await this.billing.cancelAtPeriodEnd({ subscriptionId: view.subscriptionId }).catch((error: Error) => {
-        throw new CloudError(502, 'billing', `The subscription could not be cancelled, so the account was not scheduled for deletion. Try again. (${error.message})`)
-      })
-      subscriptionsEnding++
+    const pending = principal.user.deletion
+    // Billing first: if the provider refuses, the account is not scheduled and the person can try again.
+    const subscriptionsEnding = pending ? 0 : await this.endSubscriptions(workspaces).catch((error: Error) => {
+      throw new CloudError(502, 'billing', `The subscription could not be cancelled, so the account was not scheduled for deletion. Try again. Any subscription already set to end stays set. (${error.message})`)
+    })
+    const deletion = pending ?? { requestedAt: this.now(), dueAt: this.now() + DELETION_MS }
+    if (!pending) {
+      principal.user.deletion = deletion
+      await this.store.users.put(principal.user)
     }
-    const dueAt = this.now() + DELETION_MS
-    principal.user.deletion = { requestedAt: this.now(), dueAt }
-    await this.store.users.put(principal.user)
     for (const workspace of workspaces) {
       for (const token of await this.store.tokens.list(workspace.id)) {
         if (token.revokedAt) continue
@@ -639,14 +639,33 @@ export class CloudService {
       await this.syncAlarms(workspace)
       if (workspace.id === principal.workspace.id) Object.assign(principal.workspace, workspace)
     }
-    await this.mailer
-      ?.send({
-        to: principal.user.email,
-        subject: 'Your Sideglass account will be deleted',
-        text: deletionScheduledText(this.origin, dueAt, subscriptionsEnding),
-      })
-      .catch((error: Error) => console.error(`deletion notice failed: ${error.message}`))
-    return { dueAt, subscriptionsEnding }
+    if (!pending) {
+      await this.mailer
+        ?.send({
+          to: principal.user.email,
+          subject: 'Your Sideglass account will be deleted',
+          text: deletionScheduledText(this.origin, deletion.dueAt, subscriptionsEnding),
+        })
+        .catch((error: Error) => console.error(`deletion notice failed: ${error.message}`))
+    }
+    return { dueAt: deletion.dueAt, subscriptionsEnding }
+  }
+
+  /**
+   * Sets every subscription of these workspaces that has not ended to end at its period end. That
+   * includes one folded back to Free after grace, which Stripe may still be retrying. Safe to
+   * repeat; a subscription the provider no longer has counts as ended.
+   */
+  private async endSubscriptions(workspaces: Workspace[]): Promise<number> {
+    if (!this.billing?.cancelAtPeriodEnd) return 0
+    let ending = 0
+    for (const workspace of workspaces) {
+      const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
+      if (!view.subscriptionId || view.status === 'canceled') continue
+      await this.billing.cancelAtPeriodEnd({ subscriptionId: view.subscriptionId })
+      ending++
+    }
+    return ending
   }
 
   /**
@@ -692,7 +711,11 @@ export class CloudService {
   async purgeUser(userId: string, now = this.now()): Promise<boolean> {
     const user = await this.store.users.byId(userId)
     if (!user?.deletion || user.deletion.dueAt > now) return false
-    for (const workspace of await this.store.workspaces.byOwner(user.id)) {
+    const workspaces = await this.store.workspaces.byOwner(user.id)
+    // Again here: the subscription may have been renewed since the request. A failure throws, so
+    // the queue retries before anything is erased.
+    await this.endSubscriptions(workspaces)
+    for (const workspace of workspaces) {
       await this.deleteObjects(`exports/${workspace.id}/`)
       await this.store.eraseWorkspace(workspace.id)
     }
@@ -817,7 +840,8 @@ export class CloudService {
   async unsuspend(adminToken: string, workspaceId: string): Promise<{ suspended: false }> {
     this.assertAdmin(adminToken)
     const workspace = await this.mustWorkspace(workspaceId)
-    if (workspace.suspendReason === DELETION_PAUSE) throw new CloudError(409, 'deletion', 'This workspace is paused because its owner asked to delete the account. Only the owner cancelling the deletion resumes it.')
+    const owner = await this.store.users.byId(workspace.ownerId)
+    if (workspace.suspendReason === DELETION_PAUSE || owner?.deletion) throw new CloudError(409, 'deletion', 'This workspace is paused because its owner asked to delete the account. Only the owner cancelling the deletion resumes it.')
     workspace.suspendedAt = null
     workspace.suspendReason = null
     workspace.phonesStoppedAt = null
@@ -1777,8 +1801,12 @@ export class CloudService {
     for (const alert of await this.store.held.takeReady(now)) {
       const channel = await this.store.channels.get(alert.workspaceId, alert.channelId)
       if (!channel) continue
-      // A suspended workspace, or one waiting to be deleted, sends nothing; the held alert is dropped.
-      if ((await this.store.workspaces.byId(alert.workspaceId))?.suspendedAt) continue
+      // A suspended workspace, or one waiting to be deleted, sends nothing. The alert stays held, so
+      // it goes out if the pause ends; the purge erases it otherwise.
+      if ((await this.store.workspaces.byId(alert.workspaceId))?.suspendedAt) {
+        await this.store.held.add(alert)
+        continue
+      }
       if (!(await this.trySend(channel, alert.text))) continue
       await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, at: now, text: alert.text })
     }

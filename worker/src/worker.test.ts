@@ -1653,9 +1653,15 @@ test('asking to delete ends the subscription at period end, pauses watches and a
   assert.equal(mailer.sent.length, sentBefore)
   // Only the owner cancelling resumes it, not an admin.
   await assert.rejects(() => cloud.unsuspend('admin-secret', who.workspace.id), /owner asked to delete/)
-  // Asking again changes nothing and sends nothing.
+  // Asking again keeps the date, sends nothing and does not call billing again.
+  const mailsBefore = mailer.sent.length
   assert.equal((await cloud.requestDeletion(still)).dueAt, dueAt)
   assert.deepEqual(cancelled, ['sub_1'])
+  assert.equal(mailer.sent.length, mailsBefore)
+  // No new tokens while the deletion is pending.
+  await assert.rejects(() => cloud.createToken(still, 'again'), /waiting to be deleted/)
+  // And no portal that could renew the subscription.
+  assert.equal((await cloud.portal(still)).url, 'https://cloud.test/dashboard')
 
   await cloud.cancelDeletion(still)
   const kept = await cloud.principalFromToken(session.token)
@@ -1705,6 +1711,10 @@ test('a held alert is not sent once the account is waiting to be deleted', async
   await cloud.requestDeletion(who)
   await cloud.tick(clock.t + 1)
   assert.ok(!mailer.sent.some((mail) => mail.to === 'quiet-alerts@example.com'))
+  // Still held: it goes out once the deletion is cancelled.
+  await cloud.cancelDeletion(await cloud.principalFromToken(session.token))
+  await cloud.tick(clock.t + 120_000)
+  assert.equal(mailer.sent.filter((mail) => mail.to === 'quiet-alerts@example.com' && mail.text === 'held').length, 1)
 })
 
 test('the export covers every workspace the account owns, with alert channels and rules, and no token secrets', async () => {
@@ -1757,9 +1767,84 @@ test('the dashboard schedules a deletion, shows it, and Keep my account cancels 
   const scheduled = await call('/account/delete', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(scheduled.status, 200)
   assert.match(await scheduled.text(), /Keep my account/)
-  assert.match(await (await call('/dashboard', { headers: { cookie } })).text(), /will be deleted by 2026-07-01/)
+  const pendingPage = await (await call('/dashboard', { headers: { cookie } })).text()
+  assert.match(pendingPage, /will be deleted by 2026-07-01/)
+  assert.ok(!pendingPage.includes('Create token'))
+  assert.ok(!pendingPage.includes('Manage plan'))
   const kept = await call('/account/delete/cancel', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(kept.status, 303)
   assert.equal((await cloud.principalFromToken(session.token)).user.deletion, null)
   assert.match(await (await call('/dashboard', { headers: { cookie } })).text(), /Delete account/)
+})
+
+test('a deletion request that stopped part way is finished by asking again, with the same date and no second email', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'partial@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const api = await cloud.createToken(who, 'CI')
+  const tokenRow = (await cloud.store.tokens.list(who.workspace.id))[0]
+  const { dueAt } = await cloud.requestDeletion(who)
+  // As if the writes after the deletion date failed: token live, workspace running.
+  await cloud.store.tokens.put({ ...tokenRow, revokedAt: null })
+  const paused = (await cloud.store.workspaces.byId(who.workspace.id))!
+  await cloud.store.workspaces.put({ ...paused, suspendedAt: null, suspendReason: null, phonesStoppedAt: null })
+  assert.ok(await cloud.principalFromToken(api.token))
+  const mails = mailer.sent.length
+
+  const again = await cloud.requestDeletion(await cloud.principalFromToken(session.token))
+  assert.equal(again.dueAt, dueAt)
+  assert.equal(mailer.sent.length, mails)
+  await assert.rejects(() => cloud.principalFromToken(api.token), /revoked/)
+  assert.equal((await cloud.store.workspaces.byId(who.workspace.id))!.suspendReason, 'Account deletion requested; cancel the deletion to resume')
+})
+
+test('deletion ends a subscription folded back to Free after grace, and the purge ends a renewed one again first', async () => {
+  const { cloud, mailer, clock, billing } = setup()
+  const ended: string[] = []
+  let refuse = false
+  ;(billing as BillingProvider).cancelAtPeriodEnd = async ({ subscriptionId }) => {
+    if (refuse) throw new Error('stripe down')
+    ended.push(subscriptionId)
+  }
+  const session = await signUp(cloud, mailer, 'grace@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const notify = async (notice: Record<string, unknown>) => cloud.ingestWebhook(JSON.stringify(notice), await billing.sign(JSON.stringify(notice)))
+  await notify({ id: 'evt_buy', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan: 'pro', customerId: 'cus_g', subscriptionId: 'sub_g' })
+  await notify({ id: 'evt_fail', occurredAt: clock.t + 1, type: 'payment.failed', workspaceId: who.workspace.id, subscriptionId: 'sub_g' })
+  clock.t += GRACE_MS + 1
+  assert.equal((await cloud.entitlements(await cloud.principalFromToken(session.token))).plan, 'free')
+
+  const { dueAt, subscriptionsEnding } = await cloud.requestDeletion(await cloud.principalFromToken(session.token))
+  assert.equal(subscriptionsEnding, 1)
+  assert.deepEqual(ended, ['sub_g'])
+
+  // The person renewed it somewhere: the purge sets it to end again before erasing anything.
+  clock.t = dueAt
+  refuse = true
+  await assert.rejects(() => cloud.purgeUser(who.user.id), /stripe down/)
+  assert.ok(await cloud.store.workspaces.byId(who.workspace.id))
+  refuse = false
+  assert.equal(await cloud.purgeUser(who.user.id), true)
+  assert.deepEqual(ended, ['sub_g', 'sub_g'])
+  assert.equal(await cloud.store.workspaces.byId(who.workspace.id), null)
+})
+
+test('an admin cannot lift a suspension while the owner is waiting to be deleted, in either order', async () => {
+  const { cloud, mailer } = setup()
+  // Suspended first, then deletion.
+  const first = await signUp(cloud, mailer, 'first@example.com')
+  const a = await cloud.principalFromToken(first.token)
+  await cloud.suspend('admin-secret', a.workspace.id, 'abuse')
+  await cloud.requestDeletion(await cloud.principalFromToken(first.token))
+  await assert.rejects(() => cloud.unsuspend('admin-secret', a.workspace.id), /owner asked to delete/)
+  // Deletion first, then an admin suspension over it.
+  const second = await signUp(cloud, mailer, 'second@example.com')
+  const b = await cloud.principalFromToken(second.token)
+  await cloud.requestDeletion(b)
+  await cloud.suspend('admin-secret', b.workspace.id, 'abuse')
+  await assert.rejects(() => cloud.unsuspend('admin-secret', b.workspace.id), /owner asked to delete/)
+  assert.ok((await cloud.store.workspaces.byId(b.workspace.id))!.suspendedAt)
+  // Once the deletion is cancelled, the admin decides.
+  await cloud.cancelDeletion(await cloud.principalFromToken(second.token))
+  assert.deepEqual(await cloud.unsuspend('admin-secret', b.workspace.id), { suspended: false })
 })
