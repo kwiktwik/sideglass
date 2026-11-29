@@ -23,6 +23,8 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
   over MCP, and error kinds); never URLs, hosts, bodies, package names or paths. See
   `docs/analytics.md`.
 - CI runs on Windows too.
+- README: a GIF and screenshots of Requests, Timeline, Code and the phone, and
+  `scripts/readme-shots.mts` to make them again without a phone or a display.
 
 ### Changed
 
