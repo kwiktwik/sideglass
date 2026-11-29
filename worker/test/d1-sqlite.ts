@@ -12,22 +12,31 @@ class Statement {
     private readonly db: DatabaseSync,
     readonly query: string,
     private readonly params: SQLInputValue[] = [],
+    private readonly delayMs = 0,
   ) {}
 
+  /** Real D1 is a network round trip away. A delay lets two requests interleave between statements. */
+  private async wait(): Promise<void> {
+    if (this.delayMs) await new Promise((resolve) => setTimeout(resolve, this.delayMs))
+  }
+
   bind(...params: unknown[]): Statement {
-    return new Statement(this.db, this.query, params.map((value) => (typeof value === 'boolean' ? Number(value) : (value ?? null)) as SQLInputValue))
+    return new Statement(this.db, this.query, params.map((value) => (typeof value === 'boolean' ? Number(value) : (value ?? null)) as SQLInputValue), this.delayMs)
   }
 
   async all() {
+    await this.wait()
     return { results: this.db.prepare(this.query).all(...this.params), success: true, meta: {} }
   }
 
   async first(column?: string) {
+    await this.wait()
     const row = this.db.prepare(this.query).get(...this.params) as Record<string, unknown> | undefined
     return row ? (column ? row[column] : row) : null
   }
 
   async run() {
+    await this.wait()
     const statement = this.db.prepare(this.query)
     if (/\breturning\b/i.test(this.query)) return { results: statement.all(...this.params), success: true, meta: {} }
     const info = statement.run(...this.params)
@@ -35,6 +44,7 @@ class Statement {
   }
 
   async raw() {
+    await this.wait()
     const statement = this.db.prepare(this.query)
     statement.setReturnArrays(true)
     return statement.all(...this.params) as unknown as unknown[][]
@@ -44,12 +54,16 @@ class Statement {
 export class SqliteD1 implements D1Database {
   readonly db: DatabaseSync
 
-  constructor(path = ':memory:') {
+  /** `delayMs` waits before every statement, as a round trip to D1 would. */
+  constructor(
+    path = ':memory:',
+    private readonly delayMs = 0,
+  ) {
     this.db = new DatabaseSync(path)
   }
 
   prepare(query: string): Statement {
-    return new Statement(this.db, query)
+    return new Statement(this.db, query, [], this.delayMs)
   }
 
   /** D1 runs a batch as one transaction. */
@@ -84,7 +98,7 @@ export class SqliteD1 implements D1Database {
 }
 
 /** A migrated in-memory D1 and the store on it. */
-export function testStore(path?: string): { d1: SqliteD1; store: Store } {
-  const d1 = new SqliteD1(path).migrate()
+export function testStore(path?: string, delayMs = 0): { d1: SqliteD1; store: Store } {
+  const d1 = new SqliteD1(path, delayMs).migrate()
   return { d1, store: d1Store(d1) }
 }

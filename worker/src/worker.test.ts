@@ -843,7 +843,7 @@ test('watches and webhooks refuse private, loopback, link-local, and metadata ad
   await assert.rejects(() => cloud.addChannel(who, { kind: 'webhook', target: 'https://internal.example/hook' }), /private or internal/)
   await assert.rejects(() => cloud.addChannel(who, { kind: 'webhook', target: 'https://169.254.169.254/hook' }), /private or internal/)
 
-  // The connect-time guard: a literal private address and a name that resolves to loopback both fail.
+  // The pre-call check in publicFetch: a literal private address, localhost, and a name whose DoH answer is loopback all fail.
   await assert.rejects(() => publicFetch('http://127.0.0.1:1/'), /not a public address/)
   await assert.rejects(() => publicFetch('http://localhost:1/'), /not a public address|private or internal/)
   await assert.rejects(() => publicFetcher(async () => ['127.0.0.1'])('http://rebind.example/'), /private or internal/)
@@ -1034,4 +1034,82 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   assert.equal((await cloud.listChannels(who)).length, 0)
   const dashboard = await (await call('/dashboard', { headers: { cookie } })).text()
   assert.match(dashboard, /href="\/dashboard\/watches"/)
+})
+
+// --- single-use credentials when D1 round trips overlap (review round 1) ---
+
+/** A service on a D1 that waits on every statement, so two requests interleave as they would on real D1. */
+function slowSetup(exchanges?: { count: number }) {
+  const { d1, store } = testStore(undefined, 15)
+  const mailer = new Inbox()
+  const cloud = new CloudService({
+    store,
+    mailer,
+    masterKey: 'test-master-key',
+    origin: 'https://cloud.test',
+    oauth: {
+      google: {
+        authorizationUrl: (state) => `https://accounts.google.com/o/oauth2/v2/auth?state=${state}`,
+        exchange: async () => {
+          if (exchanges) exchanges.count++
+          return { provider: 'google', subject: 'g', email: 'race@example.com', name: null }
+        },
+      },
+    },
+  })
+  return { cloud, mailer, d1, store }
+}
+
+test('two overlapping uses of one magic link give one session', async () => {
+  const { cloud, mailer, d1 } = slowSetup()
+  await signUp(cloud, mailer, 'race@example.com')
+  await cloud.requestMagicLink({ email: 'race@example.com' })
+  const token = /token=([0-9a-f]+)/.exec(mailer.sent.at(-1)?.text ?? '')?.[1] ?? ''
+  const before = d1.rows('sessions').length
+  const results = await Promise.allSettled([cloud.consumeMagicLink(token), cloud.consumeMagicLink(token)])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /already used/)
+  assert.equal(d1.rows('sessions').length, before + 1)
+})
+
+test('two overlapping polls of an approved device code hand the session to one of them', async () => {
+  const { cloud, mailer } = slowSetup()
+  const owner = await signUp(cloud, mailer, 'race@example.com')
+  const device = await cloud.startDevice()
+  await cloud.approveDevice(owner.token, device.userCode)
+  const polls = await Promise.all([cloud.pollDevice(device.deviceCode), cloud.pollDevice(device.deviceCode)])
+  assert.deepEqual(polls.map((poll) => poll.status).sort(), ['approved', 'pending'])
+  assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'pending')
+})
+
+test('two overlapping approvals of one device code approve it once', async () => {
+  const { cloud, mailer } = slowSetup()
+  const owner = await signUp(cloud, mailer, 'race@example.com')
+  const device = await cloud.startDevice()
+  const results = await Promise.allSettled([cloud.approveDevice(owner.token, device.userCode), cloud.approveDevice(owner.token, device.userCode)])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'approved')
+})
+
+test('two overlapping OAuth callbacks with one state call the provider once', async () => {
+  const exchanges = { count: 0 }
+  const { cloud } = slowSetup(exchanges)
+  const started = await cloud.startOAuth({ provider: 'google', legal })
+  const state = new URL(started.url).searchParams.get('state')
+  const results = await Promise.allSettled([cloud.finishOAuth({ provider: 'google', code: 'c', state }), cloud.finishOAuth({ provider: 'google', code: 'c', state })])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  assert.equal(exchanges.count, 1)
+})
+
+test('a tick on one service blocks a tick on another service over the same database, and frees it after', async () => {
+  const { store } = testStore(undefined, 15)
+  const first = new CloudService({ store, masterKey: 'k' })
+  const second = new CloudService({ store, masterKey: 'k' })
+  const [a, b] = await Promise.all([first.tick(), second.tick()])
+  assert.deepEqual([a.skipped, b.skipped].sort(), [false, true])
+  assert.deepEqual(await second.tick(), { skipped: false })
+  // A lease left by a run that died expires instead of blocking every later tick.
+  assert.equal(await store.locks.claim('tick', Date.now(), Date.now() + 60_000), true)
+  assert.deepEqual(await first.tick(), { skipped: true })
+  assert.equal(await store.locks.claim('tick', Date.now() + 61_000, Date.now() + 120_000), true)
 })

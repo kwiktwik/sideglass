@@ -288,6 +288,12 @@ export const settings = sqliteTable('settings', {
   value: json<unknown>('value').notNull(),
 })
 
+/** Leases held across Worker invocations, such as the cron tick. */
+export const locks = sqliteTable('locks', {
+  name: text('name').primaryKey(),
+  until: integer('until').notNull(),
+})
+
 export const blockHosts = sqliteTable('block_hosts', {
   host: text('host').primaryKey(),
   note: text('note').notNull(),
