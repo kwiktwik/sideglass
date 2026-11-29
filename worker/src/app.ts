@@ -46,6 +46,8 @@ const bodies = {
   next: z.object({ next: anything }),
   name: z.object({ name: text }),
   plan: z.object({ plan: anything }),
+  portal: z.object({ flow: anything }),
+  confirm: z.object({ sessionId: text }),
   capacity: z.object({ watchIds: anything, appIds: anything }),
   legal: z.object({ legal: anything }),
   link: z.object({ link: text }),
@@ -215,21 +217,44 @@ app.get('/dashboard', async (c) => {
   const cloud = cloudOf(c)
   const me = await cloud.me(cookie)
   const tokens = await cloud.listTokens(await cloud.principalFromToken(cookie))
-  const portal = await cloud.portal(await cloud.principalFromToken(cookie))
   return html(dashboardPage({
     email: me.email,
+    plan: me.entitlements.plan,
     planName: me.entitlements.planName,
     status: me.entitlements.status,
+    periodEnd: me.entitlements.periodEnd,
+    graceUntil: me.entitlements.graceUntil,
+    billingConfigured: Boolean(cloud.billing),
+    billingReturn: c.req.query('billing') ?? '',
     usage: { watches: me.entitlements.usage.watches, trackedApps: me.entitlements.usage.trackedApps },
     limits: { watches: me.entitlements.limits.watches, trackedApps: me.entitlements.limits.trackedApps },
     pausedWatches: me.entitlements.paused.watches,
     pausedApps: me.entitlements.paused.apps,
     tokens,
-    portalUrl: portal.url,
     billingEnabled: me.entitlements.billingEnabled,
     legalOutdated: me.legalOutdated,
     deletionDueAt: me.deletionDueAt,
   }))
+})
+// Hosted billing pages. Each button makes a fresh provider session (they expire), then redirects to it.
+app.post('/dashboard/billing/checkout', async (c) => {
+  const form = await formOf(c.req.raw)
+  return redirect((await cloudOf(c).checkout(await browser(c), form.plan)).url)
+})
+app.post('/dashboard/billing', async (c) => {
+  const form = await formOf(c.req.raw)
+  return redirect((await cloudOf(c).portal(await browser(c), form.flow)).url)
+})
+app.get('/dashboard/billing/return', async (c) => {
+  const cookie = sessionOf(c)
+  if (!cookie) return redirect('/login')
+  try {
+    await cloudOf(c).confirmCheckout(await browser(c), c.req.query('session_id') ?? '')
+  } catch (error) {
+    // The webhook still applies the plan. The return page never strands the buyer on an error.
+    if (!isCloudError(error) || error.status === 404) throw error
+  }
+  return redirect('/dashboard?billing=return')
 })
 app.post('/dashboard/legal', async (c) => {
   const form = await formOf(c.req.raw)
@@ -318,7 +343,8 @@ app.get(`${ws}/tokens`, async (c) => json({ tokens: await cloudOf(c).listTokens(
 app.post(`${ws}/tokens`, async (c) => json(await cloudOf(c).createToken(who(c), (await body(c, bodies.name)).name), 201))
 app.delete(`${ws}/tokens/:id`, async (c) => json(await cloudOf(c).revokeToken(who(c), c.req.param('id'))))
 app.post(`${ws}/billing/checkout`, async (c) => json(await cloudOf(c).checkout(who(c), (await body(c, bodies.plan)).plan)))
-app.post(`${ws}/billing/portal`, async (c) => json(await cloudOf(c).portal(who(c))))
+app.post(`${ws}/billing/portal`, async (c) => json(await cloudOf(c).portal(who(c), (await body(c, bodies.portal)).flow)))
+app.post(`${ws}/billing/confirm`, async (c) => json(await cloudOf(c).confirmCheckout(who(c), (await body(c, bodies.confirm)).sessionId)))
 app.get(`${ws}/capacity`, async (c) => json(await cloudOf(c).capacity(who(c))))
 app.post(`${ws}/capacity`, async (c) => json(await cloudOf(c).setCapacity(who(c), await body(c, bodies.capacity))))
 app.post('/v1/account/deletion', async (c) => json(await cloudOf(c).requestDeletion(who(c))))

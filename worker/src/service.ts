@@ -1,5 +1,5 @@
 import { packageFromPlayLink } from '../../src/main/store/package-name'
-import { foldBilling, hmacHex, type BillingProvider, type BillingView } from './billing'
+import { foldBilling, hmacHex, isPortalFlow, type BillingProvider, type BillingView } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
@@ -13,6 +13,7 @@ import type {
   AlertChannel,
   AlertRule,
   Analysis,
+  BillingNotice,
   ChangeEvent,
   JsonChange,
   Listing,
@@ -525,18 +526,50 @@ export class CloudService {
     if (!isPlan(plan) || plan === 'free') throw new CloudError(400, 'plan', 'Pick Pro or Team.')
     if (!this.billing) throw new CloudError(503, 'billing', 'Billing is not configured.')
     const view = await this.reconcile(principal.workspace)
+    // A workspace that still pays (or is paid up to a cancellation date) changes plan on its own
+    // subscription. A second checkout would bill it twice.
+    if (view.plan !== 'free' && view.customerId && view.subscriptionId) {
+      return this.billing.portal({ workspaceId: principal.workspace.id, customerId: view.customerId, subscriptionId: view.subscriptionId, email: principal.user.email, flow: 'plan' })
+    }
     return this.billing.checkout({ workspaceId: principal.workspace.id, plan, customerId: view.customerId, email: principal.user.email })
   }
 
-  async portal(principal: Principal): Promise<{ url: string }> {
+  async portal(principal: Principal, flow?: unknown): Promise<{ url: string }> {
     this.assertOwner(principal)
-    if (!this.billing) return { url: `${this.origin}/dashboard/billing` }
+    if (flow != null && flow !== '' && !isPortalFlow(flow)) throw new CloudError(400, 'flow', 'Pick plan, cancel, payment_method, or invoices.')
+    if (!this.billing) return { url: `${this.origin}/dashboard` }
     // The portal can renew a subscription the deletion set to end, so it stays closed until the deletion is cancelled.
     if (principal.user.deletion) return { url: `${this.origin}/dashboard` }
     const view = await this.reconcile(principal.workspace)
-    // A paused workspace cannot start a checkout, so it has no billing page to open yet.
-    if (!view.customerId) return principal.workspace.suspendedAt ? { url: `${this.origin}/dashboard` } : this.checkout(principal, 'pro')
-    return this.billing.portal({ workspaceId: principal.workspace.id, customerId: view.customerId, email: principal.user.email })
+    if (!view.customerId) {
+      // A paused workspace cannot start a checkout, so it has no billing page to open yet.
+      if (principal.workspace.suspendedAt) return { url: `${this.origin}/dashboard` }
+      // Nothing to manage yet. A plain "manage plan" starts a Pro checkout; a named page has nothing to show.
+      if (isPortalFlow(flow)) throw new CloudError(404, 'billing', 'There is no billing account yet. Pick a plan first.')
+      return this.checkout(principal, 'pro')
+    }
+    return this.billing.portal({
+      workspaceId: principal.workspace.id,
+      customerId: view.customerId,
+      subscriptionId: view.subscriptionId,
+      email: principal.user.email,
+      flow: isPortalFlow(flow) ? flow : undefined,
+    })
+  }
+
+  /** The buyer is back from checkout. Applies a paid checkout now, so the upgrade does not wait on the webhook. */
+  async confirmCheckout(principal: Principal, sessionId: string): Promise<{ plan: PlanId; status: BillingView['status'] }> {
+    this.assertOwner(principal)
+    if (this.billing?.confirmCheckout && sessionId) {
+      const notices = await this.billing.confirmCheckout(sessionId)
+      // A session for another workspace is answered as if it did not exist (X-01).
+      if (notices.some((notice) => notice.workspaceId !== principal.workspace.id)) throw new CloudError(404, 'session', 'No such checkout session.')
+      for (const notice of notices) {
+        if (!(await this.store.notices.has(notice.eventId))) await this.applyNotice(notice, principal.workspace)
+      }
+    }
+    const view = await this.reconcile(principal.workspace)
+    return { plan: view.plan, status: view.status }
   }
 
   async ingestWebhook(body: string, signature: string | null): Promise<{ applied: number; ignored: number }> {
@@ -560,17 +593,21 @@ export class CloudService {
         ignored++
         continue
       }
-      await this.store.notices.add({ ...notice, workspaceId: workspace.id })
-      if (notice.customerId && notice.occurredAt >= workspace.customerEventAt) {
-        workspace.customerId = notice.customerId
-        workspace.customerEventAt = notice.occurredAt
-      }
-      if (notice.subscriptionId) workspace.subscriptionId = notice.subscriptionId
-      await this.store.workspaces.put(workspace)
-      await this.reconcile(workspace)
+      await this.applyNotice(notice, workspace)
       applied++
     }
     return { applied, ignored }
+  }
+
+  private async applyNotice(notice: BillingNotice, workspace: Workspace): Promise<void> {
+    await this.store.notices.add({ ...notice, workspaceId: workspace.id })
+    if (notice.customerId && notice.occurredAt >= workspace.customerEventAt) {
+      workspace.customerId = notice.customerId
+      workspace.customerEventAt = notice.occurredAt
+    }
+    if (notice.subscriptionId) workspace.subscriptionId = notice.subscriptionId
+    await this.store.workspaces.put(workspace)
+    await this.reconcile(workspace)
   }
 
   async capacity(principal: Principal) {

@@ -73,14 +73,18 @@ export function policies(): Policy[] {
 
 export function dashboardPage(input: {
   email: string
+  plan?: string
   planName: string
   status: string
+  periodEnd?: number | null
+  graceUntil?: number | null
+  billingConfigured?: boolean
+  billingReturn?: string
   usage: { watches: number; trackedApps: number }
   limits: { watches: number; trackedApps: number }
   pausedWatches: { name: string; reason: string }[]
   pausedApps: { packageName: string; reason: string | null }[]
   tokens: { id: string; name: string; prefix: string; revokedAt: number | null }[]
-  portalUrl: string
   billingEnabled?: boolean
   legalOutdated?: PolicyId[]
   deletionDueAt?: number | null
@@ -98,7 +102,7 @@ export function dashboardPage(input: {
     ${input.billingEnabled === false ? '<p class="muted">Every feature is included for now.</p>' : ''}
     ${bars}
     <p><a href="/dashboard/watches"><b>Watches and alerts</b></a> — each watch, the response changes it found, and where alerts go.</p>
-    ${input.deletionDueAt ? '' : `<p><a href="${escapeHtml(input.portalUrl)}">Manage plan</a> — change plan, cancel, invoices, and payment method open on the billing provider’s pages.</p>`}
+    ${input.deletionDueAt ? '' : billingSection(input)}
     ${paused ? `<h2>Paused</h2><ul>${paused}</ul><p class="muted">Nothing was deleted. Choose which items stay active.</p>` : ''}
     <h2>API tokens</h2>
     <ul>${input.tokens.map((token) => `<li><code>${escapeHtml(token.prefix)}…</code> ${escapeHtml(token.name)} ${token.revokedAt ? '(revoked)' : `<form method="post" action="/dashboard/tokens/revoke"><input type="hidden" name="id" value="${escapeHtml(token.id)}"><button>Revoke</button></form>`}</li>`).join('') || '<li class="muted">None yet.</li>'}</ul>
@@ -112,6 +116,28 @@ export function dashboardPage(input: {
     }
     <form method="post" action="/logout"><button>Sign out</button></form>`,
   )
+}
+
+function billingSection(input: { plan?: string; status: string; periodEnd?: number | null; graceUntil?: number | null; billingConfigured?: boolean; billingReturn?: string }): string {
+  if (!input.billingConfigured) return ''
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+  const returned = input.billingReturn === 'return' ? '<p>Thanks. Your plan is updated; it can take a few seconds to show.</p>' : ''
+  if (!input.plan || input.plan === 'free') {
+    return `${returned}<h2>Plan</h2>
+    <form method="post" action="/dashboard/billing/checkout"><input type="hidden" name="plan" value="pro"><button>Upgrade to Pro</button></form>
+    <form method="post" action="/dashboard/billing/checkout"><input type="hidden" name="plan" value="team"><button>Upgrade to Team</button></form>
+    <p class="muted">Payment opens on the billing provider’s page.</p>`
+  }
+  const note = input.status === 'canceled' && input.periodEnd ? `<p>Canceled. The plan stays until ${day(input.periodEnd)}, then the workspace moves to Free.</p>`
+    : input.status === 'grace' && input.graceUntil ? `<p class="error">The last payment failed. Update the card by ${day(input.graceUntil)} to keep the plan.</p>`
+    : input.periodEnd ? `<p class="muted">Renews on ${day(input.periodEnd)}.</p>` : ''
+  const button = (flow: string, label: string) => `<form method="post" action="/dashboard/billing"><input type="hidden" name="flow" value="${flow}"><button>${label}</button></form>`
+  return `${returned}<h2>Plan</h2>${note}
+    ${button('plan', 'Change plan')}
+    ${input.status === 'canceled' ? button('', 'Renew plan') : button('cancel', 'Cancel plan')}
+    ${button('invoices', 'Invoices')}
+    ${button('payment_method', 'Update card')}
+    <p class="muted">These open on the billing provider’s pages.</p>`
 }
 
 function legalUpdateForm(outdated: PolicyId[]): string {
