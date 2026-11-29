@@ -8,6 +8,8 @@ import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } f
 import { fetchPlayListing } from './listing'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
+  AdminAction,
+  AdminActionKind,
   AlertChannel,
   AlertRule,
   Analysis,
@@ -51,6 +53,11 @@ const ALARM_SLACK_MS = 5 * 60_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const SENSITIVE = CREDENTIAL_HEADERS
+
+/** The name an admin gave for the audit log. One shared admin token, so this is how a person is told apart. */
+function adminActor(actor: string): string {
+  return actor.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 100) || 'admin'
+}
 
 export interface Clock {
   now(): number
@@ -810,7 +817,11 @@ export class CloudService {
 
   // --- admin ---
 
-  async adminLookup(adminToken: string, query: string) {
+  /**
+   * Finds a workspace by id or owner email and shows its plan, limits, usage, tokens and the admin
+   * actions on it. The lookup itself goes to the audit log under the workspace id, not the search text.
+   */
+  async adminLookup(adminToken: string, query: string, actor = '') {
     this.assertAdmin(adminToken)
     const needle = query.trim().toLowerCase()
     let workspace = await this.store.workspaces.byId(query.trim())
@@ -819,12 +830,12 @@ export class CloudService {
       workspace = owner ? ((await this.store.workspaces.byOwner(owner.id))[0] ?? null) : null
     }
     if (!workspace) throw new CloudError(404, 'workspace', 'No workspace matches that email or id.')
-    const user = await this.store.users.byId(workspace.ownerId)
-    const principal = { user: user!, workspace, kind: 'session' as const }
-    return { email: user?.email ?? '', workspaceId: workspace.id, suspendedAt: workspace.suspendedAt, suspendReason: workspace.suspendReason, entitlements: await this.viewOnly(principal) }
+    await this.audit(actor, 'workspace.lookup', workspace.id, '')
+    return this.adminView(workspace)
   }
 
-  async suspend(adminToken: string, workspaceId: string, reason: string): Promise<{ suspended: true }> {
+  /** Stops the workspace: its paid calls are refused, its watch alarms are cleared, and its cloud phones report stopped. */
+  async suspend(adminToken: string, workspaceId: string, reason: string, actor = ''): Promise<{ suspended: true }> {
     this.assertAdmin(adminToken)
     const workspace = await this.mustWorkspace(workspaceId)
     const why = reason.trim().slice(0, 500)
@@ -833,11 +844,15 @@ export class CloudService {
     workspace.suspendReason = why
     workspace.phonesStoppedAt = this.now()
     await this.store.workspaces.put(workspace)
+    // Apply any pending plan change first: a later read (the console's confirmation lookup) then has
+    // no watch row left to write, so it cannot set an alarm after the clear below.
+    await this.reconcile(workspace)
     await this.syncAlarms(workspace)
+    await this.audit(actor, 'workspace.suspend', workspace.id, why)
     return { suspended: true }
   }
 
-  async unsuspend(adminToken: string, workspaceId: string): Promise<{ suspended: false }> {
+  async unsuspend(adminToken: string, workspaceId: string, actor = '', note = ''): Promise<{ suspended: false }> {
     this.assertAdmin(adminToken)
     const workspace = await this.mustWorkspace(workspaceId)
     const owner = await this.store.users.byId(workspace.ownerId)
@@ -848,7 +863,14 @@ export class CloudService {
     await this.store.workspaces.put(workspace)
     await this.reconcile(workspace)
     await this.syncAlarms(workspace)
+    await this.audit(actor, 'workspace.unsuspend', workspace.id, note.trim().slice(0, 500))
     return { suspended: false }
+  }
+
+  /** The audit log, newest first: one workspace's entries, or everything. Reading it is not itself logged. */
+  async adminActions(adminToken: string, workspaceId?: string): Promise<AdminAction[]> {
+    this.assertAdmin(adminToken)
+    return this.store.adminActions.list({ workspaceId: workspaceId?.trim() || undefined, limit: 200 })
   }
 
   async listPlans(adminToken: string): Promise<{ plans: PlanRecord[]; custom: boolean }> {
@@ -858,7 +880,7 @@ export class CloudService {
   }
 
   /** Replaces the plan records. Workspaces over a lowered limit are paused on their next read, never deleted. */
-  async setPlans(adminToken: string, input: unknown): Promise<{ plans: PlanRecord[] }> {
+  async setPlans(adminToken: string, input: unknown, actor = ''): Promise<{ plans: PlanRecord[] }> {
     this.assertAdmin(adminToken)
     let plans: PlanRecord[]
     try {
@@ -868,26 +890,31 @@ export class CloudService {
     }
     await this.store.settings.setPlans(plans)
     this.planCache = plans
+    await this.audit(actor, 'plans.set', null, plans.map((plan) => plan.id).join(', '))
     return { plans }
   }
 
-  async setFingerprints(adminToken: string, input: unknown): Promise<{ count: number }> {
+  async setFingerprints(adminToken: string, input: unknown, actor = ''): Promise<{ count: number }> {
     this.assertAdmin(adminToken)
     const rules = validFingerprints(input)
     await this.store.settings.setFingerprints(rules)
+    await this.audit(actor, 'fingerprints.set', null, `${rules.length} rules`)
     return { count: rules.length }
   }
 
-  async addBlock(adminToken: string, host: string, note: string): Promise<{ blocked: true }> {
+  async addBlock(adminToken: string, host: string, note: string, actor = ''): Promise<{ blocked: true }> {
     this.assertAdmin(adminToken)
     const name = hostnameOf(host)
     if (!name) throw new CloudError(400, 'host', 'Give the host to block, such as example.com.')
     await this.store.blocks.put({ host: name, note: note.trim().slice(0, 500), at: this.now() })
+    await this.audit(actor, 'block.add', null, name)
     return { blocked: true }
   }
 
-  async listBlockRequests(adminToken: string) {
+  async listBlockRequests(adminToken: string, actor = '') {
     this.assertAdmin(adminToken)
+    // The requests carry people's email addresses, so reading them is logged.
+    await this.audit(actor, 'block-requests.list', null, '')
     return this.store.blockRequests.list()
   }
 
@@ -1498,6 +1525,30 @@ export class CloudService {
 
   private assertAdmin(token: string): void {
     if (!this.adminToken || !safeEqual(token, this.adminToken)) throw new CloudError(401, 'admin', 'Admin sign-in did not match.')
+  }
+
+  private async audit(actor: string, action: AdminActionKind, workspaceId: string | null, detail: string): Promise<void> {
+    await this.store.adminActions.add({ id: randomId('aa'), at: this.now(), actor: adminActor(actor), action, workspaceId, detail })
+  }
+
+  private async adminView(workspace: Workspace) {
+    const user = await this.store.users.byId(workspace.ownerId)
+    const principal = { user: user!, workspace, kind: 'session' as const }
+    const tokens = await this.store.tokens.list(workspace.id)
+    return {
+      email: user?.email ?? '',
+      workspaceId: workspace.id,
+      name: workspace.name,
+      createdAt: workspace.createdAt,
+      suspendedAt: workspace.suspendedAt,
+      suspendReason: workspace.suspendReason,
+      customerId: workspace.customerId,
+      subscriptionId: workspace.subscriptionId,
+      activeTokens: tokens.filter((token) => !token.revokedAt).length,
+      deletionDueAt: user?.deletion?.dueAt ?? null,
+      entitlements: await this.viewOnly(principal),
+      actions: await this.store.adminActions.list({ workspaceId: workspace.id, limit: 50 }),
+    }
   }
 
   private async mustWorkspace(id: string): Promise<Workspace> {

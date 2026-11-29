@@ -1,5 +1,6 @@
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 import type {
+  AdminActionKind,
   AlertRule,
   BillingType,
   DeviceGrant,
@@ -307,3 +308,13 @@ export const blockRequests = sqliteTable('block_requests', {
   note: text('note').notNull(),
   at: integer('at').notNull(),
 }, (t) => [index('block_requests_email').on(t.email)])
+
+/** The admin audit log (P2-12). Operator data: it outlives the workspace it names. */
+export const adminActions = sqliteTable('admin_actions', {
+  id: text('id').primaryKey(),
+  at: integer('at').notNull(),
+  actor: text('actor').notNull(),
+  action: text('action').$type<AdminActionKind>().notNull(),
+  workspaceId: text('workspace_id'),
+  detail: text('detail').notNull(),
+}, (t) => [index('admin_actions_workspace').on(t.workspaceId, t.at), index('admin_actions_at').on(t.at)])

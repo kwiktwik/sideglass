@@ -1,6 +1,7 @@
 import { LEGAL, LEGAL_REVIEWED, POLICIES, type Policy, type PolicyId } from './legal'
 import type { AlertChannel, ChangeEvent, JsonChange, Listing, Snapshot, TrackedApp } from './model'
 import { everyLabel } from './plans'
+import type { CloudService } from './service'
 
 export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char)
@@ -250,4 +251,60 @@ function channelTarget(channel: AlertChannel): string {
   } catch {
     return '…'
   }
+}
+
+// --- admin console (P2-12) ---
+
+type AdminWorkspace = Awaited<ReturnType<CloudService['adminLookup']>>
+
+/** The admin token and the admin's name ride along in each form, so the console keeps no session of its own. */
+function adminHidden(signedIn: { token: string; actor: string }): string {
+  return `<input type="hidden" name="token" value="${escapeHtml(signedIn.token)}"><input type="hidden" name="actor" value="${escapeHtml(signedIn.actor)}">`
+}
+
+export function adminSignInPage(): string {
+  return page(
+    'Admin',
+    `<h1>Admin</h1>
+    <form method="post" action="/admin/lookup">
+      <label>Admin token <input name="token" type="password" autocomplete="off" required></label>
+      <label>Your name, for the audit log <input name="actor" required maxlength="100"></label>
+      <label>Owner email or workspace id <input name="q" required></label>
+      <button>Look up</button>
+    </form>`,
+  )
+}
+
+export function adminWorkspacePage(found: AdminWorkspace, signedIn: { token: string; actor: string }, notice = ''): string {
+  const { entitlements: plan } = found
+  const time = (at: number | null) => (at ? new Date(at).toISOString() : '–')
+  const status = found.suspendedAt
+    ? `<p class="error"><b>Suspended</b> ${time(found.suspendedAt)}: ${escapeHtml(found.suspendReason ?? '')}</p>`
+    : '<p><b>Active</b></p>'
+  const action = found.suspendedAt
+    ? `<form method="post" action="/admin/unsuspend">${adminHidden(signedIn)}<input type="hidden" name="id" value="${escapeHtml(found.workspaceId)}">
+        <label>Note <input name="reason" maxlength="500"></label><button>Lift suspension</button></form>`
+    : `<form method="post" action="/admin/suspend">${adminHidden(signedIn)}<input type="hidden" name="id" value="${escapeHtml(found.workspaceId)}">
+        <label>Reason (required, goes to the audit log and the customer sees it) <input name="reason" required maxlength="500"></label><button>Suspend</button></form>`
+  const actions = found.actions
+    .map((entry) => `<li>${time(entry.at)} · <b>${escapeHtml(entry.actor)}</b> · ${escapeHtml(entry.action)}${entry.detail ? ` · ${escapeHtml(entry.detail)}` : ''}</li>`)
+    .join('')
+  return page(
+    'Workspace',
+    `${notice ? `<p class="card">${escapeHtml(notice)}</p>` : ''}
+    <h1>${escapeHtml(found.email)}</h1>
+    <p class="muted">${escapeHtml(found.name)} · <code>${escapeHtml(found.workspaceId)}</code> · created ${time(found.createdAt)}</p>
+    ${status}
+    <div class="card">
+      <p><b>${escapeHtml(plan.planName)}</b> · billing ${escapeHtml(plan.status)}${plan.periodEnd ? ` · period ends ${time(plan.periodEnd)}` : ''}${plan.graceUntil ? ` · grace until ${time(plan.graceUntil)}` : ''}</p>
+      <p class="muted">Customer ${escapeHtml(found.customerId ?? '–')} · subscription ${escapeHtml(found.subscriptionId ?? '–')}${found.deletionDueAt ? ` · deletion due ${time(found.deletionDueAt)}` : ''}</p>
+      ${bar('Watches', plan.usage.watches, plan.limits.watches)}
+      ${bar('Tracked apps', plan.usage.trackedApps, plan.limits.trackedApps)}
+      <p>Cloud phones ${plan.phonesRunning ? 'running' : 'stopped'} (plan allows ${plan.limits.phones}) · API tokens ${found.activeTokens}</p>
+    </div>
+    ${action}
+    <h2>Admin actions</h2>
+    ${actions ? `<ul>${actions}</ul>` : '<p class="muted">None yet.</p>'}
+    <form method="post" action="/admin/lookup">${adminHidden(signedIn)}<label>Look up another <input name="q" required></label><button>Look up</button></form>`,
+  )
 }

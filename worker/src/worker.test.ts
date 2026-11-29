@@ -366,6 +366,87 @@ test('suspending a workspace stops its watches and cloud phones immediately', as
   assert.ok(looked.suspendedAt)
 })
 
+test('the admin console looks up a workspace, suspends it with a reason, and logs every admin action', async () => {
+  // Watches run on their Durable Object alarms here, as in production.
+  const { cloud, mailer, clock, alarmOf, fire } = scheduledSetup(async () => new Response('ok', { status: 200 }))
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const formPost = (path: string, fields: Record<string, string>) =>
+    call(path, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' }, body: new URLSearchParams(fields).toString() })
+  const session = await signUp(cloud, mailer, 'spammer@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const { token: apiToken } = await cloud.createToken(who, 'ci')
+  const asToken = { authorization: `Bearer ${apiToken}`, 'content-type': 'application/json' }
+  const newWatch = JSON.stringify({ name: 'w', request: { method: 'GET', url: 'https://api.example.com/run', headers: {} }, every: { value: 2, unit: 'hr' }, ignoreKeys: [] })
+  assert.equal((await call('/v1/workspaces/current/watches', { method: 'POST', headers: asToken, body: newWatch })).status, 201)
+
+  // A workspace token, a session or a wrong admin token is not an admin, and a refused call writes nothing.
+  for (const authorization of [`Bearer ${apiToken}`, `Bearer ${session.token}`, 'Bearer wrong']) {
+    assert.equal((await call('/v1/admin/audit', { headers: { authorization } })).status, 401)
+    assert.equal((await call(`/v1/admin/workspaces?q=${who.workspace.id}`, { headers: { authorization } })).status, 401)
+    assert.equal((await call(`/v1/admin/workspaces/${who.workspace.id}/suspend`, { method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: '{"reason":"x"}' })).status, 401)
+  }
+  assert.equal((await formPost('/admin/lookup', { token: 'wrong', actor: 'Mallory', q: 'spammer@example.com' })).status, 401)
+  assert.equal(rows(cloud, 'admin_actions').length, 0)
+
+  // The console: sign-in form, then lookup by owner email shows plan and usage, never cached.
+  const signIn = await call('/admin')
+  assert.match(await signIn.text(), /name="token" type="password"/)
+  assert.equal(signIn.headers.get('cache-control'), 'no-store')
+  const signedIn = { token: 'admin-secret', actor: 'Rajat' }
+  const looked = await formPost('/admin/lookup', { ...signedIn, q: 'Spammer@Example.com' })
+  assert.equal(looked.status, 200)
+  assert.equal(looked.headers.get('cache-control'), 'no-store')
+  const lookedPage = await looked.text()
+  assert.match(lookedPage, /spammer@example\.com/)
+  assert.match(lookedPage, /Watches 1 \//)
+  assert.match(lookedPage, /API tokens 1/)
+  assert.match(lookedPage, /action="\/admin\/suspend"/)
+
+  // Suspending needs a reason; with one, paid calls are refused at once and the tick skips the workspace.
+  assert.equal((await formPost('/admin/suspend', { ...signedIn, id: who.workspace.id, reason: ' ' })).status, 400)
+  const suspended = await formPost('/admin/suspend', { ...signedIn, id: who.workspace.id, reason: 'card testing' })
+  assert.equal(suspended.status, 200)
+  assert.match(await suspended.text(), /Suspended.*card testing/s)
+  const refused = await call('/v1/workspaces/current/watches', { method: 'POST', headers: asToken, body: newWatch })
+  assert.equal(refused.status, 403)
+  assert.match((await refused.json()).error, /suspended: card testing/)
+  const seen = await (await call('/v1/workspaces/current/entitlements', { headers: { authorization: `Bearer ${session.token}` } })).json()
+  assert.equal(seen.suspended, true)
+  assert.equal(seen.phonesRunning, false)
+  // The suspend cleared the watch's alarm, and the confirmation lookup after it did not set it again.
+  const [watch] = await cloud.store.watches.list(who.workspace.id)
+  assert.equal(alarmOf(who.workspace.id, watch.id), null)
+
+  // The JSON routes record the actor from x-admin-actor; without one the entry says "admin".
+  clock.t += 1000
+  const admin = { authorization: 'Bearer admin-secret', 'content-type': 'application/json', 'x-admin-actor': 'Khush' }
+  assert.equal((await call(`/v1/admin/workspaces/${who.workspace.id}/unsuspend`, { method: 'POST', headers: admin, body: '{"reason":"appeal accepted"}' })).status, 200)
+  // Lifting it sets the alarm again at once, and the watch runs when it fires.
+  assert.notEqual(alarmOf(who.workspace.id, watch.id), null)
+  const runsBefore = rows(cloud, 'watch_runs').length
+  await fire(who.workspace.id, watch.id)
+  assert.equal(rows(cloud, 'watch_runs').length, runsBefore + 1)
+  clock.t += 1000
+  await cloud.addBlock('admin-secret', 'bad.example', 'abuse')
+
+  const { actions } = await (await call(`/v1/admin/audit?workspace=${who.workspace.id}`, { headers: admin })).json()
+  assert.deepEqual(
+    actions.map((entry: { actor: string; action: string; detail: string }) => [entry.actor, entry.action, entry.detail]),
+    [
+      ['Khush', 'workspace.unsuspend', 'appeal accepted'],
+      ['Rajat', 'workspace.lookup', ''],
+      ['Rajat', 'workspace.suspend', 'card testing'],
+      ['Rajat', 'workspace.lookup', ''],
+    ],
+  )
+  const all = await (await call('/v1/admin/audit', { headers: admin })).json()
+  assert.deepEqual(all.actions[0], { ...all.actions[0], actor: 'admin', action: 'block.add', workspaceId: null, detail: 'bad.example' })
+  // The search text (an email) is not kept, and the audit log outlives the workspace.
+  assert.doesNotMatch(JSON.stringify(rows(cloud, 'admin_actions')), /spammer/i)
+  await cloud.store.eraseWorkspace(who.workspace.id)
+  assert.equal(rows(cloud, 'admin_actions').length, 5)
+})
+
 test('an account on an older policy version keeps working, and accepting the new one keeps the old acceptance in its history', async () => {
   const { cloud, mailer } = setup()
   const session = await signUp(cloud, mailer, 'old@example.com')
