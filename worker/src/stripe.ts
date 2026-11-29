@@ -122,7 +122,8 @@ export async function stripeConfirmCheckout(
   if (!notice) return []
   if (subscription) {
     notice.periodEnd = seconds(subscription.current_period_end) ?? seconds(subscription.items?.data?.[0]?.current_period_end)
-    notice.plan ??= planOf(subscription, prices)
+    // The subscription's price is what was bought; the session metadata is what was asked for.
+    notice.plan = planOf(subscription, prices) ?? notice.plan
   }
   return [notice]
 }
@@ -239,10 +240,13 @@ function seconds(value: number | null | undefined): number | null {
   return typeof value === 'number' && value > 0 ? value * 1000 : null
 }
 
+/**
+ * The price being billed decides the plan. A plan change in the portal swaps the price and leaves the
+ * subscription metadata from the first checkout, so metadata is only the fallback for a price we do not know.
+ */
 function planOf(object: Pick<StripeObject, 'metadata' | 'items'>, prices: Partial<Record<string, PlanId>>): PlanId | null {
-  if (isPlan(object.metadata?.plan)) return object.metadata.plan
-  const priceId = object.items?.data?.[0]?.price?.id
-  if (priceId && prices[priceId]) return prices[priceId]
-  const fromPrice = object.items?.data?.[0]?.price?.metadata?.plan
-  return isPlan(fromPrice) ? fromPrice : null
+  const price = object.items?.data?.[0]?.price
+  if (price?.id && prices[price.id]) return prices[price.id]!
+  if (isPlan(price?.metadata?.plan)) return price.metadata.plan
+  return isPlan(object.metadata?.plan) ? object.metadata.plan : null
 }

@@ -121,7 +121,9 @@ export function dashboardPage(input: {
 function billingSection(input: { plan?: string; status: string; periodEnd?: number | null; graceUntil?: number | null; billingConfigured?: boolean; billingReturn?: string }): string {
   if (!input.billingConfigured) return ''
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
-  const returned = input.billingReturn === 'return' ? '<p>Thanks. Your plan is updated; it can take a few seconds to show.</p>' : ''
+  const returned = input.billingReturn === 'return' ? '<p>Thanks. Your plan is updated.</p>'
+    : input.billingReturn === 'pending' ? '<p>Payment is not confirmed yet. The plan changes as soon as the billing provider confirms it; reload this page in a minute.</p>'
+    : ''
   if (!input.plan || input.plan === 'free') {
     return `${returned}<h2>Plan</h2>
     <form method="post" action="/dashboard/billing/checkout"><input type="hidden" name="plan" value="pro"><button>Upgrade to Pro</button></form>

@@ -41,6 +41,8 @@ export function foldBilling(notices: BillingNotice[], now: number): BillingView 
       graceUntil = null
       if (notice.periodEnd) periodEnd = notice.periodEnd
     } else if (notice.type === 'subscription.canceled') {
+      // A plan change while a cancel is scheduled arrives as a canceled notice with the new plan.
+      if (notice.plan) plan = notice.plan
       status = 'canceled'
       graceUntil = null
       // No period end means it has already ended.

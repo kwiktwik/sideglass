@@ -558,8 +558,10 @@ export class CloudService {
   }
 
   /** The buyer is back from checkout. Applies a paid checkout now, so the upgrade does not wait on the webhook. */
-  async confirmCheckout(principal: Principal, sessionId: string): Promise<{ plan: PlanId; status: BillingView['status'] }> {
+  async confirmCheckout(principal: Principal, sessionId: string): Promise<{ confirmed: boolean; plan: PlanId; status: BillingView['status'] }> {
     this.assertOwner(principal)
+    // confirmed: the provider says this workspace's checkout is paid. False while it is still settling.
+    let confirmed = false
     if (this.billing?.confirmCheckout && sessionId) {
       const notices = await this.billing.confirmCheckout(sessionId)
       // A session for another workspace is answered as if it did not exist (X-01).
@@ -567,9 +569,10 @@ export class CloudService {
       for (const notice of notices) {
         if (!(await this.store.notices.has(notice.eventId))) await this.applyNotice(notice, principal.workspace)
       }
+      confirmed = notices.length > 0
     }
     const view = await this.reconcile(principal.workspace)
-    return { plan: view.plan, status: view.status }
+    return { confirmed, plan: view.plan, status: view.status }
   }
 
   async ingestWebhook(body: string, signature: string | null): Promise<{ applied: number; ignored: number }> {
