@@ -35,7 +35,7 @@ import {
   visiblePrompts,
 } from './account'
 import { extractApkFiles } from './apk-facts'
-import { enforcePlanLimits } from '../../cloud/src/billing-flag'
+import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { templatePath } from './url-template'
 
 export interface OpenFileOptions {
