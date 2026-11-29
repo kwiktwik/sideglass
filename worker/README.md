@@ -85,6 +85,9 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 | `SIDEGLASS_CLOUD_CRON_SECRET` | `POST /v1/cron/tick` runs every scheduled job at once by hand. Watches stay on their alarms (late ones are set again) |
 | `BILLING_WEBHOOK_SECRET` | HMAC billing notices (`x-sideglass-signature`) |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM` | Stripe Checkout and the customer portal over `fetch`; the webhook signature is checked with Web Crypto HMAC. Plan change, cancel, invoices, and the payment method are the provider's hosted pages. Test keys only until Rajat says otherwise |
+| `STRIPE_PORTAL_CONFIGURATION` | Optional Customer Portal configuration id (`bpc_…`). Unset uses the account default. The configuration must allow plan switching between the Pro and Team prices, cancel **at period end**, invoice history, and payment-method update |
+
+Billing flow (P2-05): the dashboard buttons and `POST /v1/workspaces/current/billing/portal` (`{"flow": "plan" | "cancel" | "payment_method" | "invoices"}`) open a fresh hosted page each time. Stripe Checkout returns to `/dashboard/billing/return?session_id=…`, which reads the session back and applies the plan before the webhook arrives (`POST /v1/workspaces/current/billing/confirm` does the same for API clients). A workspace that already pays is sent to the portal's plan change instead of a second checkout. A portal cancel keeps the plan until the period end. Webhook events to enable: `checkout.session.completed`, `customer.subscription.created|updated|deleted|paused`, `invoice.paid`, `invoice.payment_failed`.
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Optional. Email magic link works without them once mail is set up |
 | `SIDEGLASS_BILLING` | `on` enforces Free, Pro, and Team limits. Unset or `off` includes every feature. The same switch is `ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts` |
 

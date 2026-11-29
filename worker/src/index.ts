@@ -7,7 +7,7 @@ import type { PlanId } from './plans'
 import { durableScheduler, WatchAlarmCore, type DurableObjectNamespaceLike, type DurableObjectStateLike } from './scheduler'
 import { CloudService, type DeletionQueue, type ExportBucket } from './service'
 import { d1Store, type D1Database } from './store'
-import { parseStripeWebhook, stripeCancelAtPeriodEnd, stripeCheckout, stripePortal, type StripeConfig } from './stripe'
+import { parseStripeWebhook, stripeCancelAtPeriodEnd, stripeCheckout, stripeConfirmCheckout, stripePortal, type StripeConfig } from './stripe'
 
 /** Bindings and secrets from wrangler.jsonc and `wrangler secret put`. See worker/README.md. */
 export interface Env {
@@ -30,6 +30,7 @@ export interface Env {
   STRIPE_WEBHOOK_SECRET?: string
   STRIPE_PRICE_PRO?: string
   STRIPE_PRICE_TEAM?: string
+  STRIPE_PORTAL_CONFIGURATION?: string
   GOOGLE_CLIENT_ID?: string
   GOOGLE_CLIENT_SECRET?: string
   GITHUB_CLIENT_ID?: string
@@ -133,6 +134,7 @@ function stripeConfig(env: Env, origin: string): StripeConfig | null {
     webhookSecret: env.STRIPE_WEBHOOK_SECRET,
     prices: { pro: env.STRIPE_PRICE_PRO, team: env.STRIPE_PRICE_TEAM },
     origin,
+    portalConfiguration: env.STRIPE_PORTAL_CONFIGURATION,
   }
 }
 
@@ -144,5 +146,6 @@ function stripeBilling(config: StripeConfig): BillingProvider {
     portal: (input) => stripePortal(config, input),
     cancelAtPeriodEnd: (input) => stripeCancelAtPeriodEnd(config, input),
     parseWebhook: (body, signature) => parseStripeWebhook(body, signature, config.webhookSecret, priceToPlan),
+    confirmCheckout: (sessionId) => stripeConfirmCheckout(config, sessionId, fetch, priceToPlan),
   }
 }

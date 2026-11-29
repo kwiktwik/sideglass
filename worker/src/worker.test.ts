@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { foldBilling, GRACE_MS, HmacBilling, type BillingProvider } from './billing'
+import { foldBilling, GRACE_MS, HmacBilling, type BillingProvider, type PortalFlow } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { diffListing, diffObfuscated, maskSecret } from './diff'
 import { handle } from './app'
@@ -11,10 +11,10 @@ import { LEGAL } from './legal'
 import { parsePlayListing } from './listing'
 import { d1Store } from './store'
 import { deterministicDigest, CloudService, type CloudDeps, type Mail } from './service'
-import type { Watch } from './model'
+import type { BillingNotice, Watch } from './model'
 import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
-import { parseStripeWebhook, stripeCancelAtPeriodEnd } from './stripe'
+import { parseStripeWebhook, stripeCancelAtPeriodEnd, stripeCheckout, stripeConfirmCheckout, stripePortal, type StripeConfig } from './stripe'
 import { assertPublicHost, dohResolver, isPublicAddress, makePublicFetch, publicFetch, publicFetcher } from './net'
 import { githubProvider, googleProvider } from './oauth'
 import { CRONS, TICK_MS } from './tick'
@@ -516,7 +516,7 @@ test('HTML sign-in lands on a dashboard that shows the email', async () => {
   const html = await dashboard.text()
   assert.equal(dashboard.status, 200)
   assert.match(html, /page@example.com/)
-  assert.match(html, /Manage plan/)
+  assert.match(html, /Upgrade to Pro/)
   const terms = await call('/legal/terms')
   assert.match(await terms.text(), new RegExp(LEGAL.terms))
 })
@@ -1928,4 +1928,150 @@ test('an admin cannot lift a suspension while the owner is waiting to be deleted
   // Once the deletion is cancelled, the admin decides.
   await cloud.cancelDeletion(await cloud.principalFromToken(second.token))
   assert.deepEqual(await cloud.unsuspend('admin-secret', b.workspace.id), { suspended: false })
+})
+
+// --- P2-05: checkout, plan change, cancel, invoices ---
+
+/** Records each Stripe call and answers with what the test hands it. */
+function stripeApi(answer: (url: string, init?: RequestInit) => unknown) {
+  const calls: { url: string; body: URLSearchParams }[] = []
+  const fetcher = (async (url: string, init?: RequestInit) => {
+    calls.push({ url, body: new URLSearchParams(typeof init?.body === 'string' ? init.body : (init?.body as URLSearchParams | undefined)) })
+    const json = answer(url, init)
+    return new Response(JSON.stringify(json ?? { error: { message: 'No such checkout session' } }), { status: json ? 200 : 404 })
+  }) as typeof fetch
+  return { calls, fetcher }
+}
+
+const stripeConfig: StripeConfig = { secretKey: 'sk_test_x', webhookSecret: 'whsec', prices: { pro: 'price_pro', team: 'price_team' }, origin: 'https://cloud.test' }
+
+test('Stripe checkout returns to a page that confirms it, and the portal opens on the job asked for', async () => {
+  const { calls, fetcher } = stripeApi(() => ({ url: 'https://checkout.stripe.test/s' }))
+  await stripeCheckout(stripeConfig, { workspaceId: 'ws_1', plan: 'team', customerId: null, email: 'a@example.com' }, fetcher)
+  assert.equal(calls[0].body.get('success_url'), 'https://cloud.test/dashboard/billing/return?session_id={CHECKOUT_SESSION_ID}')
+  assert.equal(calls[0].body.get('line_items[0][price]'), 'price_team')
+  assert.equal(calls[0].body.get('client_reference_id'), 'ws_1')
+
+  const flows: [string | undefined, string | null][] = [['plan', 'subscription_update'], ['cancel', 'subscription_cancel'], ['payment_method', 'payment_method_update'], ['invoices', null], [undefined, null]]
+  for (const [flow, type] of flows) {
+    calls.length = 0
+    await stripePortal({ ...stripeConfig, portalConfiguration: 'bpc_1' }, { customerId: 'cus_1', subscriptionId: 'sub_1', flow: flow as PortalFlow | undefined }, fetcher)
+    const sent = calls[0].body
+    assert.equal(calls[0].url, 'https://api.stripe.com/v1/billing_portal/sessions')
+    assert.equal(sent.get('customer'), 'cus_1')
+    assert.equal(sent.get('configuration'), 'bpc_1')
+    assert.equal(sent.get('flow_data[type]'), type, String(flow))
+    if (type === 'subscription_update' || type === 'subscription_cancel') assert.equal(sent.get(`flow_data[${type}][subscription]`), 'sub_1')
+    if (type) assert.equal(sent.get('flow_data[after_completion][redirect][return_url]'), 'https://cloud.test/dashboard')
+  }
+  // Without a subscription there is nothing to change or cancel: the portal home page opens instead.
+  calls.length = 0
+  await stripePortal(stripeConfig, { customerId: 'cus_1', subscriptionId: null, flow: 'cancel' }, fetcher)
+  assert.equal(calls[0].body.get('flow_data[type]'), null)
+})
+
+test('a paid checkout session is read back as a checkout notice; an unpaid one is not', async () => {
+  const t = 1_780_000_000
+  const session = (status: string, payment: string) => ({
+    id: 'cs_test_abc', object: 'checkout.session', created: t, status, payment_status: payment, customer: 'cus_7', client_reference_id: 'ws_7',
+    metadata: { workspace_id: 'ws_7', plan: 'pro' },
+    subscription: { id: 'sub_7', object: 'subscription', status: 'active', items: { data: [{ current_period_end: t + 30 * 86_400, price: { id: 'price_pro' } }] } },
+  })
+  let answer = session('complete', 'paid')
+  const { calls, fetcher } = stripeApi(() => answer)
+  const [notice] = await stripeConfirmCheckout(stripeConfig, 'cs_test_abc', fetcher)
+  assert.match(calls[0].url, /\/v1\/checkout\/sessions\/cs_test_abc\?expand\[\]=subscription$/)
+  assert.deepEqual(notice, { eventId: 'checkout_return:cs_test_abc', occurredAt: t * 1000, workspaceId: 'ws_7', customerId: 'cus_7', subscriptionId: 'sub_7', type: 'checkout.completed', plan: 'pro', periodEnd: (t + 30 * 86_400) * 1000 })
+  answer = session('complete', 'unpaid')
+  assert.deepEqual(await stripeConfirmCheckout(stripeConfig, 'cs_test_abc', fetcher), [])
+  answer = session('open', 'unpaid')
+  assert.deepEqual(await stripeConfirmCheckout(stripeConfig, 'cs_test_abc', fetcher), [])
+  await assert.rejects(() => stripeConfirmCheckout(stripeConfig, '../customers/cus_1', fetcher), /not a checkout session/)
+})
+
+test('returning from checkout applies the plan at once, only for the workspace that paid', async () => {
+  const sessions = new Map<string, BillingNotice[]>()
+  const mailer = new Inbox()
+  const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
+  const cloud = testCloud({
+    mailer, clock, masterKey: 'k', origin: 'https://cloud.test', enforcePlans: true,
+    billing: {
+      checkout: async (input) => ({ url: `https://stripe.test/checkout?plan=${input.plan}` }),
+      portal: async (input) => ({ url: `https://stripe.test/portal?flow=${input.flow ?? ''}&sub=${input.subscriptionId}` }),
+      parseWebhook: (body, signature) => parseStripeWebhook(body, signature, 'whsec', { price_pro: 'pro', price_team: 'team' }),
+      confirmCheckout: async (id) => sessions.get(id) ?? [],
+    },
+  })
+  const buyer = await signUp(cloud, mailer, 'buyer@example.com')
+  const other = await signUp(cloud, mailer, 'other@example.com')
+  const who = await cloud.principalFromToken(buyer.token)
+  const stranger = await cloud.principalFromToken(other.token)
+  const notice = (id: string, workspaceId: string): BillingNotice => ({ eventId: `checkout_return:${id}`, occurredAt: clock.t, workspaceId, customerId: 'cus_b', subscriptionId: 'sub_b', type: 'checkout.completed', plan: 'team', periodEnd: clock.t + 30 * 86_400_000 })
+  sessions.set('cs_test_b', [notice('cs_test_b', who.workspace.id)])
+
+  // Someone else's session id is refused and changes nothing (X-01).
+  await assert.rejects(() => cloud.confirmCheckout(stranger, 'cs_test_b'), (error: Error & { status?: number }) => error.status === 404)
+  assert.equal((await cloud.entitlements(stranger)).plan, 'free')
+  assert.equal(rows(cloud, 'billing_notices').length, 0)
+
+  // The browser comes back from Stripe: the plan is in force before any webhook.
+  const back = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_b', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)
+  assert.equal(back.status, 303)
+  assert.equal(back.headers.get('location'), '/dashboard?billing=return')
+  let view = await cloud.entitlements(who)
+  assert.equal(view.plan, 'team')
+  assert.equal(view.status, 'active')
+  // Coming back twice, and the webhook for the same checkout, leave it as it is.
+  assert.deepEqual(await cloud.confirmCheckout(who, 'cs_test_b'), { plan: 'team', status: 'active' })
+  const t = Math.floor(clock.t / 1000)
+  const hook = await stripeSigned({ id: 'evt_cs_b', type: 'checkout.session.completed', created: t, data: { object: { object: 'checkout.session', customer: 'cus_b', subscription: 'sub_b', client_reference_id: who.workspace.id, metadata: { workspace_id: who.workspace.id, plan: 'team' } } } })
+  assert.equal((await cloud.ingestWebhook(hook.body, hook.signature)).applied, 1)
+  assert.equal((await cloud.entitlements(who)).plan, 'team')
+
+  // A paying workspace changes plan on its subscription; a second checkout would bill it twice.
+  assert.equal((await cloud.checkout(who, 'pro')).url, 'https://stripe.test/portal?flow=plan&sub=sub_b')
+  assert.equal((await cloud.portal(who, 'cancel')).url, 'https://stripe.test/portal?flow=cancel&sub=sub_b')
+  await assert.rejects(() => cloud.portal(who, 'refund'), /Pick plan, cancel/)
+  // A free workspace with no billing account starts a checkout, and has no invoices to open.
+  assert.match((await cloud.checkout(stranger, 'pro')).url, /checkout\?plan=pro/)
+  await assert.rejects(() => cloud.portal(stranger, 'invoices'), /no billing account yet/)
+
+  // Canceled in the portal: Stripe keeps the subscription active with cancel_at_period_end until the period ends.
+  const end = t + 30 * 86_400
+  const meta = { workspace_id: who.workspace.id, plan: 'team' }
+  const sub = (id: string, at: number, extra: Record<string, unknown>) => stripeSigned({ id, type: 'customer.subscription.updated', created: at, data: { object: { object: 'subscription', id: 'sub_b', customer: 'cus_b', status: 'active', metadata: meta, items: { data: [{ current_period_end: end }] }, ...extra } } })
+  const canceled = await sub('evt_cancel', t + 60, { cancel_at_period_end: true, canceled_at: t + 60, cancel_at: end })
+  await cloud.ingestWebhook(canceled.body, canceled.signature)
+  view = await cloud.entitlements(who)
+  assert.equal(view.plan, 'team')
+  assert.equal(view.status, 'canceled')
+  assert.equal(view.periodEnd, end * 1000)
+  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)).text()
+  assert.match(page, /Canceled\. The plan stays until/)
+  assert.match(page, /Renew plan/)
+  // Undoing it in the portal puts it back to a normal renewal.
+  const resumed = await sub('evt_resume', t + 120, { cancel_at_period_end: false, cancel_at: null })
+  await cloud.ingestWebhook(resumed.body, resumed.signature)
+  assert.equal((await cloud.entitlements(who)).status, 'active')
+  // Canceled again, it lasts to the period end and not a second longer.
+  const again = await sub('evt_cancel_2', t + 180, { cancel_at_period_end: true, cancel_at: end })
+  await cloud.ingestWebhook(again.body, again.signature)
+  clock.t = end * 1000 - 1
+  assert.equal((await cloud.entitlements(who)).plan, 'team')
+  clock.t = end * 1000
+  assert.equal((await cloud.entitlements(who)).plan, 'free')
+})
+
+test('the dashboard buttons open a fresh hosted page each time', async () => {
+  const { cloud, mailer } = stripeSetup()
+  const session = await signUp(cloud, mailer, 'buttons@example.com')
+  const post = (path: string, form: string) => handle(new Request(`https://cloud.test${path}`, { method: 'POST', headers: { cookie: `sg_session=${session.token}`, 'content-type': 'application/x-www-form-urlencoded' }, body: form }), cloud)
+  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `sg_session=${session.token}` } }), cloud)).text()
+  assert.match(page, /Upgrade to Pro/)
+  assert.match(page, /Upgrade to Team/)
+  const upgrade = await post('/dashboard/billing/checkout', 'plan=team')
+  assert.equal(upgrade.status, 303)
+  assert.equal(upgrade.headers.get('location'), 'https://stripe.test/checkout')
+  const bad = await post('/dashboard/billing/checkout', 'plan=free')
+  assert.equal(bad.status, 400)
 })

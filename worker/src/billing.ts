@@ -74,10 +74,20 @@ export interface CheckoutInput {
   email: string
 }
 
+/** The portal page to open on. No flow opens the portal's home page, which also lists invoices. */
+export const PORTAL_FLOWS = ['plan', 'cancel', 'payment_method', 'invoices'] as const
+export type PortalFlow = (typeof PORTAL_FLOWS)[number]
+
+export function isPortalFlow(value: unknown): value is PortalFlow {
+  return typeof value === 'string' && (PORTAL_FLOWS as readonly string[]).includes(value)
+}
+
 export interface PortalInput {
   workspaceId: string
   customerId: string
+  subscriptionId: string | null
   email: string
+  flow?: PortalFlow
 }
 
 /** Hosted pages. Checkout starts a plan. The portal changes plan, cancels, shows invoices, and updates the card. */
@@ -87,6 +97,11 @@ export interface BillingProvider {
   parseWebhook(body: string, signature: string | null): Promise<BillingNotice[]>
   /** Stops the subscription renewing; it ends at its period end. Used when the account is deleted. */
   cancelAtPeriodEnd?(input: { subscriptionId: string }): Promise<void>
+  /**
+   * Reads a finished checkout back from the provider when the buyer returns, so the plan applies
+   * without waiting for the webhook. Returns no notices while the checkout is not paid.
+   */
+  confirmCheckout?(sessionId: string): Promise<BillingNotice[]>
 }
 
 export interface SignedNotice {
@@ -118,7 +133,7 @@ export class HmacBilling implements BillingProvider {
     const url = new URL('/portal', this.origin)
     url.searchParams.set('customer', input.customerId)
     // One hosted page covers the four billing jobs the product promises.
-    url.searchParams.set('flows', 'plan,cancel,invoices,payment_method')
+    url.searchParams.set('flows', input.flow ?? 'plan,cancel,invoices,payment_method')
     return { url: url.toString() }
   }
 
