@@ -4,7 +4,7 @@ import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
-import { LEGAL, legalMatches, type LegalAcceptance } from './legal'
+import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
 import { assertPublicHost, dnsResolve, publicFetch, type Resolver } from './net'
 import type {
@@ -310,15 +310,29 @@ export class CloudService {
     return { revoked: true }
   }
 
-  async me(token: string): Promise<{ email: string; name: string | null; workspaceId: string; legal: User['legal']; entitlements: Awaited<ReturnType<CloudService['entitlements']>> }> {
+  async me(token: string): Promise<{ email: string; name: string | null; workspaceId: string; legal: User['legal']; legalOutdated: PolicyId[]; entitlements: Awaited<ReturnType<CloudService['entitlements']>> }> {
     const principal = await this.principalFromToken(token)
     return {
       email: principal.user.email,
       name: principal.user.name,
       workspaceId: principal.workspace.id,
       legal: principal.user.legal,
+      legalOutdated: outdatedPolicies(principal.user.legal),
       entitlements: await this.entitlements(principal),
     }
+  }
+
+  /** Records that this person accepted the current policy versions. The earlier acceptance moves to the history. */
+  acceptLegal(principal: Principal, input: unknown): { legal: User['legal']; legalOutdated: PolicyId[] } {
+    if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Accept the policies from a signed-in browser, not with an API token.')
+    const legal = legalMatches(input)
+    if (!legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
+    const user = principal.user
+    if (outdatedPolicies(user.legal).length) {
+      user.legalHistory = [...(user.legalHistory ?? []), user.legal]
+      user.legal = { ...legal, acceptedAt: this.now() }
+    }
+    return { legal: user.legal, legalOutdated: [] }
   }
 
   async principalFromAuthorization(header: string | null, cookieToken: string | null): Promise<Principal> {
@@ -566,7 +580,7 @@ export class CloudService {
     const id = principal.workspace.id
     return {
       exportedAt: this.now(),
-      user: { email: principal.user.email, name: principal.user.name, legal: principal.user.legal },
+      user: { email: principal.user.email, name: principal.user.name, legal: principal.user.legal, legalHistory: principal.user.legalHistory ?? [] },
       workspace: { id, name: principal.workspace.name },
       entitlements: this.viewOnly(principal),
       apps: this.store.apps.filter((app) => app.workspaceId === id),
