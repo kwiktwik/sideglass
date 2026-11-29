@@ -5,7 +5,7 @@
  */
 export const ENFORCE_PLAN_LIMITS = false
 
-export function enforcePlanLimits(env: NodeJS.ProcessEnv = process.env): boolean {
+export function enforcePlanLimits(env: Record<string, string | undefined> = process.env): boolean {
   const flag = env.SIDEGLASS_BILLING?.trim().toLowerCase()
   if (flag === 'on' || flag === '1' || flag === 'true') return true
   if (flag === 'off' || flag === '0' || flag === 'false') return false

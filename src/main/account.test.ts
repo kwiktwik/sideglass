@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { HmacBilling } from '../../worker/src/billing'
-import { handle } from '../../worker/src/http'
+import { handle } from '../../worker/src/app'
 import { LEGAL } from '../../worker/src/legal'
 import { CloudService, type Mail } from '../../worker/src/service'
+import { testStore } from '../../worker/test/d1-sqlite'
 import { beginDeviceSignIn, chooseActive, clearAccount, cloudDashboardUrl, cloudOrigin, dismissPrompt, loadAccount, openWatchesUrl, pollDeviceSignIn, readAccount, readCapacity, saveAccount, signOutAccount, visiblePrompts } from './account'
 import { promptToShow } from './prompts'
 import type { TokenCipher as Cipher } from './watcher'
@@ -27,6 +28,7 @@ class Inbox {
 test('device sign-in stores the token in the keychain file, and sign-out deletes and revokes it', async () => {
   const mailer = new Inbox()
   const cloud = new CloudService({
+    store: testStore().store,
     mailer,
     billing: new HmacBilling('secret'),
     masterKey: 'test-master',
@@ -80,7 +82,7 @@ test('after a downgrade the account panel lists paused watches and keeps the one
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const billing = new HmacBilling('secret')
   const mailer = new Inbox()
-  const cloud = new CloudService({ mailer, billing, clock, masterKey: 'test-master', origin: 'https://cloud.test', enforcePlans: true, resolve: async () => ['93.184.216.34'] })
+  const cloud = new CloudService({ store: testStore().store, mailer, billing, clock, masterKey: 'test-master', origin: 'https://cloud.test', enforcePlans: true, resolve: async () => ['93.184.216.34'] })
   await cloud.requestMagicLink({ email: 'down@example.com', legal: { ...LEGAL } })
   const session = await cloud.consumeMagicLink(/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1] ?? '')
   const who = await cloud.principalFromToken(session.token)
