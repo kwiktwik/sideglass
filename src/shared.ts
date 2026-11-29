@@ -14,6 +14,8 @@ import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { AccountSnapshot, DeviceSignIn } from './main/account'
 import type { SessionCompare } from './main/compare-sessions'
+import type { VersionDiff } from './main/version-diff'
+import type { SavedVersion } from './main/versions'
 import type { UpgradePromptId } from './main/prompts'
 import type { IntervalUnit, WatchCreated, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
@@ -21,6 +23,15 @@ import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, U
 import type { Feature } from './main/analytics-schema'
 
 export type { AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
+export type { SavedVersion, VersionDiff }
+
+/** Two saved versions to diff, by id, and optionally the same flow captured on each (two saved session ids). */
+export interface VersionDiffPick {
+  before: string
+  after: string
+  beforeSession?: string
+  afterSession?: string
+}
 export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
@@ -234,6 +245,17 @@ export interface Api {
   accountDismiss(id: UpgradePromptId): Promise<{ id: UpgradePromptId; sentence: string }[]>
   /** Added, removed, and changed calls between two saved sessions. Local history only. */
   compareSessions(a: string, b: string): Promise<SessionCompare>
+  /** Saved app versions, newest first. Only [pkg]'s when given. */
+  versions(pkg?: string): Promise<SavedVersion[]>
+  /** Read the app installed on the phone and save its facts as a version. */
+  saveInstalledVersion(pkg: string): Promise<SavedVersion>
+  /** Pick an APK file and save its facts as a version. Null when the dialog is cancelled. */
+  saveApkVersion(given?: unknown): Promise<SavedVersion | null>
+  removeVersion(id: string): Promise<void>
+  /** Endpoints, strings, permissions, SDKs, components and screens added or removed between two saved versions. */
+  diffVersions(pick: VersionDiffPick): Promise<VersionDiff>
+  /** Save the diff as JSON and Markdown in a new folder. Null when the dialog is cancelled. */
+  exportVersionDiff(pick: VersionDiffPick): Promise<{ path: string } | null>
   /** A cloud share link for these calls. The server refuses it when the plan does not include one. */
   shareCalls(title: string, calls: { method: string; host: string; path: string }[]): Promise<{ url: string }>
   /** Extract an installed app and send the facts to Sideglass Cloud. confirmed must be true. */

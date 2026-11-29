@@ -1,18 +1,10 @@
-import defaults from '../data/sdk-fingerprints.json'
 import type { SdkRule } from './model'
 
-/** Shipped with the server. An admin update replaces it at runtime; the file is only the seed. */
-export const DEFAULT_FINGERPRINTS = defaults as SdkRule[]
-
-export function matchSdks(rules: SdkRule[], hosts: string[], packageHits: string[]): string[] {
-  const found: string[] = []
-  for (const rule of rules) {
-    const hostHit = hosts.some((host) => rule.hosts.some((needle) => host === needle || host.endsWith(`.${needle}`)))
-    const pkgHit = packageHits.some((hit) => rule.packages.some((prefix) => hit.includes(prefix)))
-    if (hostHit || pkgHit) found.push(rule.name)
-  }
-  return found.sort()
-}
+/**
+ * Shipped with the desktop app and the server (src/main/sdk-fingerprints.json). An admin update
+ * replaces it at runtime; the file is only the seed. Matching is shared with the version diff.
+ */
+export { DEFAULT_FINGERPRINTS, matchSdks } from '../../src/main/version-diff'
 
 export function validFingerprints(input: unknown): SdkRule[] {
   if (!Array.isArray(input)) throw new Error('The fingerprint list must be a JSON array.')

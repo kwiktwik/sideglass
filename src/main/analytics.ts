@@ -297,6 +297,9 @@ export function featureForChannel(channel: string, args: unknown[]): Feature | n
       return 'code_search'
     case 'code:export':
       return 'code_export'
+    case 'versions:diff':
+    case 'versions:export':
+      return 'version_diff'
     case 'watcher:watch':
       return 'watcher'
     case 'record:start':
@@ -340,6 +343,7 @@ const MCP_TOOL_FEATURES: Record<string, Feature> = {
   decompile: 'decompile',
   search_code: 'code_search',
   export_code: 'code_export',
+  diff_versions: 'version_diff',
   watch_request: 'watcher',
   start_recording: 'recording',
   clone_app: 'clone',

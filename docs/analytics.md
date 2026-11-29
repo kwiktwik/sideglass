@@ -57,8 +57,8 @@ your computer from the error; the message itself is not sent.
 **`area`:** `setup`, `launch`, `install`, `decompile`, `clone`, `recording`, `network_exit`, `other`
 
 **`feature`:** tabs `tab_requests`, `tab_timeline`, `tab_logs`, `tab_refused`, `tab_storage`,
-`tab_code`; and `replay`, `rules`, `har_export`, `har_open`, `save_calls`, `history`, `proto`,
-`decompile`, `code_search`, `code_export`, `watcher`, `recording`, `clone`, `apk_install`,
+`tab_code`, `tab_versions`; and `replay`, `rules`, `har_export`, `har_open`, `save_calls`, `history`, `proto`,
+`decompile`, `code_search`, `code_export`, `version_diff`, `watcher`, `recording`, `clone`, `apk_install`,
 `fdroid_install`, `play_install`, `usb_install`, `unpin`, `hooks`, `network_exit`, `sms`; and
 `mcp` (an agent called any MCP tool) and `agent_control` (an agent read or drove the screen). A tool
 called over MCP also counts as its matching feature above, e.g. `export_har` → `har_export`. Only the

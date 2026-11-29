@@ -1,55 +1,7 @@
 import type { JsonChange, Listing, RunDiff } from './model'
 
-/** Segments a ProGuard-style rename would change, and ordinary path words it must not. */
-const KEEP = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'www', 'app', 'id', 'me', 'auth', 'login', 'user', 'users', 'health', 'static', 'assets', 'graphql', 'rpc'])
-
-/**
- * Short letter-only segments become `?`. `com.example.a.b` and `com.example.c.d` share a key,
- * so a rename that only changed those letters is not a new endpoint or string.
- */
-export function normalizeObfuscated(value: string): string {
-  return value
-    .split(/([./$_])/g)
-    .map((part) => {
-      if (part.length === 1 && './$_'.includes(part)) return part
-      if (KEEP.has(part.toLowerCase())) return part
-      if (/^[a-zA-Z]{1,3}$/.test(part)) return '?'
-      return part
-    })
-    .join('')
-}
-
-export function diffExact(before: string[], after: string[]): { added: string[]; removed: string[] } {
-  const left = new Set(before)
-  const right = new Set(after)
-  return {
-    added: [...right].filter((item) => !left.has(item)).sort(),
-    removed: [...left].filter((item) => !right.has(item)).sort(),
-  }
-}
-
-/** Like diffExact, but a pair that collapses to the same obfuscated key is a rename. */
-export function diffObfuscated(before: string[], after: string[]): { added: string[]; removed: string[] } {
-  const left = new Set(before)
-  const right = new Set(after)
-  const removed = [...left].filter((item) => !right.has(item))
-  const added = [...right].filter((item) => !left.has(item))
-  const pool = [...removed]
-  const addedOut: string[] = []
-  for (const item of added) {
-    const key = normalizeObfuscated(item)
-    const index = pool.findIndex((other) => other !== item && normalizeObfuscated(other) === key)
-    if (index >= 0) pool.splice(index, 1)
-    else addedOut.push(item)
-  }
-  return { added: addedOut.sort(), removed: pool.sort() }
-}
-
-export function maskSecret(value: string): string {
-  const clean = value.replace(/\s+/g, '')
-  if (clean.length <= 8) return '••••••••'
-  return `${clean.slice(0, 2)}${'•'.repeat(Math.min(16, clean.length - 4))}${clean.slice(-2)}`
-}
+// The app diff runs the same code as the desktop's version diff (src/main/version-diff.ts).
+export { diffExact, diffObfuscated, maskSecret, normalizeObfuscated } from '../../src/main/version-diff'
 
 function same(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)

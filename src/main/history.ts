@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { ScreenVisit } from './compare-sessions'
 import type { Exchange, ExchangeSummary } from './proxy'
 import { summarize } from './proxy'
 
@@ -46,6 +47,13 @@ export class History {
         json TEXT NOT NULL,
         PRIMARY KEY (session_id, id)
       );
+      CREATE TABLE IF NOT EXISTS screens (
+        session_id TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        app TEXT,
+        screen TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS screens_session ON screens (session_id, at);
     `)
     db.prepare('INSERT OR IGNORE INTO sessions (id, started_at) VALUES (?, ?)').run(this.sessionId, Date.now())
     this.db = db
@@ -79,6 +87,18 @@ export class History {
       exchange.app ?? null,
       JSON.stringify(stored),
     )
+  }
+
+  /** A screen the phone showed, so a compare can say which screens two sessions differ in. */
+  saveScreen(at: number, app: string, screen: string): void {
+    this.db?.prepare('INSERT INTO screens (session_id, at, app, screen) VALUES (?, ?, ?, ?)').run(this.sessionId, at, app, screen)
+  }
+
+  /** Screens one saved session showed, oldest first. Empty for sessions saved before screens were kept. */
+  sessionScreens(sessionId: string): ScreenVisit[] {
+    const db = this.db
+    if (!db) return []
+    return db.prepare('SELECT at, screen FROM screens WHERE session_id = ? ORDER BY at ASC LIMIT 5000').all(sessionId) as unknown as ScreenVisit[]
   }
 
   list(): { id: string; startedAt: number; count: number }[] {
