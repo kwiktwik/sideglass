@@ -47,7 +47,7 @@ export function Phone({
   useEffect(() => {
     const showHooks = (s: { enabled: boolean; ready: boolean; starting: boolean; message: string; rooted?: boolean; quic?: { state: string; reason?: string } }) => {
       if (s.rooted !== undefined) setRooted(s.rooted)
-      setQuic(s.quic)
+      if (s.quic !== undefined) setQuic(s.quic)
       setHooksOn(s.enabled)
       setHooksStarting(s.starting)
       // Only an enabled switch that failed to start is "unavailable". Turning it off is not a failure.
@@ -150,6 +150,11 @@ export function Phone({
         {quic?.state === 'blocked' && (
           <span className="muted" title="UDP 443 is rejected on the phone so apps fall back from HTTP/3 to HTTP/2 over TCP, which Sideglass can capture.">
             QUIC off
+          </span>
+        )}
+        {quic?.state === 'partial' && (
+          <span className="muted" title={`HTTP/3 is blocked over IPv4 only (${quic.reason ?? 'ip6tables failed'}). Apps may still use QUIC over IPv6 and not show those calls.`}>
+            QUIC off (IPv4 only)
           </span>
         )}
         {quic?.state === 'unavailable' && (

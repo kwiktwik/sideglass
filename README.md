@@ -36,9 +36,9 @@ left; the phone is on the right, and you click and drag on it to use it.
   that app under Frida so those calls can be read.
 - **HTTP/3 (QUIC):** the proxy only carries TCP, so on a rooted phone Sideglass rejects UDP 443
   (iptables, removed again on stop for a USB phone) and apps fall back to HTTP/2, which shows
-  up. The Phone bar says **QUIC off**, or **QUIC not blocked** when the phone kernel has no
+  up. The Phone bar says **QUIC off**, **QUIC off (IPv4 only)** when ip6tables did not take, or **QUIC not blocked** when the phone kernel has no
   iptables filter table (the Redroid image on the lab box is one). `block_quic` turns it on or off.
-  Chrome also gets `--disable-quic`. Capturing real UDP/QUIC would take a MASQUE or SOCKS5 UDP
+  Chrome also gets `--disable-quic` in its command-line file, which stays on the phone after Sideglass quits. Capturing real UDP/QUIC would take a MASQUE or SOCKS5 UDP
   relay plus a QUIC terminator that trusts our CA; not built.
 - **Phone:** live H.264 video; press, drag, long-press, scroll, and type with the keyboard.
   If the video stream cannot start, it falls back to screenshots (click = tap, drag = swipe).

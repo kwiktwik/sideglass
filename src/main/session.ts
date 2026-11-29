@@ -39,7 +39,7 @@ import { Logcat, type LogLine } from './logcat'
 import { classifyRefusal, type Refusal } from './refusal'
 import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { Mirror } from './mirror'
-import { blockQuic, unblockQuic, type QuicState } from './quic'
+import { blockQuic, unblockQuic, withSessionFields, type QuicState } from './quic'
 import { Recorder, type RecordingState } from './recorder'
 import type { Sdk } from './sdk'
 import type { PhoneSpec } from './emulator'
@@ -393,6 +393,8 @@ export class Session extends EventEmitter {
     this.quic = await blockQuic(adb).catch((e: Error) => ({ state: 'unavailable', reason: e.message }) as QuicState)
     if (this.quic.state === 'blocked') {
       this.log('HTTP/3 (QUIC) is blocked on the phone, so apps fall back to HTTP/2 over TCP and their calls show.')
+    } else if (this.quic.state === 'partial') {
+      this.log(`HTTP/3 is blocked over IPv4 only (${this.quic.reason}). Apps may still use QUIC over IPv6.`)
     } else {
       this.log(
         'Could not block HTTP/3 on this phone' +
@@ -656,7 +658,7 @@ export class Session extends EventEmitter {
       this.hooks = new Hooks(() => this.requireAdb(), this.deviceAbi, join(this.dataDir, 'frida'),
         {
           log: (line) => this.emit('hooks-log', line),
-          state: (snapshot) => this.emit('hooks-state', snapshot),
+          state: (snapshot) => this.emit('hooks-state', withSessionFields(snapshot, this.rooted, this.quic)),
         },
         27091 + this.slot,
       )
