@@ -4,6 +4,7 @@ import { takeAppHeader } from './app-header'
 import type { CaFiles } from './certificate'
 import { presentBody } from './protobody'
 import { findRule, type ProxyRule } from './rules'
+import { makeFrame, pushFrame, type WsFrame } from './ws-frames'
 
 /** One HTTP exchange as the UI shows it. Bodies are kept as text when they decode as UTF-8. */
 export interface Exchange {
@@ -32,6 +33,13 @@ export interface Exchange {
   /** Raw body when it is protobuf or gRPC, so a loaded .proto can decode it. Not sent to the window. */
   requestBytes?: Buffer
   responseBytes?: Buffer
+  /** A WebSocket upgrade. Its messages are in `CaptureProxy.frames`. */
+  websocket?: boolean
+  /** Messages seen on a WebSocket, including any dropped from the kept list. */
+  frameCount?: number
+  /** Close code and reason once a WebSocket shut down cleanly. */
+  closeCode?: number
+  closeReason?: string
 }
 
 /** A TLS handshake the app refused: usually certificate pinning. */
@@ -117,6 +125,8 @@ export class CaptureProxy extends EventEmitter {
   private server: mockttp.Mockttp | null = null
   readonly exchanges = new Map<string, Exchange>()
   readonly tlsFailures: TlsFailure[] = []
+  /** Kept messages per WebSocket connection (its exchange id), newest 500. Live session only. */
+  readonly frames = new Map<string, WsFrame[]>()
   /** Package for a request host, filled in after the phone's socket table is checked. */
   lookupApp?: (host: string, port: number) => Promise<string | undefined>
   /** Input id for a request that started at this time. */
@@ -224,6 +234,52 @@ export class CaptureProxy extends EventEmitter {
       e.state = 'aborted'
       this.touch(e)
     })
+    await server.on('websocket-request', async (req) => {
+      const url = new URL(req.url)
+      const headers = { ...req.headers }
+      const app = takeAppHeader(headers)
+      const e: Exchange = {
+        id: req.id,
+        startedAt: req.timingEvents.startTime,
+        method: req.method,
+        url: req.url,
+        host: url.host,
+        path: url.pathname + url.search,
+        httpVersion: req.httpVersion,
+        requestHeaders: headers,
+        requestBodySize: 0,
+        state: 'pending',
+        websocket: true,
+        frameCount: 0,
+        app,
+        inputId: this.inputFor?.(req.timingEvents.startTime),
+      }
+      this.exchanges.set(e.id, e)
+      this.frames.set(e.id, [])
+      this.trim()
+      this.touch(e)
+      const destPort = Number(url.port) || (url.protocol === 'wss:' || url.protocol === 'https:' ? 443 : 80)
+      if (!app) void this.tagApp(e, url.hostname, destPort)
+    })
+    await server.on('websocket-accepted', (res) => {
+      const e = this.exchanges.get(res.id)
+      if (!e) return
+      e.status = res.statusCode
+      e.statusMessage = res.statusMessage
+      e.responseHeaders = res.headers
+      this.touch(e)
+    })
+    await server.on('websocket-message-received', (m) => this.frame(m.streamId, 'out', m.content, m.isBinary))
+    await server.on('websocket-message-sent', (m) => this.frame(m.streamId, 'in', m.content, m.isBinary))
+    await server.on('websocket-close', (c) => {
+      const e = this.exchanges.get(c.streamId)
+      if (!e) return
+      e.state = 'done'
+      e.closeCode = c.closeCode
+      e.closeReason = c.closeReason
+      e.durationMs = Date.now() - e.startedAt
+      this.touch(e)
+    })
     await server.on('tls-client-error', (failure) => {
       const host = failure.tlsMetadata?.sniHostname ?? failure.destination?.hostname ?? failure.remoteIpAddress ?? 'unknown host'
       const entry: TlsFailure = { id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, at: Date.now(), host, cause: failure.failureCause }
@@ -236,8 +292,19 @@ export class CaptureProxy extends EventEmitter {
     return server.port
   }
 
+  /** Record one message. The connection's row is told only about the count, which batches in the window. */
+  private frame(id: string, direction: 'out' | 'in', content: Uint8Array, binary: boolean): void {
+    const e = this.exchanges.get(id)
+    const kept = this.frames.get(id)
+    if (!e || !kept) return
+    e.frameCount = (e.frameCount ?? 0) + 1
+    pushFrame(kept, makeFrame(e.frameCount, direction, Date.now(), content, binary))
+    this.emit('exchange', summarize(e))
+  }
+
   clear(): void {
     this.exchanges.clear()
+    this.frames.clear()
     this.tlsFailures.length = 0
   }
 
@@ -311,6 +378,7 @@ export class CaptureProxy extends EventEmitter {
       const first = this.exchanges.keys().next().value
       if (first === undefined) break
       this.exchanges.delete(first)
+      this.frames.delete(first)
     }
   }
 }

@@ -49,6 +49,7 @@ export type ErrorArea = (typeof ERROR_AREAS)[number]
 export const FEATURES = [
   'tab_requests',
   'tab_timeline',
+  'tab_notifications',
   'tab_logs',
   'tab_refused',
   'tab_storage',
@@ -159,12 +160,17 @@ export function setupStepOf(step: string): SetupStep | null {
 
 /** Sort an error into a class. Only the class is sent; the message stays on this computer. */
 export function classifyError(error: unknown): ErrorClass {
+  // A SetupError (setup-errors.ts) already knows its class; the window shows the same cause.
+  if (error instanceof Error && error.name === 'SetupError') {
+    const kind = (error as Error & { kind?: unknown }).kind
+    if ((ERROR_CLASSES as readonly unknown[]).includes(kind)) return kind as ErrorClass
+  }
   const text = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   if (!text) return 'unknown'
   const rules: [RegExp, ErrorClass][] = [
     [/java not found|JAVA_HOME/i, 'java_missing'],
     [/SDK not found|sdkmanager\)? not found|avdmanager\)? not found|cmdline-tools/i, 'sdk_missing'],
-    [/KVM|virtuali[sz]ation|hypervisor|cannot run the virtual phone|ARM Linux/i, 'virtualization_unsupported'],
+    [/KVM|virtuali[sz]ation|hypervisor|cannot run the virtual phone|ARM Linux|HAXM|WHPX|\bHVF\b|hardware acceleration|VT-x|AMD-V/i, 'virtualization_unsupported'],
     [/unauthori[sz]ed|allow USB debugging|accept the prompt/i, 'device_unauthorized'],
     [/no (phone|device)|device not found|not connected|no devices/i, 'no_device'],
     [/did not finish booting|boot.*time/i, 'boot_timeout'],
@@ -172,7 +178,7 @@ export function classifyError(error: unknown): ErrorClass {
     [/certificate|CA install|\bCA\b/i, 'certificate_failed'],
     [/download|SHA-256|HTTP \d{3}/i, 'download_failed'],
     [/EACCES|EPERM|permission denied/i, 'permission_denied'],
-    [/ENOSPC|no space|disk full/i, 'disk_full'],
+    [/ENOSPC|no space|not enough (disk )?space|disk full/i, 'disk_full'],
     [/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|network|offline/i, 'network'],
     [/timed? ?out|ETIMEDOUT/i, 'timeout'],
     [/exited \d+|exit code/i, 'process_exited'],

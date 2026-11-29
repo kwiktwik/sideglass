@@ -4,7 +4,7 @@ import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
-import { LEGAL, legalMatches, type LegalAcceptance } from './legal'
+import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
 import { assertPublicHost, dnsResolve, publicFetch, type Resolver } from './net'
 import type {
@@ -13,6 +13,7 @@ import type {
   Analysis,
   BillingNotice,
   ChangeEvent,
+  JsonChange,
   Listing,
   RunDiff,
   SdkRule,
@@ -32,6 +33,8 @@ const MAX_BODY = 256 * 1024
 const AUTH_FAILS = 3
 const SESSION_MS = 30 * 86_400_000
 const LINK_MS = 15 * 60_000
+/** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
+const WEB_LINK_MS = 2 * 60_000
 const DELETION_MS = 30 * 86_400_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -307,15 +310,29 @@ export class CloudService {
     return { revoked: true }
   }
 
-  async me(token: string): Promise<{ email: string; name: string | null; workspaceId: string; legal: User['legal']; entitlements: Awaited<ReturnType<CloudService['entitlements']>> }> {
+  async me(token: string): Promise<{ email: string; name: string | null; workspaceId: string; legal: User['legal']; legalOutdated: PolicyId[]; entitlements: Awaited<ReturnType<CloudService['entitlements']>> }> {
     const principal = await this.principalFromToken(token)
     return {
       email: principal.user.email,
       name: principal.user.name,
       workspaceId: principal.workspace.id,
       legal: principal.user.legal,
+      legalOutdated: outdatedPolicies(principal.user.legal),
       entitlements: await this.entitlements(principal),
     }
+  }
+
+  /** Records that this person accepted the current policy versions. The earlier acceptance moves to the history. */
+  acceptLegal(principal: Principal, input: unknown): { legal: User['legal']; legalOutdated: PolicyId[] } {
+    if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Accept the policies from a signed-in browser, not with an API token.')
+    const legal = legalMatches(input)
+    if (!legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
+    const user = principal.user
+    if (outdatedPolicies(user.legal).length) {
+      user.legalHistory = [...(user.legalHistory ?? []), user.legal]
+      user.legal = { ...legal, acceptedAt: this.now() }
+    }
+    return { legal: user.legal, legalOutdated: [] }
   }
 
   async principalFromAuthorization(header: string | null, cookieToken: string | null): Promise<Principal> {
@@ -342,6 +359,27 @@ export class CloudService {
     const workspace = this.store.workspaces.find((item) => item.id === session.workspaceId)
     if (!user || !workspace) throw new CloudError(401, 'auth', 'Sign in again.')
     return { user, workspace, kind: 'session' }
+  }
+
+  /**
+   * A one-time link that signs a browser in as the desktop app's account and lands on `next`.
+   * Only a session token (the one device approval gave the app) may mint it, never an API token.
+   */
+  async webLink(principal: Principal, next: unknown): Promise<{ url: string; expiresIn: number }> {
+    if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Open the dashboard from the signed-in desktop app, not with an API token.')
+    const token = randomToken(32)
+    const now = this.now()
+    this.store.magic.push({
+      id: randomId('ml'),
+      email: principal.user.email,
+      tokenHash: await sha256(token),
+      legal: null,
+      next: safeNext(next),
+      createdAt: now,
+      expiresAt: now + WEB_LINK_MS,
+      usedAt: null,
+    })
+    return { url: `${this.origin}/auth/magic?token=${token}`, expiresIn: WEB_LINK_MS / 1000 }
   }
 
   // --- tokens, entitlements, billing ---
@@ -542,7 +580,7 @@ export class CloudService {
     const id = principal.workspace.id
     return {
       exportedAt: this.now(),
-      user: { email: principal.user.email, name: principal.user.name, legal: principal.user.legal },
+      user: { email: principal.user.email, name: principal.user.name, legal: principal.user.legal, legalHistory: principal.user.legalHistory ?? [] },
       workspace: { id, name: principal.workspace.name },
       entitlements: this.viewOnly(principal),
       apps: this.store.apps.filter((app) => app.workspaceId === id),
@@ -926,6 +964,39 @@ export class CloudService {
   listChannels(principal: Principal): AlertChannel[] {
     this.assertOwner(principal)
     return this.store.channels.filter((channel) => channel.workspaceId === principal.workspace.id)
+  }
+
+  removeChannel(principal: Principal, channelId: string): { removed: true } {
+    this.assertOwner(principal)
+    const before = this.store.channels.length
+    this.store.channels = this.store.channels.filter((channel) => !(channel.id === channelId && channel.workspaceId === principal.workspace.id))
+    if (this.store.channels.length === before) throw new CloudError(404, 'channel', 'No such alert channel.')
+    return { removed: true }
+  }
+
+  /** Everything the watches page shows: each watch with its last run and recent response changes. */
+  watchBoard(principal: Principal, perWatch = 10) {
+    const watches = this.listWatches(principal)
+    const view = this.reconcile(principal.workspace)
+    const cutoff = this.now() - this.limitsOf(view.plan).historyDays * 86_400_000
+    return watches.map((watch) => {
+      const runs = this.store.runs.filter((run) => run.watchId === watch.id && run.workspaceId === principal.workspace.id)
+      const last = runs.reduce<(typeof runs)[number] | null>((best, run) => (!best || run.at > best.at ? run : best), null)
+      const changes = newestFirst(
+        this.store.changes.filter((change) => change.workspaceId === principal.workspace.id && change.subject === 'watch' && change.subjectId === watch.id && change.at >= cutoff),
+        (change) => change.at,
+      )
+        .slice(0, perWatch)
+        .map((change) => ({
+          id: change.id,
+          at: change.at,
+          type: change.type,
+          summary: change.summary,
+          json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null,
+          lines: Array.isArray(change.after) ? (change.after as string[]) : null,
+        }))
+      return { ...watch, lastRun: last ? { at: last.at, status: last.status, error: last.error } : null, changes }
+    })
   }
 
   async testChannel(principal: Principal, channelId: string): Promise<{ sent: true }> {
