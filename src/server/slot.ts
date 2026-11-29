@@ -151,6 +151,7 @@ export class Slot implements Host {
     for (let i = 0; i < rows.length; i += 500) client.event('exchanges', [rows.slice(i, i + 500)])
     for (const failure of session.proxy.tlsFailures.slice(-1000)) client.event('tls-failure', [failure])
     for (const input of session.timeline.inputs) client.event('input', [input])
+    for (const n of session.notifications?.entries ?? []) client.event('notification', [n])
     if (session.device) client.event('hooks-state', [session.hooksState()])
     for (const [device, mode] of this.screenMode) client.event('screen-mode', [device, mode])
     for (const [, cache] of this.video) {

@@ -1,5 +1,6 @@
 import type { LogLine } from './main/logcat'
 import type { PhoneInput } from './main/timeline'
+import type { NotificationEntry } from './main/notifications'
 import type { ExchangeSummary, Exchange, TlsFailure } from './main/proxy'
 import type { ProxyRule } from './main/rules'
 import type { ReplayEdit } from './main/replay'
@@ -25,7 +26,7 @@ export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
-export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
+export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, NotificationEntry, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
 export interface SaveResult {
   path: string
@@ -273,6 +274,7 @@ export interface Api {
   on(channel: 'play-stage', cb: (stage: { stage: 'needs-user' | 'installing' | 'copying' | 'done'; message: string }) => void): () => void
   on(channel: 'logcat', cb: (lines: LogLine[]) => void): () => void
   on(channel: 'input', cb: (input: PhoneInput) => void): () => void
+  on(channel: 'notification', cb: (n: NotificationEntry) => void): () => void
   on(channel: 'hooks-log', cb: (line: string) => void): () => void
   on(channel: 'hooks-state', cb: (snapshot: HooksSnapshot) => void): () => void
   on(channel: 'app-refusal', cb: (refusal: Refusal) => void): () => void

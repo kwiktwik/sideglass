@@ -262,6 +262,7 @@ export class Controller {
     current.on('store-log', (l) => send('store-log', l))
     current.on('play-stage', (st) => send('play-stage', st))
     current.on('logcat', (lines) => send('logcat', lines))
+    current.on('notification', (n) => send('notification', n))
     current.on('hooks-log', (l) => send('hooks-log', l))
     current.on('hooks-state', (s) => send('hooks-state', s))
     current.on('app-refusal', (r) => send('app-refusal', r))
@@ -404,6 +405,7 @@ export class Controller {
         this.exchangeBatch?.discard()
         current.proxy.clear()
         current.timeline.clear()
+        current.notifications?.clear()
       },
       'screen:tap': (device: Device, x: number, y: number) => {
         const id = this.note(device, 'tap', `Tap at ${this.point(device, x, y)}`)

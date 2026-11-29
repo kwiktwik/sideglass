@@ -36,6 +36,7 @@ import { Attributor } from './attrib'
 import { ensureDirectAppStarts, Hooks, waitForSettledRuntime, type HooksSnapshot } from './hooks'
 import { Timeline } from './timeline'
 import { Logcat, type LogLine } from './logcat'
+import { NotificationLog } from './notifications'
 import { classifyRefusal, type Refusal } from './refusal'
 import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { Mirror } from './mirror'
@@ -88,6 +89,7 @@ export class Session extends EventEmitter {
   device: Adb | null = null
   screen: Mirror | null = null
   logcat: Logcat | null = null
+  notifications: NotificationLog | null = null
   readonly schema = new ProtoSchema()
   private history: History | null = null
   /** HAR files opened in this session, so their rows can be inspected like a live exchange. */
@@ -201,6 +203,12 @@ export class Session extends EventEmitter {
       this.emit('logcat', lines)
     })
     this.logcat.start()
+    this.notifications = new NotificationLog(adb, {
+      requests: () => this.proxy.exchanges.values(),
+      input: (at) => this.timeline.match(at),
+    })
+    this.notifications.on('notification', (n) => this.emit('notification', n))
+    this.notifications.start()
     this.progress('ready', 'done', 'Ready')
   }
 
@@ -955,6 +963,7 @@ export class Session extends EventEmitter {
     this.runtimeTimer = null
     this.screen?.stop()
     this.logcat?.stop()
+    this.notifications?.stop()
     if (this.emulator) await stopEmulator(this.emulator)
     await this.proxy.stop()
   }
