@@ -59,8 +59,6 @@ const CHANNELS: Record<string, string> = {
   sendSms: 'sms:send',
   exportHar: 'har:export',
   saveCalls: 'calls:save',
-  watcherStatus: 'watcher:status',
-  configureWatcher: 'watcher:configure',
   watch: 'watcher:watch',
   openWatcher: 'watcher:open',
   accountStatus: 'account:status',

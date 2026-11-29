@@ -47,7 +47,7 @@
   <li><b>Hide Google system traffic</b> drops the phone's own background calls. The <b>app</b> menu shows one app (virtual phone only; USB traffic is not tagged by app). Type chips (Fetch/XHR, Doc, JS, Img…) filter by kind; ⌘/Ctrl-click picks several.</li>
   <li>Click a request for its headers and bodies. JSON is pretty-printed; protobuf and gRPC show as a field tree. <b>Load .proto</b> decodes them with your schema.</li>
   <li><b>Copy as cURL</b>, <b>Replay</b>, <b>Edit and replay</b>, <b>Block</b> a URL, or answer it with a <b>Mock</b> body.</li>
-  <li><b>Watch…</b> re-sends a request on a schedule from an API Watcher (a small Cloudflare Worker you deploy) and keeps a diff each time the response changes. <b>Find in code</b> jumps to the <a href="#code">Code</a> tab.</li>
+  <li><b>Watch…</b> hands a request to Sideglass Cloud, which re-sends it on a schedule and keeps a diff each time the response changes. <b>Watchers</b> opens the Cloud dashboard. <b>Find in code</b> jumps to the <a href="#code">Code</a> tab.</li>
   <li><b>Save</b> writes the requests that match the current filter, type and app, as one file or one per request. <b>Saved sessions</b> (the Live menu) opens or searches earlier captures, kept in a local SQLite file.</li>
 </ul>
 

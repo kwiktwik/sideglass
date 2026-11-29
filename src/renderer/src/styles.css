@@ -278,17 +278,15 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .watch-head { display: flex; align-items: center; gap: 8px; }
 .watch-head b { flex: 1; }
 .watch-head .link { border: none; background: none; color: var(--accent); padding: 0; }
-.watch-form, .watch-setup { display: flex; flex-direction: column; gap: 6px; }
-.watch-form label, .watch-setup label { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
-.watch-form label > span:first-child, .watch-setup label > span { color: var(--muted); font-size: 12px; }
-.watch-form input, .watch-setup input, .watch-form select { min-width: 0; }
+.watch-form { display: flex; flex-direction: column; gap: 6px; }
+.watch-form label { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
+.watch-form label > span:first-child { color: var(--muted); font-size: 12px; }
+.watch-form input, .watch-form select { min-width: 0; }
 .watch-every { display: flex; gap: 6px; }
 .watch-every input { width: 80px; }
 .watch-done { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .watch-done span { flex: 1; }
-.watch-setup p, .watch-form p { margin: 0; }
-.watch-target { display: flex; gap: 12px; }
-.watch-target label { display: flex; align-items: center; gap: 4px; }
+.watch-form p { margin: 0; }
 .upgrade { margin: 0; padding: 6px 8px; background: var(--banner-bg); color: var(--banner-text); border-radius: 6px; }
 .upgrade .link { border: none; background: none; color: inherit; text-decoration: underline; padding: 0; }
 .account { display: flex; flex-direction: column; gap: 8px; }
