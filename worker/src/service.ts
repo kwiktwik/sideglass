@@ -518,6 +518,7 @@ export class CloudService {
 
   setCapacity(principal: Principal, input: { watchIds?: unknown; appIds?: unknown }) {
     this.assertOwner(principal)
+    this.assertLive(principal.workspace)
     const view = this.reconcile(principal.workspace)
     const limits = this.limitsOf(view.plan)
     const watchIds = idList(input.watchIds)
@@ -532,6 +533,11 @@ export class CloudService {
     const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
     if (watchIds.some((id) => !watches.some((watch) => watch.id === id))) throw new CloudError(404, 'watch', 'One of those watches is not in this workspace.')
     if (appIds.some((id) => !apps.some((app) => app.id === id))) throw new CloudError(404, 'app', 'One of those apps is not in this workspace.')
+    // A watch paused for auth, the block list, or by hand cannot be picked, so leaving it out is not a
+    // choice to give up its slot. It goes after the picked ones and runs again once resumed, if a slot is free.
+    for (const watch of watches) {
+      if (isHeld(watch) && !watchIds.includes(watch.id)) watchIds.push(watch.id)
+    }
     const existing = this.store.choices.find((choice) => choice.workspaceId === principal.workspace.id)
     if (existing) {
       existing.watchIds = watchIds
@@ -708,6 +714,7 @@ export class CloudService {
     }
     this.store.apps.push(app)
     this.store.snapshots.push({ id: randomId('snap'), appId: app.id, workspaceId: principal.workspace.id, fetchedAt: this.now(), listing })
+    this.store.choices.find((choice) => choice.workspaceId === principal.workspace.id)?.appIds.push(app.id)
     this.applyCapacity(principal.workspace, view.plan)
     return { id: app.id, packageName: pkg, listing }
   }
@@ -852,6 +859,8 @@ export class CloudService {
       lastBodyCipher: null,
     }
     this.store.watches.push(watch)
+    // Created under the limit, so it is wanted: a saved choice would otherwise plan-pause it on the next read.
+    this.store.choices.find((choice) => choice.workspaceId === principal.workspace.id)?.watchIds.push(watch.id)
     return { id: watch.id, name: watch.name }
   }
 
@@ -1229,7 +1238,7 @@ export class CloudService {
     const watches = this.store.watches.filter((watch) => watch.workspaceId === workspace.id)
     let active = 0
     for (const watch of orderBy(watches, choice?.watchIds, (watch) => watch.createdAt)) {
-      if (watch.pauseReason === 'auth' || watch.pauseReason === 'host' || watch.pauseReason === 'user') {
+      if (isHeld(watch)) {
         watch.paused = true
         continue
       }
@@ -1573,6 +1582,11 @@ function minuteOf(input: unknown): number | null {
   const [hour, minute] = input.split(':').map(Number)
   if (hour > 23 || minute > 59) return null
   return hour * 60 + minute
+}
+
+/** Paused for a reason the plan picker does not decide: failing auth, the block list, or the user. */
+function isHeld(watch: Watch): boolean {
+  return watch.pauseReason === 'auth' || watch.pauseReason === 'host' || watch.pauseReason === 'user'
 }
 
 function orderBy<T extends { id: string }>(rows: T[], preferred: string[] | undefined, time: (row: T) => number): T[] {

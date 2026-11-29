@@ -26,7 +26,7 @@ function pickable(watch: AccountCapacity['watches'][number]): boolean {
 }
 
 /** After a downgrade: tick the watches and tracked apps that stay active. The rest are paused, not deleted. */
-function ChooseActive({ onSaved, onError }: { onSaved: () => void; onError: (message: string) => void }) {
+function ChooseActive({ onSaved, onCancel, onError }: { onSaved: () => void; onCancel: () => void; onError: (message: string) => void }) {
   const [capacity, setCapacity] = useState<AccountCapacity | null>(null)
   const [watchIds, setWatchIds] = useState<string[]>([])
   const [appIds, setAppIds] = useState<string[]>([])
@@ -37,12 +37,17 @@ function ChooseActive({ onSaved, onError }: { onSaved: () => void; onError: (mes
       setCapacity(loaded)
       setWatchIds(loaded.watches.filter((watch) => !watch.paused).map((watch) => watch.id))
       setAppIds(loaded.apps.filter((app) => !app.paused).map((app) => app.id))
-    }, (reason: Error) => onError(reason.message))
+    }, (reason: Error) => {
+      onError(reason.message)
+      onCancel()
+    })
   }, [])
 
   if (!capacity) return <p className="muted">Loading…</p>
   const toggle = (list: string[], id: string, on: boolean) => (on ? [...list, id] : list.filter((item) => item !== id))
   const over = watchIds.length > capacity.limits.watches || appIds.length > capacity.limits.trackedApps
+  // While suspended every watch reads as paused, so a save here would only record an empty pick.
+  const suspended = capacity.watches.some((watch) => watch.pauseReason === 'suspended')
   const save = async () => {
     setSaving(true)
     try {
@@ -87,10 +92,14 @@ function ChooseActive({ onSaved, onError }: { onSaved: () => void; onError: (mes
           ))}
         </fieldset>
       )}
+      {suspended && <p className="muted">This workspace is suspended. Choose once the suspension is lifted.</p>}
       {over && <p className="save-error">Your plan keeps fewer active. Untick some, or upgrade with Manage plan.</p>}
       <div className="save-actions">
-        <button type="button" className="primary" disabled={over || saving} onClick={() => void save()}>
+        <button type="button" className="primary" disabled={over || suspended || saving} onClick={() => void save()}>
           {saving ? 'Saving…' : 'Keep these active'}
+        </button>
+        <button type="button" disabled={saving} onClick={onCancel}>
+          Cancel
         </button>
       </div>
     </div>
@@ -189,10 +198,17 @@ export function AccountSettings() {
                     setError('')
                     refresh()
                   }}
+                  onCancel={() => setChoosing(false)}
                   onError={setError}
                 />
               ) : (
-                <button type="button" onClick={() => setChoosing(true)}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError('')
+                    setChoosing(true)
+                  }}
+                >
                   Choose which stay active
                 </button>
               )}
