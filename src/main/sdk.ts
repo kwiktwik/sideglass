@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'no
 import { mkdir, writeFile } from 'node:fs/promises'
 import { arch, homedir, platform, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { downloadBlockedError, ensureFreeSpace, javaMissingError, sdkManagerFailure, SDK_TOOLS_BYTES } from './setup-errors'
 
 /** Paths to the Android SDK tools this app drives. */
 export interface Sdk {
@@ -174,27 +175,65 @@ export function findSdk(): Sdk | null {
   return null
 }
 
-export function runSdkManager(sdk: Sdk, args: string[]): Promise<void> {
+/**
+ * A `java` on PATH, which the SDK's own scripts fall back to when JAVA_HOME is unset. macOS's
+ * /usr/bin/java is a stub that is there with no JDK installed, so it does not count.
+ */
+export function javaOnPath(env: NodeJS.ProcessEnv = process.env, exists: (path: string) => boolean = existsSync, platformName = platform()): boolean {
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH'
+  return (env[pathKey] ?? '').split(platformName === 'win32' ? ';' : ':')
+    .some((dir) => dir && !(platformName === 'darwin' && dir === '/usr/bin') && exists(join(dir, exe('java', platformName))))
+}
+
+/** The SDK tools need Java. Throws a java_missing SetupError with the fix when there is none. */
+export function requireJava(): void {
+  if (!javaHome() && !javaOnPath()) throw javaMissingError(platform())
+}
+
+/**
+ * Run sdkmanager, accepting Google's SDK licenses. Each output line goes to [onLine]; on failure
+ * the tail of the output names the cause (blocked download, full disk, old Java).
+ */
+export function runSdkManager(sdk: Sdk, args: string[], onLine?: (line: string) => void): Promise<void> {
   if (!sdk.sdkmanager) throw new Error('Android cmdline-tools (sdkmanager) not found')
-  if (!javaHome()) {
-    throw new Error('Java not found. Install Android Studio, or set JAVA_HOME. A launch from Finder does not load your shell profile.')
-  }
+  requireJava()
   return new Promise((resolve, reject) => {
     const child = spawnTool(sdk.sdkmanager, args, { env: sdkEnv(sdk) })
-    child.stdin?.write('y\n'.repeat(40))
-    child.stdin?.end()
+    const tail: string[] = []
+    const take = (show: boolean) => (chunk: Buffer) => {
+      for (const line of chunk.toString().split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
+        tail.push(line)
+        if (tail.length > 60) tail.shift()
+        if (show) onLine?.(line)
+      }
+    }
+    child.stdout.on('data', take(true))
+    child.stderr.on('data', take(false))
+    child.stdin.write('y\n'.repeat(40))
+    child.stdin.end()
     child.on('error', reject)
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`sdkmanager exited ${code}`))))
+    child.on('close', (code) => (code === 0 ? resolve() : reject(sdkManagerFailure(code, tail.join('\n'), commandLineToolsUrl(), sdk.root))))
   })
 }
 
 async function downloadCommandLineTools(sdkRoot: string, log: (line: string) => void): Promise<void> {
   const url = commandLineToolsUrl()
+  await ensureFreeSpace(sdkRoot, SDK_TOOLS_BYTES)
+  await ensureFreeSpace(tmpdir(), SDK_TOOLS_BYTES / 2)
   log(`Downloading Android command-line tools (${url}). Google's SDK license applies.`)
-  const response = await fetch(url, { signal: AbortSignal.timeout(300_000), headers: { 'user-agent': 'sideglass' } })
-  if (!response.ok) throw new Error(`could not download Android command-line tools (${response.status})`)
+  let body: ArrayBuffer
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(300_000), headers: { 'user-agent': 'sideglass' } })
+    if (!response.ok) throw downloadBlockedError(url, `HTTP ${response.status}`)
+    body = await response.arrayBuffer()
+  } catch (error) {
+    if ((error as Error).name === 'SetupError') throw error
+    // fetch() says only "fetch failed"; the cause (ENOTFOUND, ECONNREFUSED, a timeout) is the useful part.
+    const cause = (error as { cause?: { code?: unknown } }).cause?.code
+    throw downloadBlockedError(url, typeof cause === 'string' ? cause : (error as Error).name === 'TimeoutError' ? 'timed out' : undefined)
+  }
   const zip = join(tmpdir(), commandLineToolsZip())
-  await writeFile(zip, Buffer.from(await response.arrayBuffer()))
+  await writeFile(zip, Buffer.from(body))
   const extracted = join(tmpdir(), `sideglass-cmdline-${COMMAND_LINE_TOOLS_BUILD}`)
   rmSync(extracted, { recursive: true, force: true })
   await mkdir(extracted, { recursive: true })
@@ -239,7 +278,7 @@ export async function ensureSdk(log: (line: string) => void): Promise<Sdk> {
   if (!sdk?.sdkmanager) throw new Error('Android SDK not found, and the command-line tools did not install.')
   if (!existsSync(sdk.adb)) {
     log('Installing platform-tools…')
-    await runSdkManager(sdk, ['--install', 'platform-tools'])
+    await runSdkManager(sdk, ['--install', 'platform-tools'], log)
   }
   return sdk
 }

@@ -112,7 +112,8 @@ left; the phone is on the right, and you click and drag on it to use it.
 | [pnpm](https://pnpm.io) **11** (`corepack enable && corepack prepare pnpm@11 --activate`, or `npm i -g pnpm@11`) | `pnpm-workspace.yaml` approves the Electron, Frida and esbuild install scripts; older pnpm versions skip them |
 | Git | To clone |
 | macOS (Apple Silicon or Intel), Linux x86_64 with KVM, or Windows (untested) with hardware virtualisation on | Only for the **virtual phone**. A USB phone works anywhere adb does |
-| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. A `java` on `PATH` alone is not picked up |
+| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. The SDK tools also accept a `java` on `PATH`; Clone app and Code do not |
+| About 9 GB free disk space | 1 GB for the SDK tools and 8 GB for the system image, emulator and the phone's data, on the disk that holds the SDK. Checked before each download |
 
 The Android SDK does not need to be installed beforehand. Setup uses `ANDROID_HOME` or Android
 Studio's SDK if it finds one; otherwise it downloads Google's command-line tools into
@@ -130,6 +131,10 @@ pnpm dev           # opens the app with hot reload
 The window opens on **Choose your phone**. Pick one and press **Continue** to reach the setup
 screen, which lists each step (SDK, certificate, proxy, phone, boot, root, trust) as it runs.
 If `pnpm dev` says Electron failed to install, run `node node_modules/electron/install.js` once.
+
+When a step fails because virtualisation is off, the disk is full, Java is missing or a proxy or
+firewall blocks the SDK download from `dl.google.com`, the setup screen names the cause and lists
+the fix for your OS under it; fix it and press **Try again**.
 
 ### Other commands
 

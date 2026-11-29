@@ -24,6 +24,7 @@ import {
   classifyError,
   setupStepOf,
   type ErrorArea,
+  type ErrorClass,
   type Feature,
 } from './analytics-schema'
 import { loadSettings, saveSettings } from './settings'
@@ -387,6 +388,8 @@ interface StepProgress {
   step: string
   state: 'running' | 'done' | 'failed'
   message: string
+  /** Set by the session for a failure it explained; used as is so the window and the event agree. */
+  errorClass?: ErrorClass
 }
 
 /**
@@ -422,7 +425,7 @@ export class SessionAnalytics {
       const reason = label && p.message.startsWith(`${label}: `) ? p.message.slice(label.length + 2) : p.message
       this.analytics.track({
         event: 'setup_step_failed',
-        properties: { step, phone_mode: this.phoneMode, error_class: classifyError(reason) },
+        properties: { step, phone_mode: this.phoneMode, error_class: p.errorClass ?? classifyError(reason) },
       })
     }
   }
