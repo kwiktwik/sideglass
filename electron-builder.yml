@@ -3,6 +3,7 @@ productName: Sideglass
 copyright: Copyright © Sideglass contributors
 directories:
   output: release
+  buildResources: build
 files:
   - out/**
   - package.json
@@ -15,16 +16,51 @@ extraResources:
 asarUnpack:
   - "**/node_modules/frida/**/*"
   - "**/node_modules/frida-java-bridge/**/*"
+# No spaces in file names: GitHub renames "Sideglass Setup.exe" to "Sideglass.Setup.exe" on
+# upload, and then the URL in latest.yml no longer matches the asset electron-updater fetches.
+artifactName: ${productName}-${version}-${arch}.${ext}
+# electron-updater reads releases from here (app-update.yml inside the app is generated from it).
+# The release workflow builds with --publish never and creates the release itself.
+publish:
+  provider: github
+  owner: kwiktwik
+  repo: sideglass
+  releaseType: release
+# No native module needs compiling against Electron: frida ships a Node-API prebuild (fetched by
+# its install script for the machine's own arch), and @electron/rebuild cannot compile mockttp's
+# optional tls-impersonate (no OpenSSL headers under Electron/BoringSSL). So each OS/arch is
+# built on a runner of that arch, and node_modules is packaged as installed.
+npmRebuild: false
 mac:
   target:
+    # The zip is what electron-updater (Squirrel.Mac) downloads; the dmg is for people.
+    # arm64 and x64, not universal: frida_binding.node alone is ~120 MB per arch, and only the
+    # build machine's own arch is in node_modules. No arch here, so a build makes the host's arch;
+    # the release workflow runs one native runner per arch and merges their latest-mac.yml.
     - dmg
-  # Unsigned until an Apple Developer ID certificate is configured.
-  identity: null
+    - zip
+  category: public.app-category.developer-tools
+  # Signed with the Developer ID certificate in CSC_LINK when present; the release workflow sets
+  # CSC_IDENTITY_AUTO_DISCOVERY=false when it is absent, so forks still build (unsigned/ad-hoc).
+  # Notarised automatically when APPLE_API_KEY/APPLE_API_KEY_ID/APPLE_API_ISSUER or
+  # APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID are set.
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+dmg:
+  artifactName: ${productName}-${version}-${arch}.${ext}
 win:
   target:
     - nsis
+nsis:
+  artifactName: ${productName}-Setup-${version}.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
 linux:
   target:
     - AppImage
     - deb
   category: Development
+  maintainer: Sideglass <hello.kwiktwik@gmail.com>

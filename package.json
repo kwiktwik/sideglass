@@ -2,6 +2,7 @@
   "name": "sideglass",
   "version": "0.1.0",
   "description": "See every API call an Android app makes, next to the live phone.",
+  "homepage": "https://github.com/kwiktwik/sideglass",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "node node_modules/electron/install.js && electron-vite dev",
@@ -37,6 +38,7 @@
     "@yume-chan/scrcpy": "^2.3.0",
     "@yume-chan/scrcpy-decoder-webcodecs": "^2.5.3",
     "@yume-chan/stream-extra": "^2.6.1",
+    "electron-updater": "^6.8.11",
     "frida": "17.26.2",
     "frida-java-bridge": "^7.0.13",
     "https-proxy-agent": "7.0.6",

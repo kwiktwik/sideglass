@@ -1,0 +1,122 @@
+name: Bug report
+description: Something in Sideglass does not work as described.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go through [SECURITY.md](https://github.com/kwiktwik/sideglass/blob/main/SECURITY.md), not here.
+        Remove tokens, cookies, passwords and personal data from anything you paste.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Sideglass
+        2. Choose Virtual phone
+        3. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux x86_64
+        - Linux arm64
+        - Windows
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      placeholder: e.g. macOS 26.1, Ubuntu 24.04, Windows 11 24H2
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Sideglass version or commit
+      description: The release you downloaded, or `git rev-parse --short HEAD` if you run from source.
+      placeholder: e.g. 0.1.0, or 50d4d6d
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you run it
+      options:
+        - From source (pnpm dev)
+        - Downloaded release build
+        - Lab server (pnpm lab)
+        - Sideglass Audit (Android app)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: phone
+    attributes:
+      label: Phone
+      options:
+        - Virtual phone
+        - Another emulator
+        - My phone over USB
+        - Rooted device over adb (e.g. Redroid)
+        - Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: setup-step
+    attributes:
+      label: Setup step
+      description: If setup did not finish, the step it stopped on. Choose "Setup finished" otherwise.
+      options:
+        - Setup finished
+        - Android SDK
+        - CA certificate
+        - Capture proxy
+        - Creating the virtual phone (AVD)
+        - Booting the phone
+        - Rooting (Magisk)
+        - Trusting the certificate
+        - Other / not sure
+    validations:
+      required: true
+
+  - type: input
+    id: tooling
+    attributes:
+      label: Node, pnpm and Java versions (source builds)
+      placeholder: "node -v, pnpm -v, java -version (or 'Android Studio JBR')"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The setup log from the window, and the end of `sideglass.log` in the Electron user-data folder (`~/Library/Application Support/sideglass` on macOS, `~/.config/sideglass` on Linux, `%APPDATA%\sideglass` on Windows).
+      render: text
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots, the app you were testing (if public), Android version of a USB phone, etc.

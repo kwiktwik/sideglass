@@ -214,6 +214,7 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .modal.settings .modal-body { padding: 0 12px 12px; }
 .device-switch { flex: 0 1 240px; min-width: 110px; text-overflow: ellipsis; }
 .modal.clone { width: 520px; }
+.modal.analytics-prompt { width: 520px; }
 .modal.clone .modal-body { display: flex; flex-direction: column; gap: 10px; }
 .modal.clone label:not(.check) { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .modal.clone ul { margin: 0; padding-left: 18px; }
@@ -303,3 +304,19 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .upstream-badge.up { color: var(--ok); border-color: var(--ok); }
 .upstream-badge.connecting { color: var(--muted); }
 .upstream-badge.error { color: var(--bad); border-color: var(--bad); }
+/* Auto-update: a corner toast for a new version, and the Updates section in Settings. */
+.update-toast {
+  position: fixed; left: 12px; bottom: 12px; z-index: 9; width: 320px; max-width: calc(100vw - 24px);
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; font-size: 12px;
+  background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+}
+.update-toast-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.update-toast-head .close { border: none; background: none; padding: 0 4px; }
+.update-toast .link, .update-settings .link { align-self: flex-start; border: none; background: none; color: var(--accent); padding: 0; }
+.update-progress { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+.update-progress > div { height: 100%; background: var(--accent); transition: width 0.3s; }
+.update-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.update-confirm { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--warn); background: var(--banner-bg); color: var(--banner-text); }
+.update-settings { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.update-settings p { margin: 0; }
+.update-notes pre { white-space: pre-wrap; font: inherit; font-size: 12px; max-height: 200px; overflow: auto; margin: 6px 0 0; }

@@ -3,6 +3,7 @@ import { copyFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { CloneOptions, CodeSearchOptions, ExchangeSummary, KeyEvent, Settings, Upstream } from '../shared'
 import type { ReplayEdit } from './replay'
+import type { CaptureActivity } from './update-policy'
 import type { ProxyRule } from './rules'
 import { fileNames, parseSaveRequest, renderCalls, saveExtension, saveFilterName, unusedName } from './export-calls'
 import { toHar } from './har'
@@ -16,6 +17,7 @@ import { settingsWithUpstream, UpstreamRoute } from './upstream'
 import { findAdbOnly } from './sdk'
 import { usbPhones } from './store/usb'
 import { virtualPhoneUnsupported } from './emulator'
+import { SessionAnalytics, type Analytics } from './analytics'
 import {
   ChangePoller,
   changeMessage,
@@ -78,6 +80,8 @@ export interface Host {
   /** Show the API Watcher dashboard. `origin` is the only origin it may navigate to. */
   openDashboard(url: string, origin: string): Promise<unknown> | unknown
   readonly tokenCipher: TokenCipher
+  /** Opt-in analytics. The desktop app has it; the lab server does not. */
+  readonly analytics?: Pick<Analytics, 'track' | 'trackOnce' | 'hasSent'>
 }
 
 type Device = 'capture' | 'play'
@@ -157,6 +161,18 @@ export class Controller {
     return handler(...args)
   }
 
+  /** What the phone is busy with, so an update restart never cuts a capture short (update-policy.ts). */
+  activity(): CaptureActivity {
+    const session = this.session
+    return {
+      starting: this.starting,
+      sessionRunning: session !== null,
+      recording: session?.recordingState()?.recording ?? false,
+      installingApp: session?.installingFromPlay ?? null,
+      capturedRequests: session?.proxy.exchanges.size ?? 0,
+    }
+  }
+
   requireSession(): Session {
     if (!this.session) throw new Error('Session not started')
     return this.session
@@ -205,7 +221,9 @@ export class Controller {
     this.progress = null
     this.progressSteps.clear()
     this.setupLog.length = 0
+    const tracked = host.analytics ? new SessionAnalytics(host.analytics, settings.phone) : null
     current.on('progress', (p: Progress) => {
+      tracked?.progress(p)
       this.progress = p
       this.progressSteps.set(p.step, p)
       send('progress', p)
@@ -232,7 +250,10 @@ export class Controller {
     this.exchangeBatch?.discard()
     const batch = new Batcher<ExchangeSummary>((items) => send('exchanges', items))
     this.exchangeBatch = batch
-    current.proxy.on('exchange', (e: ExchangeSummary) => batch.push(e))
+    current.proxy.on('exchange', (e: ExchangeSummary) => {
+      tracked?.exchange()
+      batch.push(e)
+    })
     current.proxy.on('tls-failure', (f) => send('tls-failure', f))
     current.proxy.upstream = () => this.upstream.proxyUrl()
     try {
@@ -336,8 +357,9 @@ export class Controller {
         this.session = null
         await previous?.stop().catch(() => undefined)
         // The phone choice screens do not carry the network exit; keep the saved one.
-        const { upstream: kept } = loadSettings(this.settingsFile)
-        return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept })
+        // Nor the analytics answer, which only its own toggle changes.
+        const { upstream: kept, analytics } = loadSettings(this.settingsFile)
+        return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept, analytics })
       },
       'upstream:state': () => this.upstream.state,
       'upstream:set': async (next: Upstream) => {

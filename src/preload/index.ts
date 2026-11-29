@@ -10,6 +10,9 @@ contextBridge.exposeInMainWorld('api', {
   settings: invoke('settings:get'),
   saveSettings: invoke('settings:save'),
   openCertificateSettings: invoke('cert:open-settings'),
+  analyticsState: invoke('analytics:state'),
+  setAnalytics: invoke('analytics:set'),
+  analyticsFeature: invoke('analytics:feature'),
   setUpstream: invoke('upstream:set'),
   upstreamState: invoke('upstream:state'),
   checkUpstream: invoke('upstream:check'),
@@ -70,6 +73,11 @@ contextBridge.exposeInMainWorld('api', {
   recordingState: invoke('record:state'),
   startRecording: invoke('record:start'),
   stopRecording: invoke('record:stop'),
+  updateState: invoke('update:state'),
+  checkForUpdates: invoke('update:check'),
+  installUpdate: invoke('update:install'),
+  cancelUpdateInstall: invoke('update:cancel-install'),
+  openReleaseNotes: invoke('update:notes'),
   on: (channel: string, cb: (...args: unknown[]) => void) => {
     const listener = (_: unknown, ...args: unknown[]) => cb(...args)
     ipcRenderer.on(channel, listener)

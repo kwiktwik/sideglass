@@ -14,9 +14,12 @@ import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
+import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
+import type { Feature } from './main/analytics-schema'
 
 export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
+export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
@@ -39,6 +42,15 @@ export interface Settings {
   usbSerial?: string
   /** Where the phone's traffic leaves this computer. Missing means direct. */
   upstream?: Upstream
+  /** Opt-in analytics. Missing means the user has not been asked yet: nothing is sent. */
+  analytics?: 'on' | 'off'
+}
+export type { Feature }
+export type AnalyticsConsent = 'undecided' | 'on' | 'off'
+export interface AnalyticsState {
+  /** False when this build has no analytics endpoint (or in a lab browser): never ask. */
+  available: boolean
+  consent: AnalyticsConsent
 }
 /**
  * Network exit for captured traffic. `ssh` keeps a SOCKS tunnel open to another machine
@@ -110,6 +122,11 @@ export interface Api {
   /** Saves and stops the current session; call start() afterwards. */
   saveSettings(settings: Settings): Promise<Settings>
   openCertificateSettings(): Promise<void>
+  analyticsState(): Promise<AnalyticsState>
+  /** Save the user's analytics answer. Does not restart the session. */
+  setAnalytics(consent: AnalyticsConsent): Promise<AnalyticsState>
+  /** Note that a tab was opened, for feature_first_used. Sent once per feature, only when analytics is on. */
+  analyticsFeature(feature: Feature): Promise<void>
   /** Saves and applies the network exit at once, without restarting the session. */
   setUpstream(upstream: Upstream): Promise<UpstreamSetResult>
   upstreamState(): Promise<UpstreamState>
@@ -187,6 +204,20 @@ export interface Api {
   startRecording(): Promise<RecordingState>
   /** Stop, then ask where to save the video. Null when the save dialog is cancelled (the video is dropped). */
   stopRecording(): Promise<{ path: string } | null>
+  /** Auto-update: the running version and whether a newer one is found, downloading or ready. */
+  updateState(): Promise<UpdateState>
+  /** Look for a new version now. */
+  checkForUpdates(): Promise<UpdateState>
+  /**
+   * Restart into the downloaded update. Refused while a capture would be cut short: `force`
+   * confirms stopping a running capture, `whenFree` restarts by itself once a recording, setup
+   * or install is over.
+   */
+  installUpdate(options?: InstallOptions): Promise<InstallResult>
+  /** Drop a pending `whenFree` restart. */
+  cancelUpdateInstall(): Promise<void>
+  /** Open the new version's release page in the browser. */
+  openReleaseNotes(): Promise<void>
   on(channel: 'progress', cb: (p: Progress) => void): () => void
   on(channel: 'setup-log', cb: (line: string) => void): () => void
   on(channel: 'exchanges', cb: (batch: ExchangeSummary[]) => void): () => void
@@ -203,6 +234,7 @@ export interface Api {
   on(channel: 'hooks-state', cb: (snapshot: HooksSnapshot) => void): () => void
   on(channel: 'app-refusal', cb: (refusal: Refusal) => void): () => void
   on(channel: 'code-progress', cb: (progress: CodeProgress) => void): () => void
+  on(channel: 'update-state', cb: (state: UpdateState) => void): () => void
 }
 
 declare global {

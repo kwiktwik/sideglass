@@ -104,17 +104,40 @@ left; the phone is on the right, and you click and drag on it to use it.
 
 ## Run it
 
-Needs Node 22+, [pnpm](https://pnpm.io) 11, and the Android SDK (Android Studio, or the
-command-line tools), with hardware virtualisation on. Apple Silicon and x86_64 both work.
-Java is only needed for **Clone app**.
+### Prerequisites
+
+| Need | Why |
+|---|---|
+| [Node.js](https://nodejs.org) **24.15 or newer** (the version CI uses is 24) | Electron 45 and Vite 8 need 22.12+, and mockttp's `tls-impersonate` declares 24.15+. The Frida hook host also runs under this system Node |
+| [pnpm](https://pnpm.io) **11** (`corepack enable && corepack prepare pnpm@11 --activate`, or `npm i -g pnpm@11`) | `pnpm-workspace.yaml` approves the Electron, Frida and esbuild install scripts; older pnpm versions skip them |
+| Git | To clone |
+| macOS (Apple Silicon or Intel), Linux x86_64 with KVM, or Windows (untested) with hardware virtualisation on | Only for the **virtual phone**. A USB phone works anywhere adb does |
+| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. A `java` on `PATH` alone is not picked up |
+
+The Android SDK does not need to be installed beforehand. Setup uses `ANDROID_HOME` or Android
+Studio's SDK if it finds one; otherwise it downloads Google's command-line tools into
+`~/.sideglass/android-sdk` (Google's SDK licence applies) and installs what it needs.
+
+### Quick start
 
 ```bash
+git clone https://github.com/kwiktwik/sideglass.git
+cd sideglass
 pnpm install       # also runs the Electron and Frida install steps (see pnpm-workspace.yaml)
-pnpm dev           # development, with hot reload
+pnpm dev           # opens the app with hot reload
+```
+
+The window opens on **Choose your phone**. Pick one and press **Continue** to reach the setup
+screen, which lists each step (SDK, certificate, proxy, phone, boot, root, trust) as it runs.
+If `pnpm dev` says Electron failed to install, run `node node_modules/electron/install.js` once.
+
+### Other commands
+
+```bash
 pnpm test
 pnpm typecheck
 pnpm smoke         # headless check: boot, trust, open a page, expect it captured
-pnpm build && pnpm pack   # unsigned installers in release/
+pnpm build && pnpm run pack   # unsigned installers in release/ (pnpm 11's bare `pnpm pack` makes a tarball instead)
 ```
 
 The first run downloads the `system-images;android-35;google_apis_playstore;<abi>` image
@@ -145,8 +168,7 @@ Download and install the APK:
 
 <https://github.com/kwiktwik/sideglass/releases/download/android-v0.1.0/Sideglass-Audit.apk>
 
-Later builds are on the [releases page](https://github.com/kwiktwik/sideglass/releases). The
-repository is private, so the link works for people who have access to it.
+Later builds are on the [releases page](https://github.com/kwiktwik/sideglass/releases).
 
 To build it yourself:
 
@@ -289,14 +311,21 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
   `socks5` and `socks4` resolve it on this computer. A proxy URL is stored in the settings file,
   and one that contains a username or password is plain text — prefer SSH, or a URL without a password.
   The SSH path needs OpenSSH installed and on `PATH` (Windows has not been run).
-- The downloadable build (`electron-builder.yml`) is unsigned. macOS users run
-  `xattr -cr /Applications/Sideglass.app` after copying it out of the disk image. Windows
-  SmartScreen warns until the app is signed. Windows itself has not been run.
+- Releases are built by `.github/workflows/release.yml` on a `v*` tag: macOS (arm64 and x64) is
+  signed and notarised and Windows is signed when the repository's signing secrets are set;
+  without them the installers are unsigned (macOS then needs `xattr -cr /Applications/Sideglass.app`,
+  and Windows SmartScreen warns). The app updates itself from GitHub Releases and asks before
+  restarting. Windows setup has fixes but has not yet been run end to end on Windows 11.
 
 ## Roadmap
 
 1. Harden the hook agent: Flutter pinning, per-app script choices
-2. Code signing and a Windows run of the unsigned release
+2. A full Windows 11 run (`pnpm smoke`) and the first signed release
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in
+[SECURITY.md](SECURITY.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

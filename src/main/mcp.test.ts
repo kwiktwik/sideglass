@@ -1,20 +1,21 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import { test } from 'node:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { Controller } from './controller'
 import { History } from './history'
-import { createMcpServer, existingFiles, upstreamFromTool, type ArtifactStore } from './mcp'
+import { createMcpServer, existingFiles, upstreamFromTool, type ArtifactStore, type ToolCallListener } from './mcp'
+import { featuresForMcpTool } from './analytics'
 import { keepBytes, type Exchange } from './proxy'
 import { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
 import { Slot } from '../server/slot'
 
 /** A connected MCP client on a server whose controller and session are the given fakes. */
-async function connect(controller: Record<string, unknown>, artifacts?: Partial<ArtifactStore>) {
+async function connect(controller: Record<string, unknown>, artifacts?: Partial<ArtifactStore>, onToolCall?: ToolCallListener) {
   const store: ArtifactStore = {
     save: async (name, write) => {
       const path = join(mkdtempSync(join(tmpdir(), 'sg-art-')), name)
@@ -24,7 +25,7 @@ async function connect(controller: Record<string, unknown>, artifacts?: Partial<
     localFiles: (given) => given,
     ...artifacts,
   }
-  const server = createMcpServer(controller as unknown as Controller, store)
+  const server = createMcpServer(controller as unknown as Controller, store, onToolCall)
   const [a, b] = InMemoryTransport.createLinkedPair()
   const client = new Client({ name: 'test', version: '1' })
   await Promise.all([server.connect(a), client.connect(b)])
@@ -233,7 +234,9 @@ test('a .proto may import files next to it, nothing else, and the error shows no
   writeFileSync(join(dir, 'api.proto'), 'syntax = "proto3"; package shop; import "common.proto"; message Item { Money price = 1; }')
   assert.deepEqual(new ProtoSchema().loadFile(join(dir, 'api.proto')).sort(), ['shop.Item', 'shop.Money'])
 
-  for (const target of [join(outside, 'secret.txt'), `../${outside.split('/').pop()}/secret.txt`]) {
+  // Forward slashes: a .proto string treats \\ as an escape, so a Windows path must be written as C:/...
+  const absolute = join(outside, 'secret.txt').split(sep).join('/')
+  for (const target of [absolute, `../${basename(outside)}/secret.txt`]) {
     writeFileSync(join(dir, 'evil.proto'), `syntax = "proto3"; import "${target}"; message A {}`)
     assert.throws(
       () => new ProtoSchema().loadFile(join(dir, 'evil.proto')),
@@ -264,4 +267,29 @@ test('set_network_exit is an error when the saved exit does not come up', async 
   const result = await call('set_network_exit', { kind: 'ssh', target: 'pi@down-box' })
   assert.equal(result.isError, true)
   assert.match(result.text, /Saved, but the exit is error: Connection refused/)
+})
+
+test('every tool call is reported to the listener, and a throwing listener changes nothing', async () => {
+  const calls: [string, unknown][] = []
+  const controller = withSession({ setHooksEnabled: (on: boolean) => `hooks ${on}` })
+  const { call } = await connect(controller, undefined, (tool, args) => {
+    calls.push([tool, args])
+    throw new Error('listener broke')
+  })
+  const result = await call('set_hooks', { enabled: true })
+  assert.equal(result.isError, false)
+  assert.match(result.text, /hooks true/)
+  assert.deepEqual(calls, [['set_hooks', { enabled: true }]])
+})
+
+test('MCP tools count as mcp plus their matching feature', () => {
+  assert.deepEqual(featuresForMcpTool('status', {}), ['mcp'])
+  assert.deepEqual(featuresForMcpTool('export_har', undefined), ['mcp', 'har_export'])
+  assert.deepEqual(featuresForMcpTool('tap', { x: 1, y: 2 }), ['mcp', 'agent_control'])
+  assert.deepEqual(featuresForMcpTool('set_hooks', { enabled: false }), ['mcp'])
+  assert.deepEqual(featuresForMcpTool('set_hooks', { enabled: true }), ['mcp', 'hooks'])
+  assert.deepEqual(featuresForMcpTool('set_network_exit', { kind: 'off' }), ['mcp'])
+  assert.deepEqual(featuresForMcpTool('set_network_exit', { kind: 'ssh', target: 'me@box' }), ['mcp', 'network_exit'])
+  assert.deepEqual(featuresForMcpTool('launch_app', { package: 'com.example', unpin: true }), ['mcp', 'unpin'])
+  assert.deepEqual(featuresForMcpTool('install_app', { source: 'play', target: 'x' }), ['mcp', 'play_install'])
 })

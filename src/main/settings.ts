@@ -11,6 +11,7 @@ export function loadSettings(file: string): Settings {
       phone: parsed.phone === 'virtual' || parsed.phone === 'usb' ? parsed.phone : undefined,
       usbSerial: typeof parsed.usbSerial === 'string' && parsed.usbSerial ? parsed.usbSerial : undefined,
       upstream: readUpstream(parsed.upstream),
+      analytics: parsed.analytics === 'on' || parsed.analytics === 'off' ? parsed.analytics : undefined,
     }
   } catch {
     return {}
