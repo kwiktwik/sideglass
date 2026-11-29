@@ -63,6 +63,21 @@ export async function stripePortal(
   return { url: json.url }
 }
 
+/** The subscription ends at its period end instead of renewing. */
+export async function stripeCancelAtPeriodEnd(config: StripeConfig, input: { subscriptionId: string }, fetcher: typeof fetch = fetch): Promise<void> {
+  if (!config.secretKey) throw new CloudError(503, 'billing', 'Billing is not configured.')
+  const response = await fetcher(`https://api.stripe.com/v1/subscriptions/${encodeURIComponent(input.subscriptionId)}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${config.secretKey}`, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ cancel_at_period_end: 'true' }),
+  })
+  if (response.ok) return
+  const json = (await response.json().catch(() => ({}))) as { error?: { message?: string; code?: string } }
+  // Already gone on Stripe's side: nothing will renew.
+  if (response.status === 404 || json.error?.code === 'resource_missing') return
+  throw new CloudError(502, 'billing', json.error?.message ?? 'The billing provider did not cancel the subscription.')
+}
+
 /** Stripe-Signature: t=unix,v1=hex of `${t}.${body}`. */
 export async function parseStripeWebhook(body: string, header: string | null, secret: string, prices: Partial<Record<string, PlanId>> = {}): Promise<BillingNotice[]> {
   if (!header) throw new CloudError(401, 'signature', 'The billing signature did not match.')

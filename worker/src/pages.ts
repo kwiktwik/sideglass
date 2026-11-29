@@ -82,6 +82,7 @@ export function dashboardPage(input: {
   portalUrl: string
   billingEnabled?: boolean
   legalOutdated?: PolicyId[]
+  deletionDueAt?: number | null
 }): string {
   const bars = [
     bar('Watches', input.usage.watches, input.limits.watches),
@@ -96,14 +97,18 @@ export function dashboardPage(input: {
     ${input.billingEnabled === false ? '<p class="muted">Every feature is included for now.</p>' : ''}
     ${bars}
     <p><a href="/dashboard/watches"><b>Watches and alerts</b></a> — each watch, the response changes it found, and where alerts go.</p>
-    <p><a href="${escapeHtml(input.portalUrl)}">Manage plan</a> — change plan, cancel, invoices, and payment method open on the billing provider’s pages.</p>
+    ${input.deletionDueAt ? '' : `<p><a href="${escapeHtml(input.portalUrl)}">Manage plan</a> — change plan, cancel, invoices, and payment method open on the billing provider’s pages.</p>`}
     ${paused ? `<h2>Paused</h2><ul>${paused}</ul><p class="muted">Nothing was deleted. Choose which items stay active.</p>` : ''}
     <h2>API tokens</h2>
     <ul>${input.tokens.map((token) => `<li><code>${escapeHtml(token.prefix)}…</code> ${escapeHtml(token.name)} ${token.revokedAt ? '(revoked)' : `<form method="post" action="/dashboard/tokens/revoke"><input type="hidden" name="id" value="${escapeHtml(token.id)}"><button>Revoke</button></form>`}</li>`).join('') || '<li class="muted">None yet.</li>'}</ul>
-    <form method="post" action="/dashboard/tokens"><label>Name <input name="name" required></label><button>Create token</button></form>
+    ${input.deletionDueAt ? '<p class="muted">API tokens stay off until the deletion is cancelled.</p>' : '<form method="post" action="/dashboard/tokens"><label>Name <input name="name" required></label><button>Create token</button></form>'}
     <h2>Account</h2>
     <p><a href="/account/export">Export my data</a></p>
-    <form method="post" action="/account/delete"><button>Delete account</button></form>
+    ${
+      input.deletionDueAt
+        ? `<p>This account will be deleted by ${new Date(input.deletionDueAt).toISOString().slice(0, 10)}. Watches and alerts are paused until then.</p><form method="post" action="/account/delete/cancel"><button>Keep my account</button></form>`
+        : '<form method="post" action="/account/delete"><button>Delete account</button></form>'
+    }
     <form method="post" action="/logout"><button>Sign out</button></form>`,
   )
 }

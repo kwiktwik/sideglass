@@ -216,6 +216,7 @@ app.get('/dashboard', async (c) => {
     portalUrl: portal.url,
     billingEnabled: me.entitlements.billingEnabled,
     legalOutdated: me.legalOutdated,
+    deletionDueAt: me.deletionDueAt,
   }))
 })
 app.post('/dashboard/legal', async (c) => {
@@ -283,7 +284,17 @@ app.get('/account/export', async (c) => {
 })
 app.post('/account/delete', async (c) => {
   const result = await cloudOf(c).requestDeletion(await browser(c))
-  return html(page('Deletion scheduled', `<h1>Deletion scheduled</h1><p>Captures, watches, and reports are removed by ${new Date(result.dueAt).toISOString()}. We email you when that is done.</p>`))
+  const date = new Date(result.dueAt).toISOString().slice(0, 10)
+  return html(
+    page(
+      'Deletion scheduled',
+      `<h1>Deletion scheduled</h1><p>Captures, watches, and reports are removed by ${date}. We email you when that is done.</p><p>Until then watches and alerts are paused and API tokens no longer work.${result.subscriptionsEnding ? ' Your subscription will not renew.' : ''}</p><form method="post" action="/account/delete/cancel"><button>Keep my account</button></form>`,
+    ),
+  )
+})
+app.post('/account/delete/cancel', async (c) => {
+  await cloudOf(c).cancelDeletion(await browser(c))
+  return redirect('/dashboard')
 })
 
 // --- workspace API ---

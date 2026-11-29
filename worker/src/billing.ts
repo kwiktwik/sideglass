@@ -85,6 +85,8 @@ export interface BillingProvider {
   checkout(input: CheckoutInput): Promise<{ url: string }>
   portal(input: PortalInput): Promise<{ url: string }>
   parseWebhook(body: string, signature: string | null): Promise<BillingNotice[]>
+  /** Stops the subscription renewing; it ends at its period end. Used when the account is deleted. */
+  cancelAtPeriodEnd?(input: { subscriptionId: string }): Promise<void>
 }
 
 export interface SignedNotice {

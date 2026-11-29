@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { foldBilling, GRACE_MS, HmacBilling } from './billing'
+import { foldBilling, GRACE_MS, HmacBilling, type BillingProvider } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { diffListing, diffObfuscated, maskSecret } from './diff'
 import { handle } from './app'
@@ -14,7 +14,7 @@ import { deterministicDigest, CloudService, type CloudDeps, type Mail } from './
 import type { Watch } from './model'
 import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
-import { parseStripeWebhook } from './stripe'
+import { parseStripeWebhook, stripeCancelAtPeriodEnd } from './stripe'
 import { assertPublicHost, dohResolver, isPublicAddress, makePublicFetch, publicFetch, publicFetcher } from './net'
 import { githubProvider, googleProvider } from './oauth'
 import { CRONS, TICK_MS } from './tick'
@@ -1615,4 +1615,236 @@ test('a 429 after a redirect backs off the host that answered, not the saved one
   assert.ok(((await cloud.store.hosts.backoff('cdn.example.net'))?.until ?? 0) > clock.t)
   assert.equal(await cloud.store.hosts.backoff('api.example.com'), null)
   assert.ok((await watchRow(cloud, who.workspace.id, id)).nextRunAt > clock.t)
+})
+
+test('asking to delete ends the subscription at period end, pauses watches and alerts, revokes API tokens, and emails the date', async () => {
+  const { cloud, mailer, clock, billing } = setup(async () => new Response('{"n":1}', { status: 200, headers: { 'content-type': 'application/json' } }))
+  const cancelled: string[] = []
+  ;(billing as BillingProvider).cancelAtPeriodEnd = async ({ subscriptionId }) => void cancelled.push(subscriptionId)
+  const session = await signUp(cloud, mailer, 'leaving@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const bought = { id: 'evt_pro', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan: 'pro', customerId: 'cus_1', subscriptionId: 'sub_1', periodEnd: clock.t + 20 * 86_400_000 }
+  await cloud.ingestWebhook(JSON.stringify(bought), await billing.sign(JSON.stringify(bought)))
+  const api = await cloud.createToken(who, 'CI')
+  await cloud.addChannel(who, { kind: 'email', target: 'alerts@example.com' })
+  const watch = await cloud.createWatch(who, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/w', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+
+  await assert.rejects(async () => cloud.requestDeletion(await cloud.principalFromToken(api.token)), /from the dashboard/)
+  const { dueAt, subscriptionsEnding } = await cloud.requestDeletion(who)
+  assert.equal(dueAt, clock.t + 30 * 86_400_000)
+  assert.equal(subscriptionsEnding, 1)
+  assert.deepEqual(cancelled, ['sub_1'])
+  const notice = mailer.sent.at(-1)!
+  assert.equal(notice.to, 'leaving@example.com')
+  assert.match(notice.subject, /will be deleted/)
+  assert.match(notice.text, /2026-07-01/)
+  assert.match(notice.text, /will not renew/)
+  assert.match(notice.text, /https:\/\/cloud\.test\/dashboard/)
+
+  // API tokens stop at once; the session that asked can still cancel.
+  await assert.rejects(() => cloud.principalFromToken(api.token), /revoked/)
+  const still = await cloud.principalFromToken(session.token)
+  assert.equal(still.workspace.suspendReason, 'Account deletion requested; cancel the deletion to resume')
+  // Watches do not run and send no alerts.
+  const sentBefore = mailer.sent.length
+  await patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t })
+  assert.equal(await cloud.runDue(clock.t), 0)
+  assert.equal(rows(cloud, 'watch_runs').length, 0)
+  assert.equal(mailer.sent.length, sentBefore)
+  // Only the owner cancelling resumes it, not an admin.
+  await assert.rejects(() => cloud.unsuspend('admin-secret', who.workspace.id), /owner asked to delete/)
+  // Asking again keeps the date, sends nothing and does not call billing again.
+  const mailsBefore = mailer.sent.length
+  assert.equal((await cloud.requestDeletion(still)).dueAt, dueAt)
+  assert.deepEqual(cancelled, ['sub_1'])
+  assert.equal(mailer.sent.length, mailsBefore)
+  // No new tokens while the deletion is pending.
+  await assert.rejects(() => cloud.createToken(still, 'again'), /waiting to be deleted/)
+  // And no portal that could renew the subscription.
+  assert.equal((await cloud.portal(still)).url, 'https://cloud.test/dashboard')
+
+  await cloud.cancelDeletion(still)
+  const kept = await cloud.principalFromToken(session.token)
+  assert.equal(kept.user.deletion, null)
+  assert.equal(kept.workspace.suspendedAt, null)
+  await assert.rejects(() => cloud.principalFromToken(api.token), /revoked/)
+  await patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t })
+  assert.equal(await cloud.runDue(clock.t), 1)
+  assert.equal(rows(cloud, 'watch_runs').length, 1)
+})
+
+test('cancelling a deletion leaves an admin suspension in place', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'held@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  await cloud.suspend('admin-secret', who.workspace.id, 'abuse')
+  await cloud.requestDeletion(await cloud.principalFromToken(session.token))
+  await cloud.cancelDeletion(await cloud.principalFromToken(session.token))
+  const after = await cloud.principalFromToken(session.token)
+  assert.ok(after.workspace.suspendedAt)
+  assert.equal(after.workspace.suspendReason, 'abuse')
+})
+
+test('a billing provider that refuses the cancellation leaves the account as it was', async () => {
+  const { cloud, mailer, clock, billing } = setup()
+  ;(billing as BillingProvider).cancelAtPeriodEnd = async () => {
+    throw new Error('stripe down')
+  }
+  const session = await signUp(cloud, mailer, 'retry@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const bought = { id: 'evt_pro', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan: 'pro', customerId: 'cus_2', subscriptionId: 'sub_2' }
+  await cloud.ingestWebhook(JSON.stringify(bought), await billing.sign(JSON.stringify(bought)))
+  const api = await cloud.createToken(who, 'CI')
+  await assert.rejects(() => cloud.requestDeletion(who), /not scheduled for deletion/)
+  const after = await cloud.principalFromToken(session.token)
+  assert.equal(after.user.deletion, null)
+  assert.equal(after.workspace.suspendedAt, null)
+  assert.ok(await cloud.principalFromToken(api.token))
+})
+
+test('a held alert is not sent once the account is waiting to be deleted', async () => {
+  const { cloud, mailer, clock } = setup()
+  const session = await signUp(cloud, mailer, 'quiet@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const channel = await cloud.addChannel(who, { kind: 'email', target: 'quiet-alerts@example.com' })
+  await cloud.store.held.add({ id: 'hold_1', workspaceId: who.workspace.id, channelId: channel.id, watchId: null, at: clock.t, notBefore: clock.t, text: 'held' })
+  await cloud.requestDeletion(who)
+  await cloud.tick(clock.t + 1)
+  assert.ok(!mailer.sent.some((mail) => mail.to === 'quiet-alerts@example.com'))
+  // Still held: it goes out once the deletion is cancelled.
+  await cloud.cancelDeletion(await cloud.principalFromToken(session.token))
+  await cloud.tick(clock.t + 120_000)
+  assert.equal(mailer.sent.filter((mail) => mail.to === 'quiet-alerts@example.com' && mail.text === 'held').length, 1)
+})
+
+test('the export covers every workspace the account owns, with alert channels and rules, and no token secrets', async () => {
+  const { cloud, mailer } = setup(async () => new Response(listing('1'), { status: 200 }))
+  const session = await signUp(cloud, mailer, 'all@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  await cloud.addApp(who, 'com.first.app')
+  const api = await cloud.createToken(who, 'CI')
+  await cloud.addChannel(who, { kind: 'email', target: 'first@example.com' })
+  const watch = await cloud.createWatch(who, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/w', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await cloud.putRule(who, { subject: 'watch', subjectId: watch.id, changeTypes: [] })
+  await cloud.store.workspaces.put({ ...who.workspace, id: 'ws_second', name: 'Second' })
+  await cloud.store.apps.put({ ...(await cloud.store.apps.list(who.workspace.id))[0], id: 'app_second', workspaceId: 'ws_second', packageName: 'com.second.app' })
+  // Someone else's workspace stays out.
+  const other = await cloud.principalFromToken((await signUp(cloud, mailer, 'other@example.com')).token)
+  await cloud.addApp(other, 'com.other.app')
+
+  const data = (await cloud.exportAccount(who)) as { user: { email: string }; workspaces: { id: string; apps: { packageName: string }[]; alertChannels: unknown[]; alertRules: unknown[]; watches: unknown[]; apiTokens: { prefix: string }[] }[] }
+  assert.equal(data.user.email, 'all@example.com')
+  assert.deepEqual(data.workspaces.map((workspace) => workspace.id).sort(), [who.workspace.id, 'ws_second'].sort())
+  const first = data.workspaces.find((workspace) => workspace.id === who.workspace.id)!
+  assert.equal(first.alertChannels.length, 1)
+  assert.equal(first.alertRules.length, 1)
+  assert.equal(first.watches.length, 1)
+  assert.equal(first.apiTokens.length, 1)
+  assert.deepEqual(data.workspaces.find((workspace) => workspace.id === 'ws_second')!.apps.map((app) => app.packageName), ['com.second.app'])
+  const text = JSON.stringify(data)
+  assert.ok(!text.includes('com.other.app'))
+  assert.ok(!text.includes(api.token))
+  assert.ok(!text.includes('"hash"'))
+})
+
+test('Stripe: deletion sets cancel_at_period_end, and a subscription Stripe no longer has is fine', async () => {
+  const seen: { url: string; body: string }[] = []
+  const config = { secretKey: 'sk_test', webhookSecret: 'whsec', prices: {}, origin: 'https://cloud.test' }
+  await stripeCancelAtPeriodEnd(config, { subscriptionId: 'sub_9' }, async (input, init) => {
+    seen.push({ url: String(input), body: String(init?.body) })
+    return new Response('{"id":"sub_9"}', { status: 200 })
+  })
+  assert.deepEqual(seen, [{ url: 'https://api.stripe.com/v1/subscriptions/sub_9', body: 'cancel_at_period_end=true' }])
+  await stripeCancelAtPeriodEnd(config, { subscriptionId: 'sub_gone' }, async () => new Response('{"error":{"code":"resource_missing","message":"No such subscription"}}', { status: 404 }))
+  await assert.rejects(() => stripeCancelAtPeriodEnd(config, { subscriptionId: 'sub_x' }, async () => new Response('{"error":{"message":"card_declined"}}', { status: 402 })), /card_declined/)
+})
+
+test('the dashboard schedules a deletion, shows it, and Keep my account cancels it', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'web@example.com')
+  const cookie = `sg_session=${session.token}`
+  const call = (path: string, init: RequestInit = {}) => handle(new Request(new URL(path, 'https://cloud.test'), init), cloud)
+  const scheduled = await call('/account/delete', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
+  assert.equal(scheduled.status, 200)
+  assert.match(await scheduled.text(), /Keep my account/)
+  const pendingPage = await (await call('/dashboard', { headers: { cookie } })).text()
+  assert.match(pendingPage, /will be deleted by 2026-07-01/)
+  assert.ok(!pendingPage.includes('Create token'))
+  assert.ok(!pendingPage.includes('Manage plan'))
+  const kept = await call('/account/delete/cancel', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
+  assert.equal(kept.status, 303)
+  assert.equal((await cloud.principalFromToken(session.token)).user.deletion, null)
+  assert.match(await (await call('/dashboard', { headers: { cookie } })).text(), /Delete account/)
+})
+
+test('a deletion request that stopped part way is finished by asking again, with the same date and no second email', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'partial@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const api = await cloud.createToken(who, 'CI')
+  const tokenRow = (await cloud.store.tokens.list(who.workspace.id))[0]
+  const { dueAt } = await cloud.requestDeletion(who)
+  // As if the writes after the deletion date failed: token live, workspace running.
+  await cloud.store.tokens.put({ ...tokenRow, revokedAt: null })
+  const paused = (await cloud.store.workspaces.byId(who.workspace.id))!
+  await cloud.store.workspaces.put({ ...paused, suspendedAt: null, suspendReason: null, phonesStoppedAt: null })
+  assert.ok(await cloud.principalFromToken(api.token))
+  const mails = mailer.sent.length
+
+  const again = await cloud.requestDeletion(await cloud.principalFromToken(session.token))
+  assert.equal(again.dueAt, dueAt)
+  assert.equal(mailer.sent.length, mails)
+  await assert.rejects(() => cloud.principalFromToken(api.token), /revoked/)
+  assert.equal((await cloud.store.workspaces.byId(who.workspace.id))!.suspendReason, 'Account deletion requested; cancel the deletion to resume')
+})
+
+test('deletion ends a subscription folded back to Free after grace, and the purge ends a renewed one again first', async () => {
+  const { cloud, mailer, clock, billing } = setup()
+  const ended: string[] = []
+  let refuse = false
+  ;(billing as BillingProvider).cancelAtPeriodEnd = async ({ subscriptionId }) => {
+    if (refuse) throw new Error('stripe down')
+    ended.push(subscriptionId)
+  }
+  const session = await signUp(cloud, mailer, 'grace@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const notify = async (notice: Record<string, unknown>) => cloud.ingestWebhook(JSON.stringify(notice), await billing.sign(JSON.stringify(notice)))
+  await notify({ id: 'evt_buy', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan: 'pro', customerId: 'cus_g', subscriptionId: 'sub_g' })
+  await notify({ id: 'evt_fail', occurredAt: clock.t + 1, type: 'payment.failed', workspaceId: who.workspace.id, subscriptionId: 'sub_g' })
+  clock.t += GRACE_MS + 1
+  assert.equal((await cloud.entitlements(await cloud.principalFromToken(session.token))).plan, 'free')
+
+  const { dueAt, subscriptionsEnding } = await cloud.requestDeletion(await cloud.principalFromToken(session.token))
+  assert.equal(subscriptionsEnding, 1)
+  assert.deepEqual(ended, ['sub_g'])
+
+  // The person renewed it somewhere: the purge sets it to end again before erasing anything.
+  clock.t = dueAt
+  refuse = true
+  await assert.rejects(() => cloud.purgeUser(who.user.id), /stripe down/)
+  assert.ok(await cloud.store.workspaces.byId(who.workspace.id))
+  refuse = false
+  assert.equal(await cloud.purgeUser(who.user.id), true)
+  assert.deepEqual(ended, ['sub_g', 'sub_g'])
+  assert.equal(await cloud.store.workspaces.byId(who.workspace.id), null)
+})
+
+test('an admin cannot lift a suspension while the owner is waiting to be deleted, in either order', async () => {
+  const { cloud, mailer } = setup()
+  // Suspended first, then deletion.
+  const first = await signUp(cloud, mailer, 'first@example.com')
+  const a = await cloud.principalFromToken(first.token)
+  await cloud.suspend('admin-secret', a.workspace.id, 'abuse')
+  await cloud.requestDeletion(await cloud.principalFromToken(first.token))
+  await assert.rejects(() => cloud.unsuspend('admin-secret', a.workspace.id), /owner asked to delete/)
+  // Deletion first, then an admin suspension over it.
+  const second = await signUp(cloud, mailer, 'second@example.com')
+  const b = await cloud.principalFromToken(second.token)
+  await cloud.requestDeletion(b)
+  await cloud.suspend('admin-secret', b.workspace.id, 'abuse')
+  await assert.rejects(() => cloud.unsuspend('admin-secret', b.workspace.id), /owner asked to delete/)
+  assert.ok((await cloud.store.workspaces.byId(b.workspace.id))!.suspendedAt)
+  // Once the deletion is cancelled, the admin decides.
+  await cloud.cancelDeletion(await cloud.principalFromToken(second.token))
+  assert.deepEqual(await cloud.unsuspend('admin-secret', b.workspace.id), { suspended: false })
 })
