@@ -195,7 +195,7 @@ ipcMain.handle('analytics:feature', (_, feature: unknown) => {
 })
 
 // Sideglass Cloud sign-in (desktop only). No cloud URL in the build or SIDEGLASS_CLOUD_URL: no sign-in.
-// Nothing local waits for it or asks for it.
+// Nothing local waits for it or asks for it. It reads nothing until start(), after ready.
 const account = new Account({
   origin: cloudOrigin(process.env.SIDEGLASS_CLOUD_URL || (typeof __SIDEGLASS_CLOUD_URL__ === 'string' ? __SIDEGLASS_CLOUD_URL__ : '')),
   file: join(app.getPath('userData'), 'account.json'),
@@ -230,9 +230,10 @@ app.whenReady().then(() => {
   appendLog(logFile, `Sideglass ${new Date().toISOString()}`)
   controller.init()
   analytics.track({ event: 'app_opened' })
+  // Reads account.json now that safeStorage can decrypt it, before the window can ask.
+  void account.start()
   createWindow()
   updater.start()
-  void account.start()
   // MCP for agents (Claude Code, Cursor...), on this computer only. SIDEGLASS_MCP=0 turns it off.
   if (process.env.SIDEGLASS_MCP !== '0') {
     startMcpHttp(controller, {

@@ -81,7 +81,8 @@ adds 5 s to its interval). Ends with `access_denied` or `expired_token`, or:
 ### `POST /v1/oauth/revoke`
 
 Request: `token`, `token_type_hint=access_token`, `client_id`. Answers `200` whether or not the
-token was known (RFC 7009 §2.2). Sideglass retries later only on a network failure, `429` or `5xx`.
+token was known (RFC 7009 §2.2). On a network failure or any answer other than `2xx`, Sideglass keeps
+the token (encrypted) and tries again the next time it opens.
 
 ### `GET /v1/entitlements`
 

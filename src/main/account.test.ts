@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -319,9 +319,12 @@ test('storage: plain text when the keychain is unavailable, and junk loads as si
     const file = join(dir, 'account.json')
     saveAccount(file, plain, { token: 't', user: { email: 'a@b' }, workspace: { id: 'w', name: 'W' } })
     assert.deepEqual(loadAccount(file, plain), { session: { token: 't', user: { email: 'a@b' }, workspace: { id: 'w', name: 'W' } }, revoke: [] })
-    const broken: TokenCipher = { ...rot, decrypt: () => assert.fail('other computer') }
+    // Not JSON: signed out. Cannot decrypt (yet): throws, so the caller does not take it for signed out.
+    writeFileSync(file, 'not json')
+    assert.deepEqual(loadAccount(file, rot), { session: null, revoke: [] })
+    const broken: TokenCipher = { ...rot, decrypt: () => assert.fail('not ready') }
     saveAccount(file, rot, { token: 't', user: { email: 'a@b' } })
-    assert.deepEqual(loadAccount(file, broken), { session: null, revoke: [] })
+    assert.throws(() => loadAccount(file, broken), /not ready/)
     saveAccount(file, rot, null)
     assert.equal(existsSync(file), false)
   } finally {
@@ -485,6 +488,143 @@ test('Manage plan opens the page the cloud named, or its billing page before any
     saveAccount(t.file, rot, { ...signedIn, entitlements: proPlan, checkedAt: 1 })
     await t.make().manage()
     assert.deepEqual(t.opened, [`${ORIGIN}/billing`, `${ORIGIN}/billing/ws_1`])
+  } finally {
+    t.cleanup()
+  }
+})
+
+/** Like safeStorage: decrypt throws until the app is ready. */
+function notReadyUntil(): { cipher: TokenCipher; ready(): void } {
+  let ready = false
+  return {
+    cipher: {
+      available: () => ready,
+      encrypt: (t) => rot.encrypt(t),
+      decrypt: (t) => {
+        if (!ready) throw new Error('safeStorage cannot be used before app is ready')
+        return rot.decrypt(t)
+      },
+    },
+    ready: () => void (ready = true),
+  }
+}
+
+test('a restart reads the saved sign-in after the app is ready, and still revokes the old tokens', async () => {
+  const { fetcher, calls } = cloud(() => json(200, {}))
+  const keychain = notReadyUntil()
+  const t = setup(fetcher, keychain.cipher)
+  try {
+    keychain.ready()
+    saveAccount(t.file, keychain.cipher, { token: 'sgt_live', user: { email: 'a@example.com' } }, ['sgt_old'])
+    const before = readFileSync(t.file, 'utf8')
+    // Next launch: the account is made at import time, before ready.
+    const keychain2 = notReadyUntil()
+    const restarted = new Account({ origin: ORIGIN, file: t.file, cipher: keychain2.cipher, openExternal: () => undefined, deviceName: 'x', send: () => undefined, log: () => undefined, fetch: fetcher })
+    // Read before ready: looks signed out, but nothing is written and nothing is lost.
+    assert.equal(restarted.token, null)
+    assert.equal(readFileSync(t.file, 'utf8'), before)
+    keychain2.ready()
+    await restarted.start()
+    assert.equal(restarted.token, 'sgt_live')
+    const state = restarted.state()
+    assert.ok(state.available && state.status === 'signed-in')
+    assert.deepEqual(calls.filter((c) => c.path === PATHS.revoke).map((c) => c.form.get('token')), ['sgt_old'])
+    assert.deepEqual(loadAccount(t.file, keychain2.cipher), { session: { token: 'sgt_live', user: { email: 'a@example.com' } }, revoke: [] })
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('cancel while the browser is opening ends the sign-in without an error or a poll', async () => {
+  const { fetcher, calls } = cloud((path) => (path === PATHS.code ? json(200, codeBody()) : json(200, tokenBody)))
+  let opened: () => void = () => undefined
+  const dir = mkdtempSync(join(tmpdir(), 'account-'))
+  const logs: string[] = []
+  try {
+    const account = new Account({
+      origin: ORIGIN,
+      file: join(dir, 'account.json'),
+      cipher: rot,
+      openExternal: () => new Promise<void>((r) => (opened = r)),
+      deviceName: 'x',
+      send: () => undefined,
+      log: (line) => void logs.push(line),
+      fetch: fetcher,
+      now: () => 0,
+      sleep: async () => undefined,
+    })
+    const signingIn = account.signIn()
+    await new Promise((r) => setTimeout(r, 5))
+    account.cancel()
+    opened()
+    await signingIn
+    await new Promise((r) => setTimeout(r, 5))
+    assert.equal(calls.filter((c) => c.path === PATHS.token).length, 0)
+    assert.equal(account.token, null)
+    assert.deepEqual(logs, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a token that arrives after cancel and cannot be revoked is kept to revoke on the next launch', async () => {
+  let release: () => void = () => undefined
+  let revokeOk = false
+  const { fetcher, calls } = cloud(async (path) => {
+    if (path === PATHS.code) return json(200, codeBody())
+    if (path === PATHS.token) {
+      await new Promise<void>((r) => (release = r))
+      return json(200, tokenBody)
+    }
+    return revokeOk ? json(200, {}) : json(503, {})
+  })
+  const t = setup(fetcher)
+  try {
+    await t.account.signIn()
+    await new Promise((r) => setTimeout(r, 5))
+    t.account.cancel()
+    release()
+    await new Promise((r) => setTimeout(r, 5))
+    assert.equal(t.account.token, null)
+    assert.ok(!readFileSync(t.file, 'utf8').includes('sgt_secret'))
+    assert.deepEqual(loadAccount(t.file, rot), { session: null, revoke: ['sgt_secret'] })
+    revokeOk = true
+    const next = t.make()
+    await next.start()
+    assert.equal(calls.filter((c) => c.path === PATHS.revoke).length, 2)
+    assert.equal(existsSync(t.file), false)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('a revoke answered with anything but 2xx keeps the token to try again', async () => {
+  const { fetcher } = cloud(() => json(404, {}))
+  const t = setup(fetcher)
+  try {
+    saveAccount(t.file, rot, { token: 'sgt_secret', user: { email: 'a@example.com' } })
+    const state = await t.make().signOut()
+    assert.ok(state.available && state.status === 'signed-out')
+    assert.match(state.error ?? '', /try again/)
+    assert.deepEqual(loadAccount(t.file, rot), { session: null, revoke: ['sgt_secret'] })
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('a server refusal that happens to read "Could not reach" still ends the wait', async () => {
+  const { fetcher, calls } = cloud((path) =>
+    path === PATHS.code ? json(200, codeBody()) : json(400, { error: 'invalid_grant', error_description: 'Could not reach a decision' }),
+  )
+  const t = setup(fetcher)
+  try {
+    const done = t.settled()
+    await t.account.signIn()
+    await done
+    const state = t.account.state()
+    assert.ok(state.available && state.status === 'signed-out')
+    assert.equal(state.error, 'Could not reach a decision')
+    assert.equal(calls.filter((c) => c.path === PATHS.token).length, 1)
   } finally {
     t.cleanup()
   }

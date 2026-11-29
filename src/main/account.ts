@@ -151,20 +151,26 @@ export function cloudOrigin(input: string | undefined): string | null {
 // ---------------------------------------------------------------------------------------------
 // Storage
 
+/**
+ * Reads account.json. A file that is not valid JSON loads as signed out. Throws when the keychain
+ * cannot decrypt it, which happens before Electron is ready: the caller tries again later rather
+ * than taking the user for signed out.
+ */
 export function loadAccount(file: string, cipher: TokenCipher): { session: Session | null; revoke: string[] } {
   if (!existsSync(file)) return { session: null, revoke: [] }
+  let stored: StoredAccount
   try {
-    const stored = JSON.parse(readFileSync(file, 'utf8')) as StoredAccount
-    const open = (value: unknown) => (typeof value === 'string' && value ? (stored.encrypted ? cipher.decrypt(value) : value) : null)
-    const token = open(stored.token)
-    const user = stored.user && typeof stored.user.email === 'string' ? stored.user : null
-    const revoke = Array.isArray(stored.revoke) ? stored.revoke.map(open).filter((t): t is string => Boolean(t)) : []
-    const plan = stored.entitlements && typeof stored.checkedAt === 'number' ? { entitlements: stored.entitlements, checkedAt: stored.checkedAt } : {}
-    return { session: token && user ? { token, user, ...(stored.workspace ? { workspace: stored.workspace } : {}), ...plan } : null, revoke }
+    stored = JSON.parse(readFileSync(file, 'utf8')) as StoredAccount
+    if (!stored || typeof stored !== 'object') return { session: null, revoke: [] }
   } catch {
-    // Unreadable (or encrypted on another computer): as good as signed out.
     return { session: null, revoke: [] }
   }
+  const open = (value: unknown) => (typeof value === 'string' && value ? (stored.encrypted ? cipher.decrypt(value) : value) : null)
+  const token = open(stored.token)
+  const user = stored.user && typeof stored.user.email === 'string' ? stored.user : null
+  const revoke = Array.isArray(stored.revoke) ? stored.revoke.map(open).filter((t): t is string => Boolean(t)) : []
+  const plan = stored.entitlements && typeof stored.checkedAt === 'number' ? { entitlements: stored.entitlements, checkedAt: stored.checkedAt } : {}
+  return { session: token && user ? { token, user, ...(stored.workspace ? { workspace: stored.workspace } : {}), ...plan } : null, revoke }
 }
 
 /** Saves the session and tokens still to revoke, or deletes the file when there is neither. */
@@ -194,6 +200,9 @@ export function saveAccount(file: string, cipher: TokenCipher, session: Session 
 // ---------------------------------------------------------------------------------------------
 // Wire
 
+/** The request never got an answer (offline, DNS, timeout). Not a refusal: worth trying again. */
+export class Unreachable extends Error {}
+
 async function post(fetcher: Fetch, url: string, form: Record<string, string>): Promise<{ status: number; data: Record<string, unknown> }> {
   let response: Response
   try {
@@ -206,7 +215,7 @@ async function post(fetcher: Fetch, url: string, form: Record<string, string>): 
       signal: AbortSignal.timeout(30_000),
     })
   } catch (error) {
-    throw new Error(`Could not reach Sideglass Cloud: ${(error as Error).message}`)
+    throw new Unreachable(`Could not reach Sideglass Cloud: ${(error as Error).message}`)
   }
   const text = await response.text()
   let data: Record<string, unknown> = {}
@@ -280,10 +289,13 @@ export async function pollToken(origin: string, deviceCode: string, fetcher: Fet
   }
 }
 
-/** RFC 7009. An unknown or already revoked token answers 200 too, so only reaching the server matters. */
+/**
+ * RFC 7009. An unknown or already revoked token answers 200 too, so anything but 2xx means the
+ * token may still work, and the caller keeps it to try again.
+ */
 export async function revokeToken(origin: string, token: string, fetcher: Fetch = fetch): Promise<void> {
   const { status } = await post(fetcher, `${origin}${PATHS.revoke}`, { token, token_type_hint: 'access_token', client_id: CLIENT_ID })
-  if (status >= 500 || status === 429) throw new Error(`Sideglass Cloud answered ${status}`)
+  if (status < 200 || status >= 300) throw new Error(`Sideglass Cloud answered ${status}`)
 }
 
 /** The cloud no longer accepts the token (revoked on the web, say): the sign-in is over. */
@@ -345,7 +357,7 @@ export async function fetchEntitlements(
       signal: AbortSignal.timeout(15_000),
     })
   } catch (error) {
-    throw new Error(`Could not reach Sideglass Cloud: ${(error as Error).message}`)
+    throw new Unreachable(`Could not reach Sideglass Cloud: ${(error as Error).message}`)
   }
   if (response.status === 401) throw new SignedOutError('Sideglass Cloud ended this sign-in. Sign in again to see your plan.')
   if (response.status !== 200) throw new Error(`Sideglass Cloud answered ${response.status}`)
@@ -389,6 +401,8 @@ interface Waiting {
 export class Account {
   private session: Session | null = null
   private pendingRevoke: string[] = []
+  /** account.json is read on first use after the app is ready: safeStorage cannot decrypt before. */
+  private loaded = false
   private waiting: Waiting | null = null
   private generation = 0
   private error: string | undefined
@@ -403,11 +417,6 @@ export class Account {
     this.fetcher = deps.fetch ?? fetch
     this.now = deps.now ?? Date.now
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
-    if (deps.origin) {
-      const loaded = loadAccount(deps.file, deps.cipher)
-      this.session = loaded.session
-      this.pendingRevoke = loaded.revoke
-    }
     this.handlers = {
       'account:state': () => this.state(),
       'account:sign-in': () => this.signIn(),
@@ -421,36 +430,68 @@ export class Account {
 
   /** The bearer token for cloud calls. Null when signed out. Never sent to the window. */
   get token(): string | null {
+    this.load()
     return this.session?.token ?? null
   }
 
-  /** Retries revokes left over from an offline sign-out. Quiet: the user already signed out. */
+  /**
+   * Reads account.json once it can be decrypted. Until then (before Electron is ready) the
+   * account looks signed out but nothing is written, so the file and its revoke list survive.
+   */
+  private load(): void {
+    if (this.loaded || !this.deps.origin) return
+    try {
+      const stored = loadAccount(this.deps.file, this.deps.cipher)
+      this.session = stored.session
+      this.pendingRevoke = stored.revoke
+      this.loaded = true
+    } catch (error) {
+      this.deps.log(`Account: could not read the saved sign-in yet: ${(error as Error).message}`)
+    }
+  }
+
+  private save(): void {
+    saveAccount(this.deps.file, this.deps.cipher, this.session, this.pendingRevoke)
+  }
+
+  /**
+   * Call after the app is ready: loads the saved sign-in and retries revokes left over from an
+   * offline sign-out. Quiet: the user already signed out.
+   */
   async start(): Promise<void> {
+    this.load()
     if (this.deps.origin && this.session) void this.refresh(true)
-    if (!this.deps.origin || !this.pendingRevoke.length) return
-    const left = await this.revokeAll(this.deps.origin, this.pendingRevoke)
+    if (!this.deps.origin || !this.loaded || !this.pendingRevoke.length) return
+    const left = await this.revoke(this.deps.origin, [...this.pendingRevoke])
     if (left.length) this.deps.log(`Account: could not revoke ${left.length} earlier token(s) yet`)
     else this.deps.log('Account: revoked the token from an earlier sign-out')
   }
 
-  /** Revokes each token; returns the ones the server could not be reached for, and saves that list. */
-  private async revokeAll(origin: string, tokens: readonly string[]): Promise<string[]> {
+  /**
+   * Revokes each token. Every token is on disk (encrypted) in the revoke list before its request
+   * goes out and leaves the list only when the server confirms, so a failure or a crash is retried
+   * on the next launch. Returns the tokens still to revoke.
+   */
+  private async revoke(origin: string, tokens: readonly string[]): Promise<string[]> {
+    for (const token of tokens) if (!this.pendingRevoke.includes(token)) this.pendingRevoke.push(token)
+    this.save()
     const left: string[] = []
     for (const token of tokens) {
       try {
         await revokeToken(origin, token, this.fetcher)
+        this.pendingRevoke = this.pendingRevoke.filter((t) => t !== token)
       } catch {
         left.push(token)
       }
     }
-    this.pendingRevoke = left
-    saveAccount(this.deps.file, this.deps.cipher, this.session, left)
+    this.save()
     return left
   }
 
   state(): AccountState {
     const origin = this.deps.origin
     if (!origin) return { available: false }
+    this.load()
     const status = this.session ? 'signed-in' : this.waiting ? 'waiting' : 'signed-out'
     return {
       available: true,
@@ -488,6 +529,7 @@ export class Account {
    */
   async signIn(): Promise<AccountState> {
     const origin = this.requireOrigin()
+    this.load()
     if (this.session) return this.state()
     if (this.waiting) {
       await this.reopen()
@@ -503,10 +545,13 @@ export class Account {
       return this.changed()
     }
     if (generation !== this.generation) return this.state()
-    this.waiting = { code, generation }
+    const waiting: Waiting = { code, generation }
+    this.waiting = waiting
     const state = this.changed()
-    await this.open(code)
-    void this.poll(origin, this.waiting)
+    // Cancel can land while the browser opens (xdg-open can take a while): the poll then sees it
+    // is no longer current and ends at once.
+    if (generation === this.generation) await this.open(code)
+    this.poll(origin, waiting).catch((error: Error) => this.deps.log(`Account: sign-in wait failed: ${error.message}`))
     return state
   }
 
@@ -540,15 +585,15 @@ export class Account {
       try {
         result = await pollToken(origin, waiting.code.deviceCode, this.fetcher)
       } catch (error) {
-        const message = (error as Error).message
         // A dropped connection is not an answer: keep waiting until the code expires.
-        if (message.startsWith('Could not reach')) continue
-        this.finish(waiting, null, message)
+        if (error instanceof Unreachable) continue
+        this.finish(waiting, null, (error as Error).message)
         return
       }
       if (!current()) {
         // Cancelled while the request was out, and it came back with a token: do not keep it.
-        if (result.kind === 'done') void revokeToken(origin, result.session.token, this.fetcher).catch(() => undefined)
+        // Through the revoke list, so a failed revoke is retried on the next launch.
+        if (result.kind === 'done') await this.revoke(origin, [result.session.token])
         return
       }
       if (result.kind === 'slow-down') interval = Math.min(interval + SLOW_DOWN_S, 60)
@@ -565,7 +610,8 @@ export class Account {
     this.error = error
     if (session) {
       this.session = session
-      saveAccount(this.deps.file, this.deps.cipher, session, this.pendingRevoke)
+      this.loaded = true
+      this.save()
       this.deps.log(`Account: signed in${session.workspace ? ` to workspace ${session.workspace.id}` : ''}`)
     }
     this.changed()
@@ -578,6 +624,7 @@ export class Account {
    * ended this sign-in, so Sideglass forgets the token (there is nothing left to revoke).
    */
   refresh(force = false): Promise<AccountState> {
+    this.load()
     const origin = this.deps.origin
     const session = this.session
     if (!origin || !session) return Promise.resolve(this.state())
@@ -593,13 +640,13 @@ export class Account {
         const { entitlements, workspace } = await fetchEntitlements(origin, session.token, this.fetcher)
         if (this.session !== session) return this.state()
         this.session = { ...session, ...(workspace ? { workspace } : {}), entitlements, checkedAt: this.now() }
-        saveAccount(this.deps.file, this.deps.cipher, this.session, this.pendingRevoke)
+        this.save()
       } catch (e) {
         if (this.session !== session) return this.state()
         if (e instanceof SignedOutError) {
           this.session = null
           this.error = e.message
-          saveAccount(this.deps.file, this.deps.cipher, null, this.pendingRevoke)
+          this.save()
           this.deps.log('Account: the cloud no longer accepts this sign-in; signed out here')
         } else {
           error = (e as Error).message
@@ -618,6 +665,7 @@ export class Account {
   /** Opens the cloud's plan and billing page in the browser. */
   async manage(): Promise<void> {
     const origin = this.requireOrigin()
+    this.load()
     await this.deps.openExternal(this.session?.entitlements?.manageUrl ?? `${origin}${DEFAULT_MANAGE_PATH}`)
   }
 
@@ -635,17 +683,21 @@ export class Account {
    */
   async signOut(): Promise<AccountState> {
     const origin = this.requireOrigin()
+    this.load()
     this.generation++
     this.waiting = null
     this.error = undefined
     const token = this.session?.token
     this.session = null
     this.entitlementsError = undefined
-    const tokens = token ? [...this.pendingRevoke, token] : this.pendingRevoke
-    // On disk before the network call: a crash mid-revoke still never leaves a usable session.
-    saveAccount(this.deps.file, this.deps.cipher, null, tokens)
-    if (!tokens.length) return this.changed()
-    const left = await this.revokeAll(origin, tokens)
+    const tokens = token ? [...this.pendingRevoke, token] : [...this.pendingRevoke]
+    // revoke() saves first (session gone, token in the revoke list): a crash mid-revoke still
+    // never leaves a usable session.
+    if (!tokens.length) {
+      this.save()
+      return this.changed()
+    }
+    const left = await this.revoke(origin, tokens)
     if (token && left.includes(token)) {
       this.error = 'Signed out on this computer. Sideglass Cloud could not be reached to revoke the token, so Sideglass will try again next time it opens.'
     }
