@@ -159,7 +159,7 @@ test('undecoded protobuf bytes are still sent by the cURL script', () => {
   assert.doesNotMatch(renderCalls([lost], 'curl'), /--data-binary/)
 })
 
-test('the cURL script sends the captured body and does not read a file or start a new command', () => {
+test('the cURL script sends the captured body and does not read a file or start a new command', { skip: process.platform === 'win32' && 'runs the script with sh' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'sideglass-curl-'))
   try {
     const out = join(dir, 'body')

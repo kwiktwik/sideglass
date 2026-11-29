@@ -2,6 +2,7 @@
   "name": "sideglass",
   "version": "0.1.0",
   "description": "See every API call an Android app makes, next to the live phone.",
+  "homepage": "https://github.com/kwiktwik/sideglass",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "node node_modules/electron/install.js && electron-vite dev",

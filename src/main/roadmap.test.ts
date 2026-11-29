@@ -146,7 +146,10 @@ test('frida asset names follow the phone ABI', () => {
   assert.equal(serverAsset('android-arm64'), 'frida-server-17.26.2-android-arm64')
 })
 
-test('xz bytes decompress', () => {
+// The fixtures below use python3 and POSIX paths; the logic is the same on Windows.
+const posixOnly = process.platform === 'win32' ? 'uses python3 and POSIX paths' : false
+
+test('xz bytes decompress', { skip: posixOnly }, () => {
   const xz = execFileSync('python3', ['-c', 'import lzma,sys; sys.stdout.buffer.write(lzma.compress(b"frida-test"))'])
   assert.equal(isXz(xz), true)
   return decompressXz(xz).then((out) => {
@@ -155,7 +158,7 @@ test('xz bytes decompress', () => {
   })
 })
 
-test('java home prefers JAVA_HOME, then Android Studio', () => {
+test('java home prefers JAVA_HOME, then Android Studio', { skip: posixOnly }, () => {
   assert.equal(
     javaHome({ JAVA_HOME: '/opt/jdk' }, (path) => path === '/opt/jdk/bin/java', 'linux', '/home/dev'),
     '/opt/jdk',

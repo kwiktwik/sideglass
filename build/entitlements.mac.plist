@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime exceptions for Sideglass (app and every helper/child it signs).
+  Not sandboxed: Sideglass starts the Android SDK's adb and emulator, the hooks host and ssh as
+  ordinary child processes, which the hardened runtime allows without an entitlement.
+-->
+<plist version="1.0">
+<dict>
+  <!-- V8 JIT in Electron's main, renderer and utility processes. -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <!--
+    frida_binding.node (frida-core) generates and runs code at runtime and loads a native
+    module signed by another team before it is re-signed; without this, dlopen of the
+    unpacked binding fails under library validation.
+  -->
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>
