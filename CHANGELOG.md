@@ -32,6 +32,8 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
   file and line only; never the message, function names, paths or anything captured. Native
   crash dumps stay on the computer. Release builds upload source maps for readable stacks.
 - CI runs on Windows too.
+- README: a GIF and screenshots of Requests, Timeline, Code and the phone, and
+  `scripts/readme-shots.mts` to make them again without a phone or a display.
 - Website in `website/` (Cloudflare Pages): download buttons that pick the installer for the
   visitor's OS from the latest GitHub Release, docs for setup, each tab, MCP, network exit and
   privacy, a slot for the demo video, and a Sideglass Cloud waitlist stored in our own D1 database.

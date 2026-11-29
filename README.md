@@ -8,6 +8,16 @@ left; the phone is on the right, and you click and drag on it to use it.
 
 > Use it on apps you build, or apps you are allowed to test.
 
+![Sideglass: taps on the phone on the right, the API calls they cause on the left](docs/images/sideglass.gif)
+
+| Requests | Timeline |
+| --- | --- |
+| [![Requests: every call with method, status, app, host and path; the selected one's JSON response below](docs/images/requests.png)](docs/images/requests.png) | [![Timeline: each tap, swipe and typed text with a thumbnail of the phone, opened to the requests that followed](docs/images/timeline.png)](docs/images/timeline.png) |
+| **Code** | **Phone** |
+| [![Code: the app decompiled with jadx, searched for an API path, the Retrofit interface open at the match](docs/images/code.png)](docs/images/code.png) | [![Phone: the live screen with Launch, Hooks, Record and Add app above it](docs/images/phone.png)](docs/images/phone.png) |
+
+<sub>The Wikipedia app (F-Droid) browsing public articles. To make these again, see `scripts/readme-shots.mts`.</sub>
+
 ## What works (v0.1)
 
 - **Choose your phone** on first run. Switch any time from the device menu in the top bar (or ⚙):
