@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { enforcePlanLimits } from '../../cloud/src/billing-flag'
+import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { promptToShow, type PromptLimits, type UpgradePromptId } from './prompts'
 import { watchRequestOf, type TokenCipher, type WatchOptions } from './watcher'
 import type { Exchange } from './proxy'
