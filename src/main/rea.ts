@@ -44,7 +44,8 @@ export interface NativeFunction {
 /** What the Code tab shows for a native target: a function list to pick from, or text. */
 export type NativeView =
   | { kind: 'functions'; header: string; functions: NativeFunction[]; pseudocode: boolean; note: string }
-  | { kind: 'text'; header: string; text: string }
+  /** [retry]: a reduced result (e.g. names only after linking failed), not cached so the next open tries again. */
+  | { kind: 'text'; header: string; text: string; retry?: boolean }
 
 export const ABI_PREFERENCE = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
 const LIB = /^lib\/([^/]+)\/([^/]+\.so)$/
@@ -252,18 +253,25 @@ export interface Il2CppMethod {
   [key: string]: unknown
 }
 
-/** A native address REA linked to a method, under whichever field name this REA version uses. */
-function methodAddress(method: Il2CppMethod): string {
-  for (const key of ['address', 'native_address', 'method_address', 'virtual_address', 'rva']) {
-    const value = method[key]
-    if (typeof value === 'string' && value) return value
-    if (typeof value === 'number' && value > 0) return `0x${value.toString(16)}`
-  }
-  return ''
+/** One row of REA's method_addresses collection: where a method's body sits in libil2cpp.so. */
+export interface Il2CppMethodAddress {
+  index?: number
+  state?: string
+  address?: string | null
+  rva?: string | null
+}
+
+/** Method index → address, for the methods REA found code for ("no-body" and "unknown" are left out). */
+export function methodAddresses(rows: Il2CppMethodAddress[]): Map<number, string> {
+  const out = new Map<number, string>()
+  rows.forEach((row, i) => {
+    if (row.state === 'code' && row.address) out.set(row.index ?? i, row.address)
+  })
+  return out
 }
 
 /** Unity types and methods as C#-like outline text, one namespace block at a time. */
-export function il2cppText(types: Il2CppType[], methods: Il2CppMethod[]): string {
+export function il2cppText(types: Il2CppType[], methods: Il2CppMethod[], addresses: Map<number, string> = new Map()): string {
   const byIndex = new Map<number, Il2CppType>()
   types.forEach((type, i) => byIndex.set(type.index ?? i, type))
   const methodsByIndex = new Map<number, Il2CppMethod>()
@@ -292,7 +300,7 @@ export function il2cppText(types: Il2CppType[], methods: Il2CppMethod[]): string
     for (let i = 0; start >= 0 && i < (type.method_count ?? 0); i++) {
       const method = methodsByIndex.get(start + i)
       if (!method) continue
-      const at = methodAddress(method)
+      const at = addresses.get(start + i)
       lines.push(`    ${method.name}()${at ? `  // ${at}` : ''}`)
     }
     lines.push('  }')

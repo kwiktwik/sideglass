@@ -8,11 +8,13 @@ import {
   hermesStrings,
   il2cppText,
   managedText,
+  methodAddresses,
   reaHeader,
   ReaClient,
   rowText,
   type ReaApi,
   type Il2CppMethod,
+  type Il2CppMethodAddress,
   type Il2CppType,
   type ManagedMethod,
   type NativeTarget,
@@ -159,7 +161,7 @@ export class NativeCode {
   /** What the Code tab shows when [path] is opened: a function list or text. */
   async view(app: NativeApp, path: string): Promise<NativeView> {
     const target = this.target(app, path)
-    return this.cached(app, `view|${path}`, () => this.makeView(app, target), (view) => view.kind === 'text' || view.pseudocode)
+    return this.cached(app, `view|${path}`, () => this.makeView(app, target), (view) => (view.kind === 'text' ? !view.retry : view.pseudocode))
   }
 
   /** Pseudocode of one function of a native library. Needs a native engine in REA. */
@@ -245,17 +247,17 @@ export class NativeCode {
     const read = (withBinary: boolean) =>
       this.client.batch(async (call) => {
         const args: Record<string, unknown> = { path: metaFile, detail: 'summary' }
-        if (withBinary && binaryFile) {
-          args.binary_path = binaryFile
-          args.binary_architecture = binary!.abi === 'x86_64' ? 'amd64' : 'arm64'
-        }
+        // binary_architecture only selects a slice of a universal Mach-O. REA rejects it for an Android .so (thin ELF).
+        if (withBinary && binaryFile) args.binary_path = binaryFile
         const summary = await call('inspect_il2cpp_metadata', args)
         const parent = parentOf(summary)
         const types = (await pages(call, parent, 'il2cpp-metadata', 'types', MAX_TYPES)) as Il2CppType[]
         const methods = (await pages(call, parent, 'il2cpp-metadata', 'methods', MAX_METHODS)) as Il2CppMethod[]
-        return { summary, types, methods }
+        const addresses = withBinary && binaryFile ? methodAddresses((await pages(call, parent, 'il2cpp-metadata', 'method_addresses', MAX_METHODS)) as Il2CppMethodAddress[]) : new Map<number, string>()
+        return { summary, types, methods, addresses }
       })
     let linked = Boolean(binaryFile)
+    let linkError = ''
     let result: Awaited<ReturnType<typeof read>>
     try {
       result = await read(linked)
@@ -263,15 +265,23 @@ export class NativeCode {
       if (!linked) throw error
       // A binary REA cannot link (packed, or an unsupported layout) still leaves the names.
       linked = false
+      linkError = (error as Error).message
       result = await read(false)
     }
     const view = result.summary.normalized_result as { limitations?: string[]; summary?: { metadata_version?: number; counts?: { types?: number; methods?: number } } }
     const counts = view.summary?.counts
-    const line = `// Unity IL2CPP metadata v${view.summary?.metadata_version ?? '?'}: ${counts?.types ?? result.types.length} types, ${counts?.methods ?? result.methods.length} methods${linked ? `, linked to ${binary!.entry}` : ''}.`
+    const link = linked
+      ? `, linked to ${binary!.entry} (${result.addresses.size} method addresses)`
+      : linkError
+        ? `. Names only: REA could not link ${binary!.entry}: ${linkError.split('\n')[0].slice(0, 300)}`
+        : ''
+    const line = `// Unity IL2CPP metadata v${view.summary?.metadata_version ?? '?'}: ${counts?.types ?? result.types.length} types, ${counts?.methods ?? result.methods.length} methods${link}.`
     return {
       kind: 'text',
       header: header((result.summary.provider as { name?: string } | undefined)?.name ?? null, view.limitations ?? []),
-      text: cut(`${line}\n\n${il2cppText(result.types, result.methods)}`),
+      text: cut(`${line}\n\n${il2cppText(result.types, result.methods, result.addresses)}`),
+      // A failed link may be fixed by a newer REA: open it fresh next time.
+      ...(linkError ? { retry: true } : {}),
     }
   }
 
