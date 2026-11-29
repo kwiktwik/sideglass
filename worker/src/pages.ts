@@ -82,6 +82,7 @@ export function dashboardPage(input: {
   portalUrl: string
   billingEnabled?: boolean
   legalOutdated?: PolicyId[]
+  deletionDueAt?: number | null
 }): string {
   const bars = [
     bar('Watches', input.usage.watches, input.limits.watches),
@@ -103,7 +104,11 @@ export function dashboardPage(input: {
     <form method="post" action="/dashboard/tokens"><label>Name <input name="name" required></label><button>Create token</button></form>
     <h2>Account</h2>
     <p><a href="/account/export">Export my data</a></p>
-    <form method="post" action="/account/delete"><button>Delete account</button></form>
+    ${
+      input.deletionDueAt
+        ? `<p>This account will be deleted by ${new Date(input.deletionDueAt).toISOString().slice(0, 10)}. Watches and alerts are paused until then.</p><form method="post" action="/account/delete/cancel"><button>Keep my account</button></form>`
+        : '<form method="post" action="/account/delete"><button>Delete account</button></form>'
+    }
     <form method="post" action="/logout"><button>Sign out</button></form>`,
   )
 }

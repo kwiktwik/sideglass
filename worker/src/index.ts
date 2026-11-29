@@ -7,7 +7,7 @@ import type { PlanId } from './plans'
 import { durableScheduler, WatchAlarmCore, type DurableObjectNamespaceLike, type DurableObjectStateLike } from './scheduler'
 import { CloudService, type DeletionQueue, type ExportBucket } from './service'
 import { d1Store, type D1Database } from './store'
-import { parseStripeWebhook, stripeCheckout, stripePortal, type StripeConfig } from './stripe'
+import { parseStripeWebhook, stripeCancelAtPeriodEnd, stripeCheckout, stripePortal, type StripeConfig } from './stripe'
 
 /** Bindings and secrets from wrangler.jsonc and `wrangler secret put`. See worker/README.md. */
 export interface Env {
@@ -142,6 +142,7 @@ function stripeBilling(config: StripeConfig): BillingProvider {
   return {
     checkout: (input) => stripeCheckout(config, input),
     portal: (input) => stripePortal(config, input),
+    cancelAtPeriodEnd: (input) => stripeCancelAtPeriodEnd(config, input),
     parseWebhook: (body, signature) => parseStripeWebhook(body, signature, config.webhookSecret, priceToPlan),
   }
 }

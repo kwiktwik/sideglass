@@ -38,6 +38,8 @@ const LINK_MS = 15 * 60_000
 /** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
 const WEB_LINK_MS = 2 * 60_000
 const DELETION_MS = 30 * 86_400_000
+/** The suspend reason on a workspace paused because its owner asked to delete the account. */
+export const DELETION_PAUSE = 'Account deletion requested; cancel the deletion to resume'
 /** Longest a tick may hold the lease before another run may start. A Worker cron run has at most 15 minutes. */
 const TICK_LEASE_MS = 15 * 60_000
 /** A signed export link works this long. */
@@ -357,7 +359,7 @@ export class CloudService {
     return { revoked: true }
   }
 
-  async me(token: string): Promise<{ email: string; name: string | null; workspaceId: string; legal: User['legal']; legalOutdated: PolicyId[]; entitlements: Awaited<ReturnType<CloudService['entitlements']>> }> {
+  async me(token: string): Promise<{ email: string; name: string | null; workspaceId: string; legal: User['legal']; legalOutdated: PolicyId[]; deletionDueAt: number | null; entitlements: Awaited<ReturnType<CloudService['entitlements']>> }> {
     const principal = await this.principalFromToken(token)
     return {
       email: principal.user.email,
@@ -365,6 +367,7 @@ export class CloudService {
       workspaceId: principal.workspace.id,
       legal: principal.user.legal,
       legalOutdated: outdatedPolicies(principal.user.legal),
+      deletionDueAt: principal.user.deletion?.dueAt ?? null,
       entitlements: await this.entitlements(principal),
     }
   }
@@ -521,7 +524,8 @@ export class CloudService {
     this.assertOwner(principal)
     if (!this.billing) return { url: `${this.origin}/dashboard/billing` }
     const view = await this.reconcile(principal.workspace)
-    if (!view.customerId) return this.checkout(principal, 'pro')
+    // A paused workspace cannot start a checkout, so it has no billing page to open yet.
+    if (!view.customerId) return principal.workspace.suspendedAt ? { url: `${this.origin}/dashboard` } : this.checkout(principal, 'pro')
     return this.billing.portal({ workspaceId: principal.workspace.id, customerId: view.customerId, email: principal.user.email })
   }
 
@@ -595,19 +599,74 @@ export class CloudService {
 
   // --- account lifecycle ---
 
-  async requestDeletion(principal: Principal): Promise<{ dueAt: number }> {
+  /**
+   * Schedules the account for deletion in 30 days and stops it now: paid subscriptions are set to
+   * end at the period end (so nothing renews after the data is gone), every owned workspace is
+   * paused like a suspension (watches, listing checks and alerts stop), API tokens are revoked, and
+   * the owner gets an email with the date. The session that asked stays signed in so it can cancel.
+   */
+  async requestDeletion(principal: Principal): Promise<{ dueAt: number; subscriptionsEnding: number }> {
     this.assertOwner(principal)
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Delete the account from the dashboard, not with an API token.')
+    if (principal.user.deletion) return { dueAt: principal.user.deletion.dueAt, subscriptionsEnding: 0 }
+    const workspaces = await this.store.workspaces.byOwner(principal.user.id)
+    // Billing first: if the provider refuses, nothing has changed and the person can try again.
+    let subscriptionsEnding = 0
+    for (const workspace of workspaces) {
+      const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
+      if (view.plan === 'free' || view.status === 'canceled' || !view.subscriptionId) continue
+      if (!this.billing?.cancelAtPeriodEnd) continue
+      await this.billing.cancelAtPeriodEnd({ subscriptionId: view.subscriptionId }).catch((error: Error) => {
+        throw new CloudError(502, 'billing', `The subscription could not be cancelled, so the account was not scheduled for deletion. Try again. (${error.message})`)
+      })
+      subscriptionsEnding++
+    }
     const dueAt = this.now() + DELETION_MS
     principal.user.deletion = { requestedAt: this.now(), dueAt }
     await this.store.users.put(principal.user)
-    return { dueAt }
+    for (const workspace of workspaces) {
+      for (const token of await this.store.tokens.list(workspace.id)) {
+        if (token.revokedAt) continue
+        token.revokedAt = this.now()
+        await this.store.tokens.put(token)
+      }
+      // An admin suspension stays as it is; cancelling the deletion must not lift it.
+      if (workspace.suspendedAt) continue
+      workspace.suspendedAt = this.now()
+      workspace.suspendReason = DELETION_PAUSE
+      workspace.phonesStoppedAt = this.now()
+      await this.store.workspaces.put(workspace)
+      await this.syncAlarms(workspace)
+      if (workspace.id === principal.workspace.id) Object.assign(principal.workspace, workspace)
+    }
+    await this.mailer
+      ?.send({
+        to: principal.user.email,
+        subject: 'Your Sideglass account will be deleted',
+        text: deletionScheduledText(this.origin, dueAt, subscriptionsEnding),
+      })
+      .catch((error: Error) => console.error(`deletion notice failed: ${error.message}`))
+    return { dueAt, subscriptionsEnding }
   }
 
+  /**
+   * Keeps the account: workspaces paused for the deletion resume. Revoked API tokens stay revoked,
+   * and a subscription set to end stays set; the billing page can renew it.
+   */
   async cancelDeletion(principal: Principal): Promise<{ cancelled: true }> {
     this.assertOwner(principal)
     principal.user.deletion = null
     await this.store.users.put(principal.user)
+    for (const workspace of await this.store.workspaces.byOwner(principal.user.id)) {
+      if (workspace.suspendReason !== DELETION_PAUSE) continue
+      workspace.suspendedAt = null
+      workspace.suspendReason = null
+      workspace.phonesStoppedAt = null
+      await this.store.workspaces.put(workspace)
+      await this.reconcile(workspace)
+      await this.syncAlarms(workspace)
+      if (workspace.id === principal.workspace.id) Object.assign(principal.workspace, workspace)
+    }
     return { cancelled: true }
   }
 
@@ -661,25 +720,36 @@ export class CloudService {
     return deleted
   }
 
+  /** Everything the account holds: the person, then each workspace they own with its data. */
   async exportAccount(principal: Principal): Promise<Record<string, unknown>> {
     this.assertOwner(principal)
-    const id = principal.workspace.id
-    const entitlements = await this.viewOnly(principal)
-    const watches = await this.store.watches.list(id)
-    const runs = await this.store.runs.list(id)
-    const analyses = await this.store.analyses.list(id)
     const fingerprints = await this.fingerprints()
+    const workspaces = []
+    for (const workspace of await this.store.workspaces.byOwner(principal.user.id)) {
+      const id = workspace.id
+      const owner: Principal = { user: principal.user, workspace, kind: principal.kind }
+      const watches = await this.store.watches.list(id)
+      const runs = await this.store.runs.list(id)
+      const analyses = await this.store.analyses.list(id)
+      workspaces.push({
+        id,
+        name: workspace.name,
+        entitlements: await this.viewOnly(owner),
+        apps: await this.store.apps.list(id),
+        snapshots: await this.store.snapshots.list(id),
+        changes: await this.store.changes.list(id),
+        watches: watches.map((watch) => this.publicWatch(watch, workspace)),
+        runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
+        analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
+        alertChannels: (await this.store.channels.list(id)).map(({ id: channelId, kind, target, createdAt }) => ({ id: channelId, kind, target, createdAt })),
+        alertRules: await this.store.rules.list(id),
+        apiTokens: (await this.store.tokens.list(id)).map(({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt })),
+      })
+    }
     return {
       exportedAt: this.now(),
-      user: { email: principal.user.email, name: principal.user.name, legal: principal.user.legal, legalHistory: principal.user.legalHistory ?? [] },
-      workspace: { id, name: principal.workspace.name },
-      entitlements,
-      apps: await this.store.apps.list(id),
-      snapshots: await this.store.snapshots.list(id),
-      changes: await this.store.changes.list(id),
-      watches: watches.map((watch) => this.publicWatch(watch, principal.workspace)),
-      runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
-      analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
+      user: { email: principal.user.email, name: principal.user.name, createdAt: principal.user.createdAt, legal: principal.user.legal, legalHistory: principal.user.legalHistory ?? [], deletion: principal.user.deletion },
+      workspaces,
     }
   }
 
@@ -747,6 +817,7 @@ export class CloudService {
   async unsuspend(adminToken: string, workspaceId: string): Promise<{ suspended: false }> {
     this.assertAdmin(adminToken)
     const workspace = await this.mustWorkspace(workspaceId)
+    if (workspace.suspendReason === DELETION_PAUSE) throw new CloudError(409, 'deletion', 'This workspace is paused because its owner asked to delete the account. Only the owner cancelling the deletion resumes it.')
     workspace.suspendedAt = null
     workspace.suspendReason = null
     workspace.phonesStoppedAt = null
@@ -1647,7 +1718,7 @@ export class CloudService {
   }
 
   private async deliver(workspace: Workspace, subject: 'app' | 'watch', subjectId: string, type: string, text: string, watchId: string | null): Promise<void> {
-    if (this.rawSecretIn(text)) return
+    if (this.rawSecretIn(text) || workspace.suspendedAt) return
     const rules = (await this.store.rules.list(workspace.id)).filter((rule) => rule.subject === subject)
     const rule = rules.find((item) => item.subjectId === subjectId) ?? rules.find((item) => item.subjectId === '*')
     if (rule && rule.changeTypes.length && !rule.changeTypes.includes(type)) return
@@ -1706,6 +1777,8 @@ export class CloudService {
     for (const alert of await this.store.held.takeReady(now)) {
       const channel = await this.store.channels.get(alert.workspaceId, alert.channelId)
       if (!channel) continue
+      // A suspended workspace, or one waiting to be deleted, sends nothing; the held alert is dropped.
+      if ((await this.store.workspaces.byId(alert.workspaceId))?.suspendedAt) continue
       if (!(await this.trySend(channel, alert.text))) continue
       await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, at: now, text: alert.text })
     }
@@ -1898,3 +1971,15 @@ function sealFacts(input: IncomingFacts | undefined): Omit<IncomingFacts, 'secre
   }
 }
 
+function deletionScheduledText(origin: string, dueAt: number, subscriptionsEnding: number): string {
+  const date = new Date(dueAt).toISOString().slice(0, 10)
+  return [
+    `You asked us to delete your Sideglass account. Its captures, watches, and reports will be deleted by ${date}, and we will email you when that is done.`,
+    'Until then your watches, listing checks, and alerts are paused, and your API tokens no longer work.',
+    subscriptionsEnding ? 'Your subscription will not renew, so you will not be charged again.' : '',
+    `Changed your mind? Cancel the deletion before ${date} at ${origin}/dashboard.`,
+    '',
+  ]
+    .filter((line, index, lines) => line || index === lines.length - 1)
+    .join('\n')
+}
