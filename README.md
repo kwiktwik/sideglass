@@ -298,6 +298,11 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
 
 - Apps Google Play does not offer on the emulator's device profile cannot be installed from a link.
   Use an APK file or **From my phone** for those.
+- Sideglass taps the Play Store's button only when it reads **Install** or **Update** in English.
+  On a phone set to another language, tap it yourself; the banner asks after about 30 seconds.
+- Not yet run on a device: a real Google sign-in on the virtual phone, a real USB phone, and
+  copying an app from an arm64 phone to the x86_64 virtual phone. Steps and results are in
+  [`docs/manual-tests.md`](docs/manual-tests.md).
 - Play Integrity verdicts that an app's server checks with Google cannot be changed, and a
   determined root, Frida or pinning check can still win. The phone panel names the refusal.
 - USB phones have no root: no hooks, no unpinning, no per-app tagging, HTTPS bodies only for

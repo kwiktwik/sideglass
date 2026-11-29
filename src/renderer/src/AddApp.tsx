@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PhoneMode, StoreApp, UsbPhone } from '../../shared'
 import { DeviceScreen, NavKeys, TypeBar } from './DeviceScreen'
 
@@ -47,12 +47,7 @@ export function AddApp({
           {source === 'store' && <Store note={note} onInstalled={onInstalled} />}
           {source === 'play' && <Play note={note} onInstalled={onInstalled} />}
           {source === 'usb' && <Usb note={note} onInstalled={onInstalled} />}
-          {source === 'file' && (
-            <p className="muted">
-              Drag one or more <code>.apk</code> files onto the phone on the right. For an app split into several
-              files, drop all of them together.
-            </p>
-          )}
+          {source === 'file' && <ApkFiles note={note} onInstalled={onInstalled} />}
         </div>
         <pre className="store-log">{log.slice(-6).join('\n') || ' '}</pre>
       </div>
@@ -130,8 +125,8 @@ function Play({ note, onInstalled }: Props) {
           </div>
         )}
         <p className="muted">
-          Paste a Play Store link. Sideglass opens it on a second phone that has the Play Store. Sign in there once with
-          your own Google account and tap <b>Install</b>; the app is then copied to the capture phone.
+          Paste a Play Store link. Sideglass opens it in the Play Store on the capture phone and taps <b>Install</b>.
+          Sign in there once with your own Google account when the store asks.
         </p>
         <form
           className="filterbar"
@@ -171,9 +166,8 @@ function Play({ note, onInstalled }: Props) {
         </label>
         <ul className="muted small">
           <li>Sideglass taps Install for you and only stops when it needs you (sign-in, a prompt, a paid app).</li>
-          <li>The Play phone keeps your sign-in between runs.</li>
+          <li>The phone keeps your sign-in between runs.</li>
           <li>Paid apps and apps not offered on this phone cannot be installed.</li>
-          <li>The first start downloads the Play Store system image (about 1.5 GB).</li>
         </ul>
       </div>
       {started && (
@@ -248,6 +242,62 @@ function Usb({ note, onInstalled }: Props) {
           </div>
         </>
       )}
+    </div>
+  )
+}
+
+/** Pick or drop APK files. The phone behind this dialog takes drops too, but its status line is hidden here. */
+function ApkFiles({ note, onInstalled }: Props) {
+  const [busy, setBusy] = useState(false)
+  const [over, setOver] = useState(false)
+  const picker = useRef<HTMLInputElement>(null)
+  const install = async (files: FileList | null) => {
+    const paths = [...(files ?? [])].map((f) => window.api.pathForFile(f)).filter((p) => p.endsWith('.apk'))
+    if (!paths.length) return note('Pick .apk files (all split APKs of one app together).')
+    setBusy(true)
+    note(`Installing ${paths.length} APK file(s)…`)
+    try {
+      note(await window.api.installApk(paths))
+      onInstalled()
+    } catch (err) {
+      note(`Install failed: ${(err as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div
+      className={`apk-drop ${over ? 'drop' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        setOver(true)
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        setOver(false)
+        if (!busy) void install(e.dataTransfer.files)
+      }}
+    >
+      <p className="muted">
+        Drop one or more <code>.apk</code> files here. For an app split into several files, drop all of them together.
+      </p>
+      <button disabled={busy} onClick={() => picker.current?.click()}>
+        {busy ? 'Installing…' : 'Choose APK files'}
+      </button>
+      <input
+        ref={picker}
+        type="file"
+        accept=".apk"
+        multiple
+        hidden
+        onChange={(e) => {
+          void install(e.target.files)
+          e.target.value = ''
+        }}
+      />
     </div>
   )
 }

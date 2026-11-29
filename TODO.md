@@ -160,7 +160,7 @@ Setup uses an existing Android SDK or downloads the command-line tools into
 ## 3. Add apps: checks still open after merge
 
 - [x] UI pass of the Store tab over CDP: featured list renders, Install (Tasks, AntennaPod) → Success.
-- [ ] UI pass of the Play, USB and APK-file tabs by hand.
+- [ ] UI pass of the Play, USB and APK-file tabs by hand. Steps and results: `docs/manual-tests.md`.
 - [ ] Real Play test: sign in on the Play phone, install a free app (e.g. Wikipedia), and confirm
       base + splits are copied to the capture phone and the app starts there. A licensed app
       also needs Google Play on that phone, which the first launch installs.
