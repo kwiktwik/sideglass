@@ -2035,18 +2035,18 @@ test('returning from checkout applies the plan at once, only for the workspace t
   assert.equal(rows(cloud, 'billing_notices').length, 0)
 
   // The browser comes back from Stripe: the plan is in force before any webhook.
-  const back = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_b', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)
+  const back = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_b', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)
   assert.equal(back.status, 303)
   assert.equal(back.headers.get('location'), '/dashboard?billing=return')
   let view = await cloud.entitlements(who)
   assert.equal(view.plan, 'team')
   assert.equal(view.status, 'active')
-  const thanks = await (await handle(new Request('https://cloud.test/dashboard?billing=return', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)).text()
+  const thanks = await (await handle(new Request('https://cloud.test/dashboard?billing=return', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).text()
   assert.match(thanks, /Your plan is updated/)
   // A session Stripe has not confirmed as paid (or a Stripe error) is "pending", never "updated".
-  const unpaid = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_unpaid', { headers: { cookie: `sg_session=${other.token}` } }), cloud)
+  const unpaid = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_unpaid', { headers: { cookie: `__Host-sg_session=${other.token}` } }), cloud)
   assert.equal(unpaid.headers.get('location'), '/dashboard?billing=pending')
-  const pending = await (await handle(new Request('https://cloud.test/dashboard?billing=pending', { headers: { cookie: `sg_session=${other.token}` } }), cloud)).text()
+  const pending = await (await handle(new Request('https://cloud.test/dashboard?billing=pending', { headers: { cookie: `__Host-sg_session=${other.token}` } }), cloud)).text()
   assert.match(pending, /Payment is not confirmed yet/)
   assert.doesNotMatch(pending, /Your plan is updated/)
   // Coming back twice, and the webhook for the same checkout, leave it as it is.
@@ -2081,7 +2081,7 @@ test('returning from checkout applies the plan at once, only for the workspace t
   assert.equal(view.plan, 'pro')
   assert.equal(view.status, 'canceled')
   assert.equal(view.periodEnd, end * 1000)
-  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)).text()
+  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).text()
   assert.match(page, /Canceled\. The plan stays until/)
   assert.match(page, /Renew plan/)
   // A plan change while the cancel is still scheduled lands, and the cancel date stays.
@@ -2107,8 +2107,8 @@ test('returning from checkout applies the plan at once, only for the workspace t
 test('the dashboard buttons open a fresh hosted page each time', async () => {
   const { cloud, mailer } = stripeSetup()
   const session = await signUp(cloud, mailer, 'buttons@example.com')
-  const post = (path: string, form: string) => handle(new Request(`https://cloud.test${path}`, { method: 'POST', headers: { cookie: `sg_session=${session.token}`, 'content-type': 'application/x-www-form-urlencoded' }, body: form }), cloud)
-  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `sg_session=${session.token}` } }), cloud)).text()
+  const post = (path: string, form: string) => handle(new Request(`https://cloud.test${path}`, { method: 'POST', headers: { cookie: `__Host-sg_session=${session.token}`, 'content-type': 'application/x-www-form-urlencoded' }, body: form }), cloud)
+  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `__Host-sg_session=${session.token}` } }), cloud)).text()
   assert.match(page, /Upgrade to Pro/)
   assert.match(page, /Upgrade to Team/)
   const upgrade = await post('/dashboard/billing/checkout', 'plan=team')
@@ -2240,7 +2240,7 @@ test('replayed and shuffled webhooks over whole subscription lives leave the sam
 test('two overlapping deliveries of one webhook apply it once', async () => {
   const { cloud, mailer } = slowSetup()
   const billing = new HmacBilling(SECRET)
-  const raced = new CloudService({ store: cloud.store, mailer, masterKey: 'test-master-key', origin: 'https://cloud.test', billing, enforcePlans: true })
+  const raced = new CloudService({ store: cloud.store, mailer, masterKey: 'test-master-key', origin: 'https://cloud.test', billing, enforcePlans: true, auth: cloud.auth ?? undefined })
   const session = await signUp(raced, mailer, 'race-pay@example.com')
   const who = await raced.principalFromToken(session.token)
   const body = JSON.stringify({ id: 'evt_race', occurredAt: Date.now(), type: 'checkout.completed', workspaceId: who.workspace.id, customerId: 'cus_r', subscriptionId: 'sub_r', plan: 'pro', periodEnd: Date.now() + 30 * DAY })
@@ -2477,6 +2477,11 @@ const ROUTES: Record<string, Isolation> = {
   'POST /v1/workspaces/current/tokens': 'signed-in',
   'POST /v1/workspaces/current/billing/checkout': 'signed-in',
   'POST /v1/workspaces/current/billing/portal': 'signed-in',
+  // P2-05: a checkout session id is checked against the caller's workspace (see the checkout-return test).
+  'POST /v1/workspaces/current/billing/confirm': 'signed-in',
+  'GET /dashboard/billing/return': 'signed-in',
+  'POST /dashboard/billing': 'signed-in',
+  'POST /dashboard/billing/checkout': 'signed-in',
   'GET /v1/workspaces/current/capacity': 'signed-in',
   'POST /v1/workspaces/current/capacity': 'signed-in',
   'GET /v1/workspaces/current/apps': 'signed-in',
