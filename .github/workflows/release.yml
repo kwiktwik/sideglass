@@ -14,6 +14,13 @@ name: Release
 #                    secrets + AZURE_SIGN_ENDPOINT, AZURE_SIGN_ACCOUNT, AZURE_SIGN_PROFILE,
 #                    AZURE_SIGN_PUBLISHER repository variables; or a .pfx in
 #                    WIN_CSC_LINK (base64) + WIN_CSC_KEY_PASSWORD.
+#
+# Opt-in analytics and crash reports (docs/analytics.md) are built in when these repository
+# variables are set: SIDEGLASS_ANALYTICS_HOST, SIDEGLASS_ANALYTICS_KEY (public, write-only).
+# Crash report stacks are symbolicated when the POSTHOG_CLI_API_KEY secret (a personal API key
+# with error tracking write access) and the POSTHOG_CLI_PROJECT_ID variable are set; optional
+# POSTHOG_CLI_HOST variable (default https://us.posthog.com). Source maps are uploaded, then deleted
+# before packaging, so none ship in an installer.
 
 on:
   push:
@@ -81,7 +88,39 @@ jobs:
           node node_modules/frida/scripts/install.js
           test -f node_modules/frida/build/frida_binding.node
 
+      - name: Decide whether to upload source maps
+        env:
+          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_CLI_API_KEY }}
+          POSTHOG_CLI_PROJECT_ID: ${{ vars.POSTHOG_CLI_PROJECT_ID }}
+        run: |
+          if [ -n "$POSTHOG_CLI_API_KEY" ] && [ -n "$POSTHOG_CLI_PROJECT_ID" ]; then
+            echo "SIDEGLASS_SOURCEMAPS=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::POSTHOG_CLI_API_KEY or POSTHOG_CLI_PROJECT_ID is not set: crash reports from this build will show minified, unsymbolicated stacks."
+          fi
+
       - run: pnpm build
+        env:
+          SIDEGLASS_ANALYTICS_HOST: ${{ vars.SIDEGLASS_ANALYTICS_HOST }}
+          SIDEGLASS_ANALYTICS_KEY: ${{ vars.SIDEGLASS_ANALYTICS_KEY }}
+
+      # posthog-cli adds a chunk id to each bundled file (the app sends it with each stack frame),
+      # uploads the maps for this release, and deletes them and their sourceMappingURL comments.
+      - name: Upload source maps to PostHog
+        if: env.SIDEGLASS_SOURCEMAPS == '1'
+        env:
+          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_CLI_API_KEY }}
+          POSTHOG_CLI_PROJECT_ID: ${{ vars.POSTHOG_CLI_PROJECT_ID }}
+          POSTHOG_CLI_HOST: ${{ vars.POSTHOG_CLI_HOST || 'https://us.posthog.com' }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          cli=(npx --yes @posthog/cli@0.20.1 --host "$POSTHOG_CLI_HOST")
+          "${cli[@]}" sourcemap inject --directory out --release-name sideglass --release-version "$version"
+          "${cli[@]}" sourcemap upload --directory out --release-name sideglass --release-version "$version" --delete-after
+          if [ -n "$(find out -name '*.map')" ]; then
+            echo "::error::Source maps are still in out/ after the upload; they must not ship in the installer."
+            exit 1
+          fi
 
       - name: Configure macOS signing and notarisation
         if: runner.os == 'macOS'

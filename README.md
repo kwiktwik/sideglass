@@ -316,6 +316,8 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
   without them the installers are unsigned (macOS then needs `xattr -cr /Applications/Sideglass.app`,
   and Windows SmartScreen warns). The app updates itself from GitHub Releases and asks before
   restarting. Windows setup has fixes but has not yet been run end to end on Windows 11.
+- Usage analytics and crash reports are opt-in, asked on first run and changeable in Settings;
+  off means no such network calls at all. What is and is never sent: [docs/analytics.md](docs/analytics.md).
 
 ## Roadmap
 
