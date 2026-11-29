@@ -26,6 +26,7 @@ import type {
   WatchRun,
   Workspace,
 } from './model'
+import type { PlanRecord } from './plans'
 
 export interface StoreData {
   users: User[]
@@ -47,6 +48,8 @@ export interface StoreData {
   held: HeldAlert[]
   analyses: Analysis[]
   fingerprints: SdkRule[] | null
+  /** Plan records. Null means the shipped defaults. */
+  plans: PlanRecord[] | null
   blocks: BlockHost[]
   blockRequests: BlockRequest[]
   choices: CapacityChoice[]
@@ -105,6 +108,7 @@ export class MemoryStore {
   held: HeldAlert[] = []
   analyses: Analysis[] = []
   fingerprints: SdkRule[] | null = null
+  plans: PlanRecord[] | null = null
   blocks: BlockHost[] = []
   blockRequests: BlockRequest[] = []
   choices: CapacityChoice[] = []
@@ -117,6 +121,7 @@ export class MemoryStore {
     const data = {} as StoreData
     for (const key of KEYS) data[key] = this[key] as never
     data.fingerprints = this.fingerprints
+    data.plans = this.plans
     return JSON.parse(JSON.stringify(data)) as StoreData
   }
 
@@ -128,6 +133,7 @@ export class MemoryStore {
       if (Array.isArray(value)) (store[key] as unknown[]) = value
     }
     store.fingerprints = Array.isArray(raw.fingerprints) ? raw.fingerprints : null
+    store.plans = Array.isArray(raw.plans) ? raw.plans : null
     return store
   }
 }

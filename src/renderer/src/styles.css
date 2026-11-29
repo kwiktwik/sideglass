@@ -155,6 +155,8 @@ h4 { margin: 10px 0 4px; color: var(--muted); font-weight: 500; }
 .steps li.done .dot { background: var(--ok); }
 .steps li.failed .dot { background: var(--bad); }
 .error { color: var(--bad); margin: 4px 0 0 18px; }
+.error .fix { color: var(--text); list-style: decimal; margin: 6px 0 0; padding-left: 18px; user-select: text; }
+.steps .error .fix li { padding: 0; margin: 2px 0; }
 .setup-log { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 11px; color: var(--muted); min-height: 120px; white-space: pre-wrap; }
 @keyframes pulse { 50% { opacity: 0.3; } }
 @media (max-width: 760px) {
@@ -278,17 +280,15 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .watch-head { display: flex; align-items: center; gap: 8px; }
 .watch-head b { flex: 1; }
 .watch-head .link { border: none; background: none; color: var(--accent); padding: 0; }
-.watch-form, .watch-setup { display: flex; flex-direction: column; gap: 6px; }
-.watch-form label, .watch-setup label { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
-.watch-form label > span:first-child, .watch-setup label > span { color: var(--muted); font-size: 12px; }
-.watch-form input, .watch-setup input, .watch-form select { min-width: 0; }
+.watch-form { display: flex; flex-direction: column; gap: 6px; }
+.watch-form label { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
+.watch-form label > span:first-child { color: var(--muted); font-size: 12px; }
+.watch-form input, .watch-form select { min-width: 0; }
 .watch-every { display: flex; gap: 6px; }
 .watch-every input { width: 80px; }
 .watch-done { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .watch-done span { flex: 1; }
-.watch-setup p, .watch-form p { margin: 0; }
-.watch-target { display: flex; gap: 12px; }
-.watch-target label { display: flex; align-items: center; gap: 4px; }
+.watch-form p { margin: 0; }
 .upgrade { margin: 0; padding: 6px 8px; background: var(--banner-bg); color: var(--banner-text); border-radius: 6px; }
 .upgrade .link { border: none; background: none; color: inherit; text-decoration: underline; padding: 0; }
 .account { display: flex; flex-direction: column; gap: 8px; }
@@ -333,3 +333,15 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .update-settings { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .update-settings p { margin: 0; }
 .update-notes pre { white-space: pre-wrap; font: inherit; font-size: 12px; max-height: 200px; overflow: auto; margin: 6px 0 0; }
+
+.screenmap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.sm-bar { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.sm-body { display: flex; flex: 1; min-height: 0; }
+.sm-graph { flex: 1; overflow: auto; min-width: 0; background: #fff; }
+.sm-detail { width: 320px; overflow: auto; padding: 8px 10px; border-left: 1px solid var(--line); }
+.sm-detail h3, .sm-detail h4 { margin: 6px 0 4px; }
+.sm-shot { max-width: 100%; max-height: 360px; border: 1px solid var(--line); border-radius: 6px; }
+.sm-tree { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+.sm-tree li { padding: 2px 0; border-bottom: 1px solid var(--line); word-break: break-all; }
+.notif .tl-head { cursor: default; }
+.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }

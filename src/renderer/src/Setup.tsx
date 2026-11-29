@@ -38,7 +38,18 @@ export function Setup({
           return (
             <li key={id} className={p?.state ?? 'waiting'}>
               <span className="dot" /> {label}
-              {p?.state === 'failed' && <div className="error">{p.message}</div>}
+              {p?.state === 'failed' && (
+                <div className="error">
+                  {p.message}
+                  {p.fix?.length ? (
+                    <ol className="fix">
+                      {p.fix.map((line) => (
+                        <li key={line}>{line}</li>
+                      ))}
+                    </ol>
+                  ) : null}
+                </div>
+              )}
             </li>
           )
         })}

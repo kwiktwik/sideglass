@@ -1,11 +1,24 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { generateSPKIFingerprint } from 'mockttp'
+import { arch } from 'node:os'
 import { join } from 'node:path'
 import { installSystemCa, loadOrCreateCa, type CaFiles } from './certificate'
 import { CAPTURE_PIN, LockKeeper } from './lock'
-import { capturePhoneFor, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
+import {
+  capturePhoneFor,
+  ensureAvd,
+  IMAGE_ABI,
+  ramdiskOf,
+  sdkVersion,
+  startEmulator,
+  stopEmulator,
+  virtualPhoneUnsupported,
+  type RunningEmulator,
+} from './emulator'
+import { explainSetupFailure, virtualizationError } from './setup-errors'
+import type { ErrorClass } from './analytics-schema'
 import { fromHar } from './har'
 import { compareSessionCalls } from './compare-sessions'
 import { History, type HistoryFilter } from './history'
@@ -36,11 +49,13 @@ import { Attributor } from './attrib'
 import { ensureDirectAppStarts, Hooks, waitForSettledRuntime, type HooksSnapshot } from './hooks'
 import { Timeline } from './timeline'
 import { Logcat, type LogLine } from './logcat'
+import { NotificationLog } from './notifications'
 import { classifyRefusal, type Refusal } from './refusal'
 import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { Mirror } from './mirror'
 import { Recorder, type RecordingState } from './recorder'
 import type { Sdk } from './sdk'
+import { ScreenMap, parseResumedActivity } from './screen-map'
 import type { PhoneSpec } from './emulator'
 import type { Device, LaunchOptions, LaunchResult, PhoneMode, Settings } from '../shared'
 import type { ProxyRule } from './rules'
@@ -69,12 +84,21 @@ export interface Progress {
   step: StepId
   state: 'running' | 'done' | 'failed'
   message: string
+  /** Failed only: the analytics class of the cause, so the window and `setup_step_failed` agree. */
+  errorClass?: ErrorClass
+  /** Failed only: what to do about it, one to three steps for this OS. Empty for an unknown cause. */
+  fix?: string[]
 }
 
 /** Everything one capture session needs, set up in order with progress for the UI. */
 export class Session extends EventEmitter {
   readonly proxy = new CaptureProxy()
   readonly timeline = new Timeline()
+  /** The screens visited, saved under `screenmaps/<history id>` as they appear. */
+  readonly screens = new ScreenMap()
+  private screenTimers: NodeJS.Timeout[] = []
+  private screenChain: Promise<unknown> = Promise.resolve()
+  private readonly startedId = `${Date.now()}`
   private attrib: Attributor | null = null
   private lock: LockKeeper | null = null
   private runtimeTimer: NodeJS.Timeout | null = null
@@ -88,6 +112,7 @@ export class Session extends EventEmitter {
   device: Adb | null = null
   screen: Mirror | null = null
   logcat: Logcat | null = null
+  notifications: NotificationLog | null = null
   readonly schema = new ProtoSchema()
   private history: History | null = null
   /** HAR files opened in this session, so their rows can be inspected like a live exchange. */
@@ -137,8 +162,8 @@ export class Session extends EventEmitter {
   /** Rooted mode: adbd was not root before we started, so it goes back to normal on stop. */
   private unrootOnStop = false
 
-  private progress(step: StepId, state: Progress['state'], message: string): void {
-    this.emit('progress', { step, state, message } satisfies Progress)
+  private progress(step: StepId, state: Progress['state'], message: string, failure?: Pick<Progress, 'errorClass' | 'fix'>): void {
+    this.emit('progress', { step, state, message, ...failure } satisfies Progress)
   }
 
   private log = (line: string): void => {
@@ -152,7 +177,8 @@ export class Session extends EventEmitter {
       this.progress(step, 'done', label)
       return out
     } catch (error) {
-      this.progress(step, 'failed', `${label}: ${(error as Error).message}`)
+      const why = explainSetupFailure(error)
+      this.progress(step, 'failed', `${label}: ${why.message}`, { errorClass: why.errorClass, fix: why.fix })
       throw error
     }
   }
@@ -201,11 +227,22 @@ export class Session extends EventEmitter {
       this.emit('logcat', lines)
     })
     this.logcat.start()
+    this.notifications = new NotificationLog(adb, {
+      requests: () => this.proxy.exchanges.values(),
+      input: (at) => this.timeline.match(at),
+    })
+    this.notifications.on('notification', (n) => this.emit('notification', n))
+    this.notifications.start()
     this.progress('ready', 'done', 'Ready')
   }
 
   private async startVirtual(sdk: Sdk, ca: CaFiles, port: number): Promise<Adb> {
-    await this.step('avd', 'Preparing virtual phone', () => ensureAvd(sdk, this.phone, this.log))
+    await this.step('avd', 'Preparing virtual phone', async () => {
+      // Checked when the phone is chosen too, but KVM access can change after (a group removed, a reboot without VT-x).
+      const why = virtualPhoneUnsupported()
+      if (why) throw virtualizationError(process.platform, why, arch())
+      await ensureAvd(sdk, this.phone, this.log)
+    })
     const stock = ramdiskOf(sdk, this.phone)
     const cachedFile = existsSync(stock) ? cachedRamdiskPath(this.dataDir, stock) : ''
     const cached = cachedFile && ramdiskUsable(cachedFile) ? cachedFile : ''
@@ -734,6 +771,114 @@ export class Session extends EventEmitter {
     }
   }
 
+  private get screenMapId(): string {
+    return this.history?.sessionId ?? this.startedId
+  }
+
+  private screenMapDir(id: string): string {
+    return join(this.dataDir, 'screenmaps', id.replace(/[^\w-]/g, ''))
+  }
+
+  /**
+   * Look at the phone's screen once: foreground activity, UI tree and a screenshot. A new screen or a move
+   * between screens is added to the map and saved. Looks are queued, because uiautomator runs one dump at a time.
+   */
+  captureScreen(): Promise<{ changed: boolean; node: string | null }> {
+    const run = async () => {
+      const adb = this.requireAdb()
+      const at = Date.now()
+      const [resumed, xml] = await Promise.all([
+        adb.shell('dumpsys activity activities | grep -E "ResumedActivity"', 10_000).catch(() => ''),
+        adb.shell('uiautomator dump /sdcard/sg-map.xml >/dev/null 2>&1; cat /sdcard/sg-map.xml; rm -f /sdcard/sg-map.xml', 30_000).catch(() => ''),
+      ])
+      const png = await adb.execBuffer(['exec-out', 'screencap', '-p'], 20_000).catch(() => undefined)
+      const seen = this.screens.observe({ at, activity: parseResumedActivity(resumed), xml, png }, this.timeline.inputs)
+      if (!seen) return { changed: false, node: null }
+      this.saveScreenMap()
+      if (seen.changed) this.emit('screen-map', this.screenMapData())
+      return { changed: seen.changed, node: seen.node.id }
+    }
+    const next = this.screenChain.then(run, run)
+    this.screenChain = next.catch(() => undefined)
+    return next
+  }
+
+  /** Write the map with every screen's calls and the latest screenshots. */
+  private saveScreenMap(): void {
+    if (!this.screens.nodes.size) return
+    try {
+      this.screens.refreshCalls(this.proxy.exchanges.values())
+      this.screens.save(this.screenMapDir(this.screenMapId))
+    } catch (error) {
+      this.log(`Could not save the screen map: ${(error as Error).message}`)
+    }
+  }
+
+  /** After a tap, swipe or key: look once the screen has settled, and again for a slow transition. */
+  screenMapSoon(): void {
+    if (!this.device) return
+    this.screenTimers.forEach(clearTimeout)
+    this.screenTimers = [1200, 3500].map((ms) => setTimeout(() => void this.captureScreen().catch(() => undefined), ms))
+  }
+
+  /** The map of this session, or of a saved one. Calls are filled in from the live capture or the history. */
+  screenMapData(sessionId?: string) {
+    const live = !sessionId || sessionId === this.screenMapId
+    const map = live ? this.screens : ScreenMap.load(this.screenMapDir(sessionId))
+    if (live) for (const node of map.nodes.values()) map.callsOf(node, this.proxy.exchanges.values())
+    return map.data()
+  }
+
+  /** One screen of this session or a saved one: its screenshot and the elements it had. */
+  screenMapNode(id: string, sessionId?: string) {
+    const live = !sessionId || sessionId === this.screenMapId
+    const map = live ? this.screens : ScreenMap.load(this.screenMapDir(sessionId))
+    const node = map.nodes.get(id)
+    if (!node) return null
+    const calls = live ? map.callsOf(node, this.proxy.exchanges.values()) : node.requestIds
+    const requests = calls.flatMap((rid) => {
+      const found = this.getExchange(rid)
+      return found ? [summarize(found)] : []
+    })
+    return { node, shot: map.shots.get(id)?.toString('base64') ?? null, requests }
+  }
+
+  /** The whole map as one JSON document: screens with their UI tree, screenshot and calls, and the moves between them. */
+  exportScreenMap(sessionId?: string) {
+    const data = this.screenMapData(sessionId)
+    return {
+      format: 'sideglass-screen-map',
+      version: 1,
+      session: sessionId ?? this.screenMapId,
+      exportedAt: new Date().toISOString(),
+      screens: data.nodes.map((n) => {
+        const full = this.screenMapNode(n.id, sessionId)
+        return {
+          id: n.id,
+          activity: n.activity,
+          structureHash: n.hash,
+          firstSeen: new Date(n.firstAt).toISOString(),
+          ui: n.ui,
+          screenshotPng: full?.shot ?? null,
+          calls: (full?.requests ?? []).map((r) => ({ id: r.id, method: r.method, url: r.url, status: r.status ?? null, at: r.startedAt })),
+        }
+      }),
+      moves: data.edges.map((e) => ({ order: e.seq + 1, from: e.from, to: e.to, at: new Date(e.at).toISOString(), input: e.label })),
+    }
+  }
+
+  /** Earlier sessions that have a saved screen map, newest first. This session's own map is already on screen. */
+  screenMapSessions(): string[] {
+    try {
+      return readdirSync(join(this.dataDir, 'screenmaps'))
+        .filter((id) => id !== this.screenMapId)
+        .sort()
+        .reverse()
+    } catch {
+      return []
+    }
+  }
+
   hooksState(): HooksSnapshot {
     const live = this.hooks?.snapshot()
     if (!live) return { enabled: this.hooksEnabled, ready: false, starting: false, message: '', rooted: this.rooted }
@@ -939,6 +1084,9 @@ export class Session extends EventEmitter {
   }
 
   private async finishStop(): Promise<void> {
+    this.screenTimers.forEach(clearTimeout)
+    this.screenTimers = []
+    this.saveScreenMap()
     // Before the emulator goes: a recording left running would keep its file open.
     await this.recorder?.discard().catch(() => undefined)
     this.recorder = null
@@ -955,6 +1103,7 @@ export class Session extends EventEmitter {
     this.runtimeTimer = null
     this.screen?.stop()
     this.logcat?.stop()
+    this.notifications?.stop()
     if (this.emulator) await stopEmulator(this.emulator)
     await this.proxy.stop()
   }
