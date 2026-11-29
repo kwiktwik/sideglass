@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import type { Adb } from './adb'
 import { AGENT_SOURCE } from './agent'
 import { fridaArch, fridaServerBinary } from './frida'
+import type { QuicState } from './quic'
 
 /** Non-standard port, so apps that scan for Frida's default port 27042 find nothing. */
 const SERVER_PORT = 27091
@@ -17,6 +18,8 @@ export interface HooksSnapshot {
   message: string
   /** The phone has root, so hooks can run at all. Set by the session; absent in the hooks' own events. */
   rooted?: boolean
+  /** HTTP/3 (UDP 443) is being rejected on the phone so apps fall back to TCP. Set by the session. */
+  quic?: QuicState
 }
 
 export interface HooksEvents {

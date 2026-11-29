@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- HTTP/3 handling: on a rooted phone, UDP 443 is rejected so QUIC apps fall back to TCP and show in the capture. The Phone bar shows **QUIC off** (or **QUIC not blocked**), `status` reports it, and a new `block_quic` MCP tool turns it on or off.
 - Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `cloud/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud accounts: email magic link, Google and GitHub, a personal workspace, device-code sign-in from the desktop (token in the OS keychain, sign-out revokes it), workspace API tokens, entitlements, hosted checkout and billing portal, webhooks with a seven-day grace period, downgrade that pauses rather than deletes, versioned terms, deletion with an email, and an admin suspend that stops watches and cloud phones. The desktop app still runs with no account and no network, and Settings shows the last known plan when offline.
 - Tracked Play apps with listing snapshots and one change event per changed field, APK fact extraction and version diffs (obfuscated renames dropped, secrets masked), multi-tenant cloud watches with plan limits, host safety caps, encrypted credentials, alert channels, and a weekly digest that cites each change.

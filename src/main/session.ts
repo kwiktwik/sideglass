@@ -39,6 +39,7 @@ import { Logcat, type LogLine } from './logcat'
 import { classifyRefusal, type Refusal } from './refusal'
 import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { Mirror } from './mirror'
+import { blockQuic, unblockQuic, type QuicState } from './quic'
 import { Recorder, type RecordingState } from './recorder'
 import type { Sdk } from './sdk'
 import type { PhoneSpec } from './emulator'
@@ -136,6 +137,9 @@ export class Session extends EventEmitter {
   private deviceAbi = IMAGE_ABI
   /** Rooted mode: adbd was not root before we started, so it goes back to normal on stop. */
   private unrootOnStop = false
+  /** Whether UDP 443 is rejected on the phone, so HTTP/3 apps fall back to TCP and show up. */
+  private quic: QuicState = { state: 'off' }
+  private quicAdb: Adb | null = null
 
   private progress(step: StepId, state: Progress['state'], message: string): void {
     this.emit('progress', { step, state, message } satisfies Progress)
@@ -181,6 +185,7 @@ export class Session extends EventEmitter {
     this.log(`Proxy listening on 127.0.0.1:${port}`)
     const adb = this.mode === 'usb' ? await this.startUsb(sdk, ca, port) : await this.startVirtual(sdk, ca, port)
     this.device = adb
+    if (this.rooted) await this.forceTcp(adb)
     if (this.rooted) {
       this.attrib = new Attributor(adb)
       this.proxy.lookupApp = (host, port) => this.attrib!.lookup(host, port)
@@ -371,6 +376,33 @@ export class Session extends EventEmitter {
     return adb
   }
 
+  /** Reject UDP 443 so QUIC clients fall back to HTTP/2 over TCP, which the proxy captures. */
+  async setQuicBlocked(on: boolean): Promise<QuicState> {
+    const adb = this.requireAdb()
+    if (on) await this.forceTcp(adb)
+    else {
+      await unblockQuic(adb)
+      this.quic = { state: 'off' }
+      this.emit('hooks-state', this.hooksState())
+    }
+    return this.quic
+  }
+
+  private async forceTcp(adb: Adb): Promise<void> {
+    this.quicAdb = adb
+    this.quic = await blockQuic(adb).catch((e: Error) => ({ state: 'unavailable', reason: e.message }) as QuicState)
+    if (this.quic.state === 'blocked') {
+      this.log('HTTP/3 (QUIC) is blocked on the phone, so apps fall back to HTTP/2 over TCP and their calls show.')
+    } else {
+      this.log(
+        'Could not block HTTP/3 on this phone' +
+          (this.quic.state === 'unavailable' && this.quic.reason ? ` (${this.quic.reason})` : '') +
+          '. Apps that use QUIC and ignore the proxy settings may not show their calls.',
+      )
+    }
+    this.emit('hooks-state', this.hooksState())
+  }
+
   /** USB mode: open the phone's security settings, where the user installs our CA. */
   async openCertificateSettings(): Promise<void> {
     await this.requireAdb().shell('am start -a android.settings.SECURITY_SETTINGS')
@@ -382,7 +414,7 @@ export class Session extends EventEmitter {
     // Chrome uses its own root list, not the system store: tell it to accept our CA's key,
     // and skip its welcome and sign-in screens, which get in the way of a test phone.
     const spki = await generateSPKIFingerprint(ca.cert)
-    const flags = `chrome --disable-fre --no-default-browser-check --no-first-run --ignore-certificate-errors-spki-list=${spki}`
+    const flags = `chrome --disable-fre --disable-quic --no-default-browser-check --no-first-run --ignore-certificate-errors-spki-list=${spki}`
     await adb
       .shell(
         `echo '${flags}' > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line` +
@@ -736,8 +768,8 @@ export class Session extends EventEmitter {
 
   hooksState(): HooksSnapshot {
     const live = this.hooks?.snapshot()
-    if (!live) return { enabled: this.hooksEnabled, ready: false, starting: false, message: '', rooted: this.rooted }
-    return { ...live, enabled: this.hooksEnabled, rooted: this.rooted }
+    if (!live) return { enabled: this.hooksEnabled, ready: false, starting: false, message: '', rooted: this.rooted, quic: this.quic }
+    return { ...live, enabled: this.hooksEnabled, rooted: this.rooted, quic: this.quic }
   }
 
   async pidOf(pkg: string): Promise<number | null> {
@@ -926,6 +958,11 @@ export class Session extends EventEmitter {
     const hooks = this.hooks
     this.hooks = null
     await hooks?.stop().catch(() => undefined)
+    const quicAdb = this.quicAdb
+    this.quicAdb = null
+    this.quic = { state: 'off' }
+    // Give the phone UDP 443 back; a USB or network phone keeps the rule until it restarts otherwise.
+    if (quicAdb && this.mode === 'usb') await unblockQuic(quicAdb).catch(() => undefined)
     const routed = this.routed
     this.routed = null
     if (!routed) return
