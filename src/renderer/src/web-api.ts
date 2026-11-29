@@ -68,6 +68,12 @@ const CHANNELS: Record<string, string> = {
   stopRecording: 'record:stop',
 }
 
+const labUpdateState = {
+  status: 'disabled',
+  currentVersion: '',
+  disabledReason: 'This lab server is updated on the server.',
+} as const
+
 /** The phone's base path: /d/3/ for slot 3. */
 function basePath(): string {
   const match = /^\/d\/(\d+)\//.exec(location.pathname)
@@ -188,6 +194,12 @@ export function installWebApi(): void {
       return file ? invoke('har:open', await upload(file)) : null
     },
     copyText: (text: string) => navigator.clipboard.writeText(text),
+    // The lab server is updated on the server, not from the browser: auto-update is desktop only.
+    updateState: async () => labUpdateState,
+    checkForUpdates: async () => labUpdateState,
+    installUpdate: async () => ({ started: false, decision: { kind: 'now' } }),
+    cancelUpdateInstall: async () => undefined,
+    openReleaseNotes: async () => undefined,
     on: (channel: string, cb: (...args: unknown[]) => void) => {
       let set = listeners.get(channel)
       if (!set) listeners.set(channel, (set = new Set()))

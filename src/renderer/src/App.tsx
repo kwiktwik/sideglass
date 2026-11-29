@@ -11,6 +11,7 @@ import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
 import { WatchersButton } from './Watch'
 import { UpstreamBadge } from './NetworkExit'
+import { UpdateToast } from './Update'
 
 type Tab = 'requests' | 'timeline' | 'logs' | 'refused' | 'storage' | 'code'
 
@@ -98,6 +99,7 @@ export function App() {
         <h1>Sideglass</h1>
         <p className="muted">Which phone should Sideglass watch? You can change this later in Settings.</p>
         <PhoneChoice initial={settings} saveLabel="Continue" onSave={choose} />
+        <UpdateToast />
       </div>
     )
   }
@@ -114,6 +116,7 @@ export function App() {
           onRetry={() => void window.api.start()}
           onChangePhone={() => setShowSettings(true)}
         />
+        <UpdateToast />
         {dialog}
       </>
     )
@@ -207,6 +210,7 @@ export function App() {
           if (pkg && settings.phone === 'virtual') setFocusApp(pkg)
         }}
       />
+      <UpdateToast />
       {dialog}
     </div>
   )

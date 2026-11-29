@@ -37,6 +37,7 @@
     "@yume-chan/scrcpy": "^2.3.0",
     "@yume-chan/scrcpy-decoder-webcodecs": "^2.5.3",
     "@yume-chan/stream-extra": "^2.6.1",
+    "electron-updater": "^6.8.11",
     "frida": "17.26.2",
     "frida-java-bridge": "^7.0.13",
     "https-proxy-agent": "7.0.6",

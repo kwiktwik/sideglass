@@ -4,6 +4,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, Notificati
 import { Controller, unusedFolderIn, type Host } from './controller'
 import { startMcpHttp } from './mcp'
 import { appendLog, installQuietLog } from './quiet'
+import { Updater } from './updater'
 import type { TokenCipher } from './watcher'
 
 let window: BrowserWindow | null = null
@@ -158,12 +159,28 @@ for (const [channel, handler] of Object.entries(controller.handlers)) {
   ipcMain.handle(channel, (_, ...args: unknown[]) => handler(...args))
 }
 
+// Auto-update (desktop only; the lab server has none). Restarts only on the user's say-so.
+const updater = new Updater({
+  activity: () => controller.activity(),
+  prepareForQuit: () => stopSessionForUpdate(),
+  quitAborted: () => {
+    stopped = false
+    stopping = null
+  },
+  send,
+  log: (line) => controller.log(line),
+})
+for (const [channel, handler] of Object.entries(updater.handlers)) {
+  ipcMain.handle(channel, (_, ...args: unknown[]) => handler(...args))
+}
+
 app.whenReady().then(() => {
   const logFile = controller.logFile
   installQuietLog(logFile)
   appendLog(logFile, `Sideglass ${new Date().toISOString()}`)
   controller.init()
   createWindow()
+  updater.start()
   // MCP for agents (Claude Code, Cursor...), on this computer only. SIDEGLASS_MCP=0 turns it off.
   if (process.env.SIDEGLASS_MCP !== '0') {
     startMcpHttp(controller, { dataDir: app.getPath('userData'), log: (line) => controller.log(line) }).catch((error: Error) =>
@@ -198,7 +215,18 @@ function stopSessionThenQuit(): Promise<void> {
   })()
   return stopping
 }
+/**
+ * "Restart to update": stop the session the same way, but let electron-updater do the quitting.
+ * With `stopped` set, neither handler below holds or re-issues the quit it starts.
+ */
+async function stopSessionForUpdate(): Promise<void> {
+  updater.stop()
+  await controller.stop(8_000)
+  stopped = true
+}
 app.on('window-all-closed', () => {
+  // The update's own quit closes the windows first (Squirrel.Mac); it finishes the quit itself.
+  if (stopped) return
   void stopSessionThenQuit()
 })
 app.on('before-quit', (event) => {
