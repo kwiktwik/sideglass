@@ -2,6 +2,12 @@ import type { PlanId } from './plans'
 
 export interface User {
   id: string
+  /**
+   * thecurio-auth's user id (UUIDv7, the same person in every KwikTwik app). Accounts are keyed on it.
+   * Null only on rows made before sign-in moved to thecurio-auth; the first auth sign-in with that
+   * verified email sets it.
+   */
+  authUserId: string | null
   email: string
   name: string | null
   createdAt: number
@@ -38,18 +44,6 @@ export interface Session {
   revokedAt: number | null
 }
 
-export interface MagicLink {
-  id: string
-  email: string
-  tokenHash: string
-  /** Set when this link may create an account. Null for an existing user. */
-  legal: User['legal'] | null
-  next: string
-  createdAt: number
-  expiresAt: number
-  usedAt: number | null
-}
-
 export interface DeviceGrant {
   id: string
   userCode: string
@@ -62,16 +56,6 @@ export interface DeviceGrant {
   workspaceId: string | null
   /** One-time session token, sealed with the workspace key, cleared when the device polls it. */
   sessionToken: string | null
-}
-
-export interface OAuthState {
-  id: string
-  provider: 'google' | 'github'
-  state: string
-  legal: User['legal'] | null
-  next: string
-  createdAt: number
-  expiresAt: number
 }
 
 export interface ApiToken {

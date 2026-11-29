@@ -2,15 +2,16 @@ import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
-import { adminSignInPage, adminWorkspacePage, appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, signInPage, watchesPage } from './pages'
-import type { CloudService, Principal } from './service'
+import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
+import { adminSignInPage, adminWorkspacePage, appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, watchesPage, welcomePage } from './pages'
+import { safeNext, type CloudService, type Principal } from './service'
 
 /** HTTP API and the small dashboard. JSON under /v1. HTML everywhere else. */
 
 type Env = { Bindings: { cloud: CloudService }; Variables: { principal: Principal | null } }
 type C = Context<Env>
 
-const app = new Hono<Env>({ strict: false })
+export const app = new Hono<Env>({ strict: false })
 
 export async function handle(request: Request, cloud: CloudService): Promise<Response> {
   return app.fetch(request, { cloud })
@@ -28,6 +29,23 @@ app.notFound(() => {
   throw new CloudError(404, 'route', 'No such page.')
 })
 
+/** Posts that set the session cookie. Checked even though the browser has no cookie yet (login CSRF). */
+const SETS_SESSION = new Set(['/auth/session'])
+
+// A browser request that changes something with our session cookie, or that sets one, must come from
+// our own pages. SameSite=Lax keeps the cookie off cross-site posts; this also refuses another Origin.
+// A request without Origin (the desktop app, curl, webhooks) is allowed.
+app.use('*', async (c, next) => {
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && (sessionOf(c) || SETS_SESSION.has(c.req.path))) {
+    const origin = c.req.header('origin')
+    const own = [new URL(c.req.url).origin, cloudOf(c).origin]
+    if ((origin && !own.includes(origin)) || c.req.header('sec-fetch-site') === 'cross-site') {
+      throw new CloudError(403, 'origin', 'This request came from another site.')
+    }
+  }
+  await next()
+})
+
 // --- request bodies ---
 
 /** A field the service checks itself: a string, or '' for anything else. */
@@ -37,9 +55,13 @@ const object = z.record(z.string(), z.unknown())
 
 const bodies = {
   magicLink: z.object({ email: anything, legal: anything, next: anything }),
-  token: z.object({ token: text }),
-  oauthStart: z.object({ provider: anything, legal: anything, next: anything }),
-  oauthCallback: z.object({ provider: anything, code: anything, state: anything }),
+  session: z.object({
+    credential: z.discriminatedUnion('provider', [
+      z.object({ provider: z.literal('email'), token: z.string().min(1).max(200) }),
+      z.object({ provider: z.literal('web'), code: z.string().min(1).max(200) }),
+    ]),
+    next: anything,
+  }),
   deviceToken: z.object({ device_code: text }),
   deviceApprove: z.object({ user_code: text }),
   blockRequest: z.object({ host: anything, email: anything, note: anything }),
@@ -76,30 +98,51 @@ app.get('/legal/terms', () => html(policyPage(policies()[0])))
 app.get('/legal/privacy', () => html(policyPage(policies()[1])))
 app.get('/legal/acceptable-use', () => html(policyPage(policies()[2])))
 
-app.get('/', (c) => html(signInPage('', c.req.query('next') ?? '')))
-app.get('/login', (c) => html(signInPage('', c.req.query('next') ?? '')))
+app.get('/', (c) => html(signInPage('', c.req.query('next') ?? '', signInOptions(c))))
+app.get('/login', (c) => html(signInPage('', c.req.query('next') ?? '', signInOptions(c))))
 app.post('/login', async (c) => {
   const form = await formOf(c.req.raw)
-  const legal = form.accept === 'yes' ? { terms: form.terms || LEGAL.terms, privacy: form.privacy || LEGAL.privacy, aup: form.aup || LEGAL.aup } : undefined
-  await cloudOf(c).requestMagicLink({ email: form.email, legal, next: form.next })
-  return html(checkEmailPage())
+  const legal = acceptedIn(form)
+  await cloudOf(c).requestMagicLink({ email: form.email, legal, next: form.next, ip: clientIp(c) })
+  return html(checkEmailPage(), 200, signupCookie({ legal, next: form.next }, isHttps(c)))
 })
 
-app.get('/auth/magic', async (c) => {
-  const consumed = await cloudOf(c).consumeMagicLink(c.req.query('token') ?? '')
-  return redirect(consumed.next || '/dashboard', sessionCookie(consumed.token, isHttps(c)))
-})
-
-app.post('/auth/:provider{google|github}', async (c) => {
+// Google is thecurio-auth's central sign-in. It comes back to /auth/callback#thecurio_code=…
+app.post('/auth/google', async (c) => {
+  if (!cloudOf(c).auth) throw new CloudError(503, 'auth', 'Sign-in is not set up on this server.')
   const form = await formOf(c.req.raw)
-  const legal = form.accept === 'yes' ? { terms: form.terms, privacy: form.privacy, aup: form.aup } : undefined
-  const started = await cloudOf(c).startOAuth({ provider: c.req.param('provider'), legal, next: form.next })
-  return redirect(started.url)
+  const start = new URL('/google/start', AUTH_WEB_ORIGIN)
+  start.searchParams.set('app', AUTH_APP_ID)
+  start.searchParams.set('return', `${cloudOf(c).origin}/auth/callback`)
+  return redirect(start.toString(), signupCookie({ legal: acceptedIn(form), next: form.next }, isHttps(c)))
 })
 
-app.get('/auth/:provider{google|github}/callback', async (c) => {
-  const consumed = await cloudOf(c).finishOAuth({ provider: c.req.param('provider'), code: c.req.query('code') ?? null, state: c.req.query('state') ?? null })
-  return redirect(consumed.next || '/dashboard', sessionCookie(consumed.token, isHttps(c)))
+// The magic link (/auth/magic#token=…) and the Google return (/auth/callback#thecurio_code=…) carry their
+// credential in the fragment, which no server or log sees. The page script posts it to /auth/session.
+app.get('/auth/magic', () => html(signInFinishPage()))
+app.get('/auth/callback', () => html(signInFinishPage()))
+app.get('/assets/signin.js', () => new Response(SIGNIN_JS, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' } }))
+app.post('/auth/session', async (c) => {
+  // Only the page script posts here, as JSON. A form or text/plain post from another page is refused.
+  if (!(c.req.header('content-type') ?? '').includes('application/json')) throw new CloudError(415, 'json', 'Send the sign-in as JSON.')
+  const input = await body(c, bodies.session)
+  const signup = signupOf(c)
+  const signedIn = await cloudOf(c).signIn(input.credential, signup?.legal)
+  const next = signedIn.account ? safeNext(input.next || signup?.next) : `/welcome?next=${encodeURIComponent(safeNext(input.next || signup?.next))}`
+  const response = json({ next })
+  response.headers.append('set-cookie', sessionCookie(signedIn.token, signedIn.expiresAt, isHttps(c)))
+  response.headers.append('set-cookie', clearedCookie(SIGNUP, isHttps(c)))
+  return response
+})
+
+// Signed in with thecurio-auth but no Sideglass account yet: accept the policies to make it.
+app.get('/welcome', (c) => html(welcomePage(safeNext(c.req.query('next')))))
+app.post('/welcome', async (c) => {
+  const form = await formOf(c.req.raw)
+  const cookie = sessionOf(c)
+  if (!cookie) return redirect('/login')
+  await cloudOf(c).acceptSignup(cookie, acceptedIn(form))
+  return redirect(safeNext(form.next))
 })
 
 app.get('/device', (c) => html(devicePage(c.req.query('code') ?? '')))
@@ -113,15 +156,12 @@ app.post('/device/approve', async (c) => {
 app.post('/logout', async (c) => {
   const cookie = sessionOf(c)
   if (cookie) await cloudOf(c).signOut(cookie)
-  return redirect('/login', 'sg_session=; HttpOnly; Path=/; Max-Age=0')
+  return redirect('/login', clearedCookie(SESSION, isHttps(c)))
 })
 
 // --- sign-in API, webhooks, cron: no principal ---
 
-app.post('/v1/auth/magic-link', async (c) => json(await cloudOf(c).requestMagicLink(await body(c, bodies.magicLink))))
-app.post('/v1/auth/magic-link/consume', async (c) => json(await cloudOf(c).consumeMagicLink((await body(c, bodies.token)).token)))
-app.post('/v1/auth/oauth/start', async (c) => json(await cloudOf(c).startOAuth(await body(c, bodies.oauthStart))))
-app.post('/v1/auth/oauth/callback', async (c) => json(await cloudOf(c).finishOAuth(await body(c, bodies.oauthCallback))))
+app.post('/v1/auth/magic-link', async (c) => json(await cloudOf(c).requestMagicLink({ ...(await body(c, bodies.magicLink)), ip: clientIp(c) })))
 app.post('/v1/auth/device', async (c) => json(await cloudOf(c).startDevice()))
 app.post('/v1/auth/device/token', async (c) => json(await cloudOf(c).pollDevice((await body(c, bodies.deviceToken)).device_code)))
 app.post('/v1/auth/device/approve', async (c) => {
@@ -198,8 +238,23 @@ app.all('/v1/admin/*', () => {
 app.use('*', async (c, next) => {
   const path = c.req.path
   const needs = path.startsWith('/v1/') || path.startsWith('/dashboard') || path.startsWith('/account')
-  c.set('principal', needs ? await cloudOf(c).principalFromAuthorization(c.req.header('authorization') ?? null, sessionOf(c)) : null)
+  const cookie = sessionOf(c)
+  if (!needs || bearer(c) || !cookie) {
+    c.set('principal', needs ? await cloudOf(c).principalFromAuthorization(c.req.header('authorization') ?? null, cookie) : null)
+    await next()
+    return
+  }
+  // A browser: thecurio-auth's session, slid when it is close to expiry.
+  let session: Awaited<ReturnType<CloudService['browserSession']>>
+  try {
+    session = await cloudOf(c).browserSession(cookie)
+  } catch (error) {
+    if (isCloudError(error) && error.code === 'signup' && c.req.method === 'GET' && !path.startsWith('/v1/')) return redirect(`/welcome?next=${encodeURIComponent(safeNext(path))}`)
+    throw error
+  }
+  c.set('principal', session.principal)
   await next()
+  if (session.refreshed) c.res.headers.append('set-cookie', sessionCookie(session.refreshed.token, session.refreshed.expiresAt, isHttps(c)))
 })
 
 const who = (c: C): Principal => {
@@ -421,12 +476,62 @@ function isHttps(c: C): boolean {
   return new URL(c.req.url).protocol === 'https:'
 }
 
-function sessionCookie(token: string, secure: boolean): string {
-  return `sg_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${30 * 86_400}${secure ? '; Secure' : ''}`
+const SESSION = 'sg_session'
+/** The policies accepted on the sign-in page and where to go after, kept until the account exists. */
+const SIGNUP = 'sg_signup'
+const SIGNUP_MAX_AGE = 30 * 60
+
+/**
+ * Over https a cookie is `__Host-`: Secure, host-only, Path=/, so no other host can set or shadow it.
+ * Plain http (`wrangler dev` on localhost) cannot carry that prefix.
+ */
+function cookieName(name: string, secure: boolean): string {
+  return secure ? `__Host-${name}` : name
+}
+
+/** The thecurio-auth session token, for as long as auth keeps the session. */
+function sessionCookie(token: string, expiresAt: number, secure: boolean): string {
+  const maxAge = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))
+  return `${cookieName(SESSION, secure)}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
+}
+
+function clearedCookie(name: string, secure: boolean): string {
+  return `${cookieName(name, secure)}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`
+}
+
+function signupCookie(input: { legal: { terms: string; privacy: string; aup: string } | undefined; next: string | undefined }, secure: boolean): string {
+  const value = encodeURIComponent(JSON.stringify({ legal: input.legal ?? null, next: safeNext(input.next) }))
+  return `${cookieName(SIGNUP, secure)}=${value}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SIGNUP_MAX_AGE}${secure ? '; Secure' : ''}`
+}
+
+const signupSchema = z.object({ legal: z.object({ terms: z.string(), privacy: z.string(), aup: z.string() }).nullable(), next: z.string() })
+
+function signupOf(c: C): z.output<typeof signupSchema> | null {
+  const raw = readCookie(c.req.header('cookie') ?? null, cookieName(SIGNUP, isHttps(c)))
+  if (!raw) return null
+  try {
+    const parsed = signupSchema.safeParse(JSON.parse(raw))
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
+}
+
+function acceptedIn(form: Record<string, string>): { terms: string; privacy: string; aup: string } | undefined {
+  return form.accept === 'yes' ? { terms: form.terms || LEGAL.terms, privacy: form.privacy || LEGAL.privacy, aup: form.aup || LEGAL.aup } : undefined
+}
+
+function clientIp(c: C): string | null {
+  return c.req.header('cf-connecting-ip') ?? null
+}
+
+/** Magic link needs email set up; Google needs thecurio-auth. */
+function signInOptions(c: C): { email: boolean; google: boolean } {
+  return { email: Boolean(cloudOf(c).mailer && cloudOf(c).auth), google: Boolean(cloudOf(c).auth) }
 }
 
 function sessionOf(c: C): string | null {
-  return readCookie(c.req.header('cookie') ?? null, 'sg_session')
+  return readCookie(c.req.header('cookie') ?? null, cookieName(SESSION, isHttps(c)))
 }
 
 function readCookie(header: string | null, name: string): string | null {

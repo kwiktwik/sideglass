@@ -16,8 +16,6 @@ import type {
   DeviceGrant,
   HeldAlert,
   HostBackoff,
-  MagicLink,
-  OAuthState,
   SdkRule,
   Session,
   ShareLink,
@@ -48,9 +46,16 @@ export interface Store {
   users: {
     byId(id: string): Promise<User | null>
     byEmail(email: string): Promise<User | null>
+    /** The account of a thecurio-auth person. */
+    byAuthUserId(authUserId: string): Promise<User | null>
     /** Scheduled: accounts whose deletion date has passed. */
     dueForDeletion(now: number): Promise<User[]>
     put(user: User): Promise<void>
+    /**
+     * A new account and its personal workspace, in one transaction: never one without the other.
+     * False when that person or email already has an account (another sign-in made it first).
+     */
+    create(user: User, workspace: Workspace): Promise<boolean>
     remove(id: string): Promise<void>
   }
   workspaces: {
@@ -70,12 +75,6 @@ export interface Store {
     put(session: Session): Promise<void>
     removeForUser(userId: string): Promise<void>
   }
-  magicLinks: {
-    put(link: MagicLink): Promise<void>
-    /** Marks an unused, unexpired link used in one statement. Null when it was already used, expired, or unknown, so only one caller wins. */
-    claim(tokenHash: string, now: number): Promise<MagicLink | null>
-    removeByHash(tokenHash: string): Promise<void>
-  }
   devices: {
     byHash(deviceHash: string): Promise<DeviceGrant | null>
     pendingByCode(userCode: string): Promise<DeviceGrant | null>
@@ -84,11 +83,6 @@ export interface Store {
     approve(grant: DeviceGrant): Promise<boolean>
     /** Clears the sealed session only if it is still `sealed`. True for exactly one caller. */
     takeSession(deviceHash: string, sealed: string): Promise<boolean>
-  }
-  oauthStates: {
-    put(state: OAuthState): Promise<void>
-    /** Deletes the state and returns it, in one statement, so a state is used once. */
-    take(provider: string, state: string): Promise<OAuthState | null>
   }
   /** Named leases across Worker invocations, such as the cron tick. */
   locks: {
@@ -235,6 +229,7 @@ type UserRow = typeof t.users.$inferSelect
 function toUser(row: UserRow): User {
   const user: User = {
     id: row.id,
+    authUserId: row.authUserId,
     email: row.email,
     name: row.name,
     createdAt: row.createdAt,
@@ -248,6 +243,7 @@ function toUser(row: UserRow): User {
 function fromUser(user: User): UserRow {
   return {
     id: user.id,
+    authUserId: user.authUserId,
     email: user.email,
     name: user.name,
     createdAt: user.createdAt,
@@ -256,6 +252,14 @@ function fromUser(user: User): UserRow {
     deletionRequestedAt: user.deletion?.requestedAt ?? null,
     deletionDueAt: user.deletion?.dueAt ?? null,
   }
+}
+
+/** D1 and node:sqlite both say "UNIQUE constraint failed", sometimes only on the cause. */
+function isUniqueViolation(error: unknown): boolean {
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (/UNIQUE constraint failed/i.test(current.message)) return true
+  }
+  return false
 }
 
 /** Drop fields the table does not have, and turn undefined into null, so a put writes exactly the columns. */
@@ -291,8 +295,21 @@ export function d1Store(binding: D1Database): Store {
         const row = first(await db.select().from(t.users).where(eq(t.users.email, email)))
         return row ? toUser(row) : null
       },
+      byAuthUserId: async (authUserId) => {
+        const row = first(await db.select().from(t.users).where(eq(t.users.authUserId, authUserId)))
+        return row ? toUser(row) : null
+      },
       dueForDeletion: async (now) => (await db.select().from(t.users).where(lte(t.users.deletionDueAt, now))).map(toUser),
       put: (user) => upsert(t.users, fromUser(user), t.users.id),
+      create: async (user, workspace) => {
+        try {
+          await db.batch([db.insert(t.users).values(rowFor(t.users, fromUser(user))), db.insert(t.workspaces).values(rowFor(t.workspaces, workspace))])
+          return true
+        } catch (error) {
+          if (isUniqueViolation(error)) return false
+          throw error
+        }
+      },
       remove: async (id) => {
         await db.delete(t.users).where(eq(t.users.id, id))
       },
@@ -321,21 +338,6 @@ export function d1Store(binding: D1Database): Store {
       },
     },
 
-    magicLinks: {
-      claim: async (tokenHash, now) =>
-        first(
-          await db
-            .update(t.magicLinks)
-            .set({ usedAt: now })
-            .where(and(eq(t.magicLinks.tokenHash, tokenHash), isNull(t.magicLinks.usedAt), gt(t.magicLinks.expiresAt, now)))
-            .returning(),
-        ),
-      put: (link) => upsert(t.magicLinks, link, t.magicLinks.id),
-      removeByHash: async (tokenHash) => {
-        await db.delete(t.magicLinks).where(eq(t.magicLinks.tokenHash, tokenHash))
-      },
-    },
-
     devices: {
       byHash: async (deviceHash) => first(await db.select().from(t.deviceGrants).where(eq(t.deviceGrants.deviceHash, deviceHash))),
       pendingByCode: async (userCode) =>
@@ -358,12 +360,6 @@ export function d1Store(binding: D1Database): Store {
           .returning({ id: t.deviceGrants.id })
         return done.length > 0
       },
-    },
-
-    oauthStates: {
-      put: (state) => upsert(t.oauthStates, state, t.oauthStates.id),
-      take: async (provider, state) =>
-        first(await db.delete(t.oauthStates).where(and(eq(t.oauthStates.provider, provider as OAuthState['provider']), eq(t.oauthStates.state, state))).returning()),
     },
 
     locks: {

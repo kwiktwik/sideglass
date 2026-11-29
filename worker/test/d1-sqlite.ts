@@ -66,8 +66,17 @@ export class SqliteD1 implements D1Database {
     return new Statement(this.db, query, [], this.delayMs)
   }
 
+  /** Batches wait for each other, as D1 runs each one alone. */
+  private batches: Promise<unknown> = Promise.resolve()
+
   /** D1 runs a batch as one transaction. */
-  async batch(statements: unknown[]): Promise<unknown[]> {
+  batch(statements: unknown[]): Promise<unknown[]> {
+    const run = this.batches.then(() => this.runBatch(statements))
+    this.batches = run.catch(() => undefined)
+    return run
+  }
+
+  private async runBatch(statements: unknown[]): Promise<unknown[]> {
     this.db.exec('BEGIN')
     try {
       const out = []

@@ -5,7 +5,6 @@ import type {
   BillingType,
   DeviceGrant,
   Listing,
-  OAuthState,
   RunDiff,
   SecretView,
   StoredHeader,
@@ -27,6 +26,7 @@ const bool = (name: string) => integer(name, { mode: 'boolean' })
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
+  authUserId: text('auth_user_id').unique(),
   email: text('email').notNull().unique(),
   name: text('name'),
   createdAt: integer('created_at').notNull(),
@@ -61,17 +61,6 @@ export const sessions = sqliteTable('sessions', {
   revokedAt: integer('revoked_at'),
 }, (t) => [index('sessions_user').on(t.userId)])
 
-export const magicLinks = sqliteTable('magic_links', {
-  id: text('id').primaryKey(),
-  email: text('email').notNull(),
-  tokenHash: text('token_hash').notNull().unique(),
-  legal: json<User['legal']>('legal'),
-  next: text('next').notNull(),
-  createdAt: integer('created_at').notNull(),
-  expiresAt: integer('expires_at').notNull(),
-  usedAt: integer('used_at'),
-})
-
 export const deviceGrants = sqliteTable('device_grants', {
   id: text('id').primaryKey(),
   userCode: text('user_code').notNull(),
@@ -84,16 +73,6 @@ export const deviceGrants = sqliteTable('device_grants', {
   workspaceId: text('workspace_id'),
   sessionToken: text('session_token'),
 }, (t) => [index('device_grants_code').on(t.userCode)])
-
-export const oauthStates = sqliteTable('oauth_states', {
-  id: text('id').primaryKey(),
-  provider: text('provider').$type<OAuthState['provider']>().notNull(),
-  state: text('state').notNull(),
-  legal: json<User['legal']>('legal'),
-  next: text('next').notNull(),
-  createdAt: integer('created_at').notNull(),
-  expiresAt: integer('expires_at').notNull(),
-}, (t) => [index('oauth_states_state').on(t.provider, t.state)])
 
 export const apiTokens = sqliteTable('api_tokens', {
   id: text('id').primaryKey(),

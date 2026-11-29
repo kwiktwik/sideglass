@@ -2,7 +2,7 @@ import { handle } from './app'
 import { HmacBilling, type BillingProvider } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { mailerFromEnv } from './mail'
-import { githubProvider, googleProvider } from './oauth'
+import { authClient, type AuthBinding } from './auth'
 import type { PlanId } from './plans'
 import { durableScheduler, WatchAlarmCore, type DurableObjectNamespaceLike, type DurableObjectStateLike } from './scheduler'
 import { CloudService, type DeletionQueue, type ExportBucket } from './service'
@@ -31,10 +31,8 @@ export interface Env {
   STRIPE_PRICE_PRO?: string
   STRIPE_PRICE_TEAM?: string
   STRIPE_PORTAL_CONFIGURATION?: string
-  GOOGLE_CLIENT_ID?: string
-  GOOGLE_CLIENT_SECRET?: string
-  GITHUB_CLIENT_ID?: string
-  GITHUB_CLIENT_SECRET?: string
+  /** thecurio-auth, entrypoint `SideglassAuth` (app `sideglass`): the person, sign-in and browser sessions. */
+  AUTH?: AuthBinding
 }
 
 interface ExecutionContext {
@@ -62,10 +60,7 @@ export function cloudFromEnv(env: Env, origin: string, options: { alarms?: boole
     scheduler: options.alarms === false ? undefined : durableScheduler(env.WATCH_ALARM),
     deletionQueue: env.DELETION_QUEUE,
     bucket: env.BUCKET,
-    oauth: {
-      ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET ? { google: googleProvider(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET) } : {}),
-      ...(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET ? { github: githubProvider(env.GITHUB_CLIENT_ID, env.GITHUB_CLIENT_SECRET) } : {}),
-    },
+    auth: env.AUTH ? authClient(env.AUTH) : undefined,
   })
 }
 

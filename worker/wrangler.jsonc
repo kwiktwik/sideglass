@@ -27,6 +27,10 @@
     "producers": [{ "binding": "DELETION_QUEUE", "queue": "sideglass-worker-deletion" }],
     "consumers": [{ "queue": "sideglass-worker-deletion", "max_batch_size": 10, "max_retries": 5 }]
   },
+  // Sign-in, the person and browser sessions: thecurio-auth (kwiktwik/thecurious apps/auth), app `sideglass`.
+  // Deployed with SideglassAuth (thecurious#2968). `remote: true` lets `wrangler dev` call the deployed auth, so
+  // local sign-in is real; it needs a Cloudflare login on the hello.kwiktwik account.
+  "services": [{ "binding": "AUTH", "service": "thecurio-auth", "entrypoint": "SideglassAuth", "remote": true }],
   // One WatchAlarm per watch (keyed workspaceId:watchId). Its alarm runs the watch.
   "durable_objects": { "bindings": [{ "name": "WATCH_ALARM", "class_name": "WatchAlarm" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WatchAlarm"] }],

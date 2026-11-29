@@ -25,7 +25,7 @@ import type {
   Watch,
   Workspace,
 } from './model'
-import type { OAuthProvider } from './oauth'
+import type { AuthApi, AuthCredential } from './auth'
 import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
 import { alarmFor, scheduledStore, type WatchScheduler } from './scheduler'
@@ -38,8 +38,8 @@ const MAX_BODY = 256 * 1024
 const AUTH_FAILS = 3
 const SESSION_MS = 30 * 86_400_000
 const LINK_MS = 15 * 60_000
-/** The desktop app opens its link at once, so it only has to live long enough to reach the browser. */
-const WEB_LINK_MS = 2 * 60_000
+/** Below this much session left, a browser request slides the thecurio-auth session. */
+const REFRESH_WITHIN_MS = 15 * 86_400_000
 const DELETION_MS = 30 * 86_400_000
 /** The suspend reason on a workspace paused because its owner asked to delete the account. */
 export const DELETION_PAUSE = 'Account deletion requested; cancel the deletion to resume'
@@ -106,7 +106,8 @@ export interface CloudDeps {
   /** Wraps each workspace's data key. The Worker secret SIDEGLASS_CLOUD_MASTER_KEY. */
   masterKey: string
   mailer?: Mailer
-  oauth?: Partial<Record<'google' | 'github', OAuthProvider>>
+  /** thecurio-auth (app `sideglass`). Without it there is no sign-in (503). */
+  auth?: AuthApi
   billing?: BillingProvider
   clock?: Clock
   adminToken?: string
@@ -147,7 +148,7 @@ type Job = 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | '
 export class CloudService {
   readonly store: Store
   readonly mailer: Mailer | null
-  readonly oauth: Partial<Record<'google' | 'github', OAuthProvider>>
+  readonly auth: AuthApi | null
   readonly billing: BillingProvider | null
   readonly clock: Clock
   readonly masterKey: string
@@ -174,7 +175,7 @@ export class CloudService {
     this.deletionQueue = deps.deletionQueue ?? null
     this.bucket = deps.bucket ?? null
     this.mailer = deps.mailer ?? null
-    this.oauth = deps.oauth ?? {}
+    this.auth = deps.auth ?? null
     this.billing = deps.billing ?? null
     this.clock = deps.clock ?? { now: () => Date.now() }
     this.masterKey = deps.masterKey
@@ -211,28 +212,26 @@ export class CloudService {
 
   // --- auth ---
 
-  async requestMagicLink(input: { email?: unknown; legal?: unknown; next?: unknown }): Promise<{ sent: true }> {
+  private authApi(): AuthApi {
+    if (!this.auth) throw new CloudError(503, 'auth', 'Sign-in is not set up on this server.')
+    return this.auth
+  }
+
+  /**
+   * Emails a sign-in link. thecurio-auth makes the token; the link carries it in the fragment
+   * (`/auth/magic#token=…`), so it never reaches a server log. A new email must accept the policies here;
+   * the browser keeps that acceptance until the account is made.
+   */
+  async requestMagicLink(input: { email?: unknown; legal?: unknown; next?: unknown; ip?: string | null }): Promise<{ sent: true }> {
     const email = emailOf(input.email)
     const mailer = this.mailer
-    if (!mailer) throw new CloudError(503, 'mail', 'Email sign-in is not set up on this server. Sign in with Google or GitHub.')
+    if (!mailer) throw new CloudError(503, 'mail', 'Email sign-in is not set up on this server. Sign in with Google.')
     const existing = await this.store.users.byEmail(email)
     const legal = legalMatches(input.legal)
     if (!existing && input.legal && !legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
     if (!existing && !legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
-    const token = randomToken(32)
-    const now = this.now()
-    const hash = await sha256(token)
-    await this.store.magicLinks.put({
-      id: randomId('ml'),
-      email,
-      tokenHash: hash,
-      legal: existing ? null : legal ? { ...legal, acceptedAt: now } : null,
-      next: safeNext(input.next),
-      createdAt: now,
-      expiresAt: now + LINK_MS,
-      usedAt: null,
-    })
-    const url = `${this.origin}/auth/magic?token=${token}`
+    const link = await this.authApi().createMagicLink({ email, ip: input.ip ?? null })
+    const url = magicLinkUrl(this.origin, link.token, safeNext(input.next))
     try {
       await mailer.send({
         to: email,
@@ -240,62 +239,49 @@ export class CloudService {
         text: `Open this link to ${existing ? 'sign in' : 'create your account'}. It expires in 15 minutes.\n\n${url}\n`,
       })
     } catch (error) {
-      await this.store.magicLinks.removeByHash(hash)
       console.error(`magic link mail failed: ${(error as Error).message}`)
       throw new CloudError(502, 'mail', 'The sign-in email could not be sent. Try again in a minute.')
     }
     return { sent: true }
   }
 
-  async consumeMagicLink(token: string): Promise<{ token: string; email: string; workspaceId: string; next: string }> {
-    // Claimed in one statement, so two requests with the same link cannot both get a session.
-    const link = await this.store.magicLinks.claim(await sha256(token), this.now())
-    if (!link) throw new CloudError(400, 'link', 'This sign-in link has expired or was already used.')
-    let user = await this.store.users.byEmail(link.email)
+  /**
+   * Finishes a magic link or a Google sign-in with thecurio-auth and finds the account. A person with no
+   * account yet gets one, with its personal workspace, when `legal` is the current policy versions;
+   * otherwise `account` is null and the browser asks for acceptance (`acceptSignup`).
+   */
+  async signIn(credential: AuthCredential, legal?: unknown): Promise<{ token: string; expiresAt: number; account: { email: string; workspaceId: string } | null }> {
+    const issued = await this.authApi().openSession(credential)
+    const expiresAt = Date.parse(issued.expiresAt)
+    let user = await this.accountOf(issued.userId, issued.email)
     if (!user) {
-      if (!link.legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
-      user = await this.createAccount(link.email, null, link.legal)
+      const accepted = legalMatches(legal)
+      if (!accepted) return { token: issued.token, expiresAt, account: null }
+      user = await this.createAccount(issued.userId, issued.email, issued.name, { ...accepted, acceptedAt: this.now() })
     }
     const workspace = await this.workspaceOfUser(user)
-    const session = await this.issueSession(user, workspace)
-    return { token: session, email: user.email, workspaceId: workspace.id, next: link.next }
+    return { token: issued.token, expiresAt, account: { email: user.email, workspaceId: workspace.id } }
   }
 
-  async startOAuth(input: { provider?: unknown; legal?: unknown; next?: unknown }): Promise<{ url: string }> {
-    const provider = input.provider === 'google' || input.provider === 'github' ? input.provider : null
-    const oauth = provider ? this.oauth[provider] : undefined
-    if (!provider || !oauth) throw new CloudError(503, 'oauth', 'That sign-in method is not configured.')
-    const legal = legalMatches(input.legal)
-    if (input.legal && !legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
-    const state = randomToken(16)
-    await this.store.oauthStates.put({
-      id: randomId('oa'),
-      provider,
-      state,
-      legal: legal ? { ...legal, acceptedAt: this.now() } : null,
-      next: safeNext(input.next),
-      createdAt: this.now(),
-      expiresAt: this.now() + LINK_MS,
-    })
-    return { url: oauth.authorizationUrl(state, `${this.origin}/auth/${provider}/callback`) }
+  /** A signed-in person with no account yet accepts the policies; the account and workspace are made then. */
+  async acceptSignup(token: string, legal: unknown): Promise<{ email: string; workspaceId: string }> {
+    const live = await this.authApi().readSession(token)
+    if (!live) throw new CloudError(401, 'auth', 'Sign in again.')
+    const accepted = legalMatches(legal)
+    if (!accepted) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
+    const user = (await this.accountOf(live.userId, live.email)) ?? (await this.createAccount(live.userId, live.email, null, { ...accepted, acceptedAt: this.now() }))
+    return { email: user.email, workspaceId: (await this.workspaceOfUser(user)).id }
   }
 
-  async finishOAuth(input: { provider?: unknown; code?: unknown; state?: unknown }): Promise<{ token: string; email: string; workspaceId: string; next: string }> {
-    const provider = input.provider === 'google' || input.provider === 'github' ? input.provider : null
-    const oauth = provider ? this.oauth[provider] : undefined
-    // Taken (deleted) in one statement, so a state is used once even when callbacks overlap.
-    const state = provider && typeof input.state === 'string' ? await this.store.oauthStates.take(provider, input.state) : null
-    if (!provider || !oauth || !state || state.expiresAt <= this.now()) throw new CloudError(400, 'oauth', 'This sign-in has expired. Start again.')
-    if (typeof input.code !== 'string' || !input.code) throw new CloudError(400, 'oauth', 'The sign-in provider did not return a code.')
-    const identity = await oauth.exchange(input.code, `${this.origin}/auth/${provider}/callback`)
-    const email = identity.email.trim().toLowerCase()
-    let user = await this.store.users.byEmail(email)
-    if (!user) {
-      if (!state.legal) throw new CloudError(400, 'legal', 'Accept the terms of service, the privacy policy, and the acceptable use policy to create an account.')
-      user = await this.createAccount(email, identity.name, state.legal)
-    }
-    const workspace = await this.workspaceOfUser(user)
-    return { token: await this.issueSession(user, workspace), email, workspaceId: workspace.id, next: state.next }
+  /** The account of a thecurio-auth person. A row made before auth, with the same verified email, is linked. */
+  private async accountOf(authUserId: string, email: string | null): Promise<User | null> {
+    const user = await this.store.users.byAuthUserId(authUserId)
+    if (user) return user
+    const byEmail = email ? await this.store.users.byEmail(email.trim().toLowerCase()) : null
+    if (!byEmail || byEmail.authUserId) return null
+    byEmail.authUserId = authUserId
+    await this.store.users.put(byEmail)
+    return byEmail
   }
 
   async startDevice(): Promise<{ deviceCode: string; userCode: string; verificationUrl: string; expiresIn: number; interval: number }> {
@@ -357,7 +343,12 @@ export class CloudService {
     return { approved: true }
   }
 
+  /** Desktop session tokens are revoked here; a browser session is thecurio-auth's. */
   async signOut(token: string): Promise<{ revoked: true }> {
+    if (token && !isLocalToken(token)) {
+      await this.auth?.revokeSession(token)
+      return { revoked: true }
+    }
     const hash = await sha256(token)
     const session = await this.store.sessions.byHash(hash)
     if (session && !session.revokedAt) {
@@ -399,8 +390,13 @@ export class CloudService {
     return this.principalFromToken(bearer || cookieToken || '')
   }
 
+  /**
+   * `sg_live_` is a workspace API token and `sg_sess_` a desktop session, both Sideglass's. Anything else
+   * is a thecurio-auth browser session, read from auth on each request.
+   */
   async principalFromToken(token: string): Promise<Principal> {
     if (!token) throw new CloudError(401, 'auth', 'Sign in again.')
+    if (!isLocalToken(token)) return (await this.browserSession(token)).principal
     const hash = await sha256(token)
     const now = this.now()
     if (token.startsWith('sg_live_')) {
@@ -422,24 +418,35 @@ export class CloudService {
   }
 
   /**
+   * A browser's thecurio-auth session, its account and workspace. `refreshed` is set when the session was
+   * slid; the caller puts the new token and expiry in the cookie.
+   */
+  async browserSession(token: string): Promise<{ principal: Principal; refreshed: { token: string; expiresAt: number } | null }> {
+    const auth = this.authApi()
+    let live = await auth.readSession(token)
+    if (!live) throw new CloudError(401, 'auth', 'Sign in again.')
+    let refreshed: { token: string; expiresAt: number } | null = null
+    if (Date.parse(live.expiresAt) - this.now() < REFRESH_WITHIN_MS) {
+      const next = await auth.refreshSession(token)
+      if (next) {
+        live = next
+        refreshed = { token: next.token, expiresAt: Date.parse(next.expiresAt) }
+      }
+    }
+    const user = await this.store.users.byAuthUserId(live.userId)
+    if (!user) throw new CloudError(401, 'signup', 'Accept the policies to finish creating your account.')
+    return { principal: { user, workspace: await this.workspaceOfUser(user), kind: 'session' }, refreshed }
+  }
+
+  /**
    * A one-time link that signs a browser in as the desktop app's account and lands on `next`.
    * Only a session token (the one device approval gave the app) may mint it, never an API token.
    */
   async webLink(principal: Principal, next: unknown): Promise<{ url: string; expiresIn: number }> {
     if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Open the dashboard from the signed-in desktop app, not with an API token.')
-    const token = randomToken(32)
-    const now = this.now()
-    await this.store.magicLinks.put({
-      id: randomId('ml'),
-      email: principal.user.email,
-      tokenHash: await sha256(token),
-      legal: null,
-      next: safeNext(next),
-      createdAt: now,
-      expiresAt: now + WEB_LINK_MS,
-      usedAt: null,
-    })
-    return { url: `${this.origin}/auth/magic?token=${token}`, expiresIn: WEB_LINK_MS / 1000 }
+    // A thecurio-auth link for the account's email, handed to the signed-in desktop app instead of mailed.
+    const link = await this.authApi().createMagicLink({ email: principal.user.email, ip: null })
+    return { url: magicLinkUrl(this.origin, link.token, safeNext(next)), expiresIn: Math.max(0, Math.round((Date.parse(link.expiresAt) - this.now()) / 1000)) }
   }
 
   // --- tokens, entitlements, billing ---
@@ -1516,8 +1523,14 @@ export class CloudService {
 
   // --- internals ---
 
-  private async createAccount(email: string, name: string | null, legal: LegalAcceptance & { acceptedAt: number }): Promise<User> {
-    const user: User = { id: randomId('usr'), email, name, createdAt: this.now(), legal, deletion: null }
+  /**
+   * The account of a thecurio-auth person and its personal workspace, made together in one batch. Two first
+   * sign-ins at once (two links, or a link and Google) both end on the one account the winner made.
+   */
+  private async createAccount(authUserId: string, verifiedEmail: string | null, name: string | null, legal: LegalAcceptance & { acceptedAt: number }): Promise<User> {
+    const email = verifiedEmail?.trim().toLowerCase()
+    if (!email) throw new CloudError(400, 'email', 'Sign in with an account that has a verified email address.')
+    const user: User = { id: randomId('usr'), authUserId, email, name, createdAt: this.now(), legal, deletion: null }
     const workspace: Workspace = {
       id: randomId('ws'),
       name: 'Personal',
@@ -1532,9 +1545,14 @@ export class CloudService {
       suspendReason: null,
       phonesStoppedAt: null,
     }
-    await this.store.users.put(user)
-    await this.store.workspaces.put(workspace)
-    return user
+    if (await this.store.users.create(user, workspace)) return user
+    const existing = await this.accountOf(authUserId, email)
+    if (!existing) throw new CloudError(409, 'account', 'That email already has an account under another sign-in.')
+    if (name && !existing.name) {
+      existing.name = name
+      await this.store.users.put(existing)
+    }
+    return existing
   }
 
   private async workspaceOfUser(user: User): Promise<Workspace> {
@@ -1958,9 +1976,20 @@ function emailOf(input: unknown): string {
   return email
 }
 
-function safeNext(input: unknown): string {
-  if (typeof input !== 'string' || !input.startsWith('/') || input.startsWith('//') || input.includes('\\')) return '/dashboard'
-  return input.slice(0, 200)
+/**
+ * A path on this site to land on after sign-in, or /dashboard. Control characters are refused (the URL
+ * parser drops tab, CR and LF, so `/\t/evil.example` would become `//evil.example`), and so is anything that
+ * resolves off-site, checked again on the string returned (`/.//evil.example` normalises to `//evil.example`).
+ */
+export function safeNext(input: unknown): string {
+  if (typeof input !== 'string' || input.length > 200 || !input.startsWith('/') || input.startsWith('//') || input.includes('\\')) return '/dashboard'
+  if (/[\u0000-\u001f\u007f]/.test(input)) return '/dashboard'
+  const base = 'https://next.invalid'
+  const resolved = new URL(input, base)
+  if (resolved.origin !== base) return '/dashboard'
+  const out = `${resolved.pathname}${resolved.search}${resolved.hash}`
+  if (out.startsWith('//') || out.includes('\\') || new URL(out, base).origin !== base) return '/dashboard'
+  return out
 }
 
 function idList(input: unknown): string[] {
@@ -1988,6 +2017,18 @@ function minuteOf(input: unknown): number | null {
   const [hour, minute] = input.split(':').map(Number)
   if (hour > 23 || minute > 59) return null
   return hour * 60 + minute
+}
+
+/** The link the person opens. The token and `next` are in the fragment, which no server or log sees. */
+function magicLinkUrl(origin: string, token: string, next: string): string {
+  const fragment = new URLSearchParams({ token })
+  if (next !== '/dashboard') fragment.set('next', next)
+  return `${origin}/auth/magic#${fragment.toString()}`
+}
+
+/** Sideglass's own tokens: workspace API tokens and desktop sessions. Everything else is thecurio-auth's. */
+function isLocalToken(token: string): boolean {
+  return token.startsWith('sg_live_') || token.startsWith('sg_sess_')
 }
 
 function newSessionToken(): string {
