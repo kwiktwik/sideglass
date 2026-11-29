@@ -282,8 +282,8 @@ export interface Api {
   profileInstalled(pkg: string): Promise<AppProfile>
   /** Pick an APK file and profile it. Null when the dialog is cancelled. */
   profileApk(given?: unknown): Promise<AppProfile | null>
-  /** Save the profile shown last as JSON and Markdown in a new folder. Null when the dialog is cancelled. */
-  exportProfile(): Promise<{ path: string } | null>
+  /** Save this profile (the one the window shows) as JSON and Markdown in a new folder. Null when the dialog is cancelled. */
+  exportProfile(profile: AppProfile): Promise<{ path: string } | null>
   /** A cloud share link for these calls. The server refuses it when the plan does not include one. */
   shareCalls(title: string, calls: { method: string; host: string; path: string }[]): Promise<{ url: string }>
   /** Extract an installed app and send the facts to Sideglass Cloud. confirmed must be true. */

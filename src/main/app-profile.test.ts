@@ -99,6 +99,7 @@ const manifest = binaryManifest([
     ['uses-permission', { name: 'android.permission.CAMERA' }, []],
     ['uses-permission', { name: 'android.permission.SYSTEM_ALERT_WINDOW' }, []],
     ['uses-permission', { name: 'android.permission.READ_EXTERNAL_STORAGE', maxSdkVersion: 32 }, []],
+    ['uses-permission', { name: { ref: 0x7f120099 } }, []],
     ['permission', { name: 'com.example.shop.permission.SYNC', protectionLevel: 2 }, []],
     [
       'application',
@@ -133,6 +134,7 @@ const manifest = binaryManifest([
         ['service', { name: '.SyncService', exported: true, permission: 'com.example.shop.permission.SYNC' }, []],
         ['receiver', { name: '.BootReceiver' }, [['intent-filter', {}, [['action', { name: 'android.intent.action.BOOT_COMPLETED' }, []]]]]],
         ['provider', { name: '.FilesProvider', authorities: 'com.example.shop.files' }, []],
+        ['provider', { name: '.DataProvider', authorities: 'com.example.shop.data', exported: true, readPermission: 'com.example.shop.READ', writePermission: 'com.example.shop.WRITE' }, []],
       ],
     ],
   ],
@@ -163,7 +165,7 @@ test('the profile lists permissions, exported components with the reason, deep l
     assert.equal(profile.targetSdk, 30)
     assert.deepEqual(
       profile.permissions.map((p) => [p.name.split('.').pop(), p.level, p.maxSdk]),
-      [['CAMERA', 'dangerous', undefined], ['INTERNET', 'normal', undefined], ['READ_EXTERNAL_STORAGE', 'dangerous', 32], ['SYSTEM_ALERT_WINDOW', 'special', undefined]],
+      [['@0x7f120099', 'custom', undefined], ['CAMERA', 'dangerous', undefined], ['INTERNET', 'normal', undefined], ['READ_EXTERNAL_STORAGE', 'dangerous', 32], ['SYSTEM_ALERT_WINDOW', 'special', undefined]],
     )
     assert.deepEqual(profile.declaredPermissions, [{ name: 'com.example.shop.permission.SYNC', protection: 'signature' }])
     const byName = new Map(profile.components.map((c) => [c.name.split('.').pop(), c]))
@@ -175,6 +177,8 @@ test('the profile lists permissions, exported components with the reason, deep l
     assert.deepEqual(byName.get('BootReceiver')?.actions, ['android.intent.action.BOOT_COMPLETED'])
     assert.equal(byName.get('FilesProvider')?.exported, false)
     assert.equal(byName.get('FilesProvider')?.authorities, 'com.example.shop.files')
+    assert.equal(byName.get('DataProvider')?.readPermission, 'com.example.shop.READ')
+    assert.equal(byName.get('DataProvider')?.writePermission, 'com.example.shop.WRITE')
     assert.equal(byName.get('MainActivity')?.name, 'com.example.shop.MainActivity')
     assert.deepEqual(
       profile.deepLinks.map((link) => [link.uri, link.browsable, link.autoVerify]),
@@ -197,8 +201,11 @@ test('the profile lists permissions, exported components with the reason, deep l
     const md = profileMarkdown(profile, new Date('2026-11-29T00:00:00Z'))
     assert.match(md, /^# App profile: com\.example\.shop 2\.4\.0 \(240\)/)
     assert.match(md, /Source app: `com\.example\.shop`/)
-    assert.match(md, /\| `https:\/\/shop\.example\.com\/orders\/\*` \| `com\.example\.shop\.OrderActivity` \| yes \| verified \|/)
+    assert.match(md, /\| `https:\/\/shop\.example\.com\/orders\/\*` \| `com\.example\.shop\.OrderActivity` \| yes \| yes \|/)
     assert.match(md, /\| receiver \| `com\.example\.shop\.BootReceiver` \| intent filter \| \*\*none\*\* \|/)
+    assert.match(md, /\| provider \| `com\.example\.shop\.DataProvider` \(authority `com\.example\.shop\.data`\) \| android:exported \| read `com\.example\.shop\.READ`; write `com\.example\.shop\.WRITE` \|/)
+    assert.match(md, /\| Components \| 7 \(5 exported, 3 with no permission\) \|/)
+    assert.match(md, /\| Deep links \| 3 \(2 with autoVerify\) \|/)
     assert.match(md, new RegExp(`SHA-256: \`${profile.signature.current!.sha256}\``))
     const json = JSON.parse(profileJson(profile))
     assert.equal(json.kind, 'app-profile')
@@ -292,6 +299,39 @@ test('a broken signing block is a warning, not a failed report', async () => {
   }
 })
 
+test('an intent filter exports a component only for apps that target Android 11 or lower; no targetSdk exports providers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-exp-'))
+  try {
+    const build = (usesSdk: Record<string, number>) =>
+      binaryManifest([
+        'manifest',
+        { package: 'com.example.t' },
+        [
+          ['uses-sdk', usesSdk, []],
+          [
+            'application',
+            {},
+            [
+              ['receiver', { name: '.Boot' }, [['intent-filter', {}, [['action', { name: 'android.intent.action.BOOT_COMPLETED' }, []]]]]],
+              ['provider', { name: '.Data', authorities: 'com.example.t.data' }, []],
+            ],
+          ],
+        ],
+      ])
+    const exportedOf = async (usesSdk: Record<string, number>) => {
+      const file = join(dir, `t${Object.values(usesSdk).join('-')}.apk`)
+      writeFileSync(file, storedZip([{ name: 'AndroidManifest.xml', data: build(usesSdk) }]))
+      const profile = await profileApks([file])
+      return Object.fromEntries(profile.components.map((c) => [c.name, c.exportedBy]))
+    }
+    assert.deepEqual(await exportedOf({ targetSdkVersion: 30 }), { 'com.example.t.Boot': 'intent-filter', 'com.example.t.Data': null })
+    assert.deepEqual(await exportedOf({ targetSdkVersion: 31 }), { 'com.example.t.Boot': null, 'com.example.t.Data': null })
+    assert.deepEqual(await exportedOf({ minSdkVersion: 9 }), { 'com.example.t.Boot': 'intent-filter', 'com.example.t.Data': 'provider-default' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('detectSdks prefers a named SDK, then the finer library, then the LIBRARY_PREFIXES entry', () => {
   const found = detectSdks(['com.google.firebase.analytics', 'com.google.gson', 'com.google.android.gms.maps.model', 'com.facebook.react', 'androidx.core'], DEFAULT_FINGERPRINTS)
   const names = found.map((sdk) => sdk.name)
@@ -322,10 +362,15 @@ test('the window opens an APK through the dialog, then exports the profile it sh
     } as unknown as Host
     const controller = new Controller(host)
     await assert.rejects(controller.invoke('profile:export', []) as Promise<unknown>, /Open an app profile first/)
+    await assert.rejects(controller.invoke('profile:export', [{ app: 'x' }]) as Promise<unknown>, /Open an app profile first/)
     const profile = (await controller.invoke('profile:apk', [])) as { app: string; source: string }
     assert.equal(profile.app, 'com.example.shop')
     assert.equal(profile.source, 'shop.apk')
-    const result = (await controller.invoke('profile:export', [])) as { path: string }
+    // An agent profiles another app in between; the window still exports the one it shows.
+    const other = join(dir, 'other.apk')
+    writeFileSync(other, storedZip([{ name: 'AndroidManifest.xml', data: binaryManifest(['manifest', { package: 'com.example.other', versionName: '1.0' }, []]) }]))
+    assert.equal((await controller.appProfile({ apks: [other] })).app, 'com.example.other')
+    const result = (await controller.invoke('profile:export', [profile])) as { path: string }
     assert.equal(result.path, exportDir)
     assert.deepEqual(readdirSync(exportDir).sort(), ['com.example.shop-2.4.0-profile.json', 'com.example.shop-2.4.0-profile.md'])
     assert.match(readFileSync(join(exportDir, 'com.example.shop-2.4.0-profile.md'), 'utf8'), /^# App profile: com\.example\.shop/)

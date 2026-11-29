@@ -30,6 +30,8 @@ const ATTR_IDS: Record<number, string> = {
   0x0101021c: 'versionName',
   0x0101020c: 'minSdkVersion',
   0x01010270: 'targetSdkVersion',
+  0x01010271: 'maxSdkVersion',
+  0x010104ee: 'autoVerify',
   0x01010004: 'manageSpaceActivity',
   0x01010006: 'permission',
   0x01010007: 'readPermission',

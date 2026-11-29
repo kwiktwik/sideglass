@@ -1027,7 +1027,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     {
       description:
         'One page on an app: permissions (dangerous and special marked), every component and what it exports (and why), deep links ' +
-        'as a route map (URI → screen, browsable, verified App Link), SDKs and libraries in the code, native libraries, and the signing ' +
+        'as a route map (URI → screen, browsable, autoVerify, which is the app claiming the link; assetlinks.json is not checked), SDKs and libraries in the code, native libraries, and the signing ' +
         'certificate (schemes v1/v2/v3/v3.1, SHA-256/SHA-1/MD5, key-rotation lineage). An official build and a re-signed copy show ' +
         'different certificates. Reads the APK files only (no jadx, no Java). export saves the report as JSON and Markdown.',
       inputSchema: {

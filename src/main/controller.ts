@@ -646,9 +646,9 @@ export class Controller {
         if (!file) return null
         return this.appProfile({ apks: [file] })
       },
-      'profile:export': async () => {
-        const profile = this.lastProfile
-        if (!profile) throw new Error('Open an app profile first.')
+      'profile:export': async (shown: unknown) => {
+        // The window sends the profile it shows: an agent or another lab tab may have read a different app since.
+        const profile = parseProfile(shown)
         const name = profileName(profile)
         const at = new Date()
         const path = await host.saveFolder({ title: 'Export the app profile', buttonLabel: 'Export here', name }, (folder) => {
@@ -718,15 +718,10 @@ export class Controller {
     return diff
   }
 
-  /** The profile shown last, so the window can export it without reading the APKs again. */
-  private lastProfile: AppProfile | null = null
-
   /** Permissions, components, deep links, SDKs and signing certificate of one app. */
   async appProfile(pick: ProfilePick): Promise<AppProfile> {
     const paths = 'apks' in pick ? pick.apks : await this.requireSession().copyInstalledApks(pick.installed)
-    const profile = await profileApks(paths, 'installed' in pick ? { source: 'installed on the phone' } : {})
-    this.lastProfile = profile
-    return profile
+    return profileApks(paths, 'installed' in pick ? { source: 'installed on the phone' } : {})
   }
 
   private get accountFile(): string {
@@ -753,6 +748,17 @@ export function parseVersionDiffRequest(input: unknown): VersionDiffRequest {
   if ('id' in before && 'id' in after && before.id === after.id) throw new Error('Pick two different versions.')
   const session = (id: unknown) => (typeof id === 'string' && id ? id : undefined)
   return { before, after, beforeSession: session(value.beforeSession), afterSession: session(value.afterSession) }
+}
+
+/** The profile the window exports. Only its shape is checked: it is written to a folder the user picks, nothing else reads it. */
+export function parseProfile(input: unknown): AppProfile {
+  const value = (input ?? {}) as Record<string, unknown>
+  const lists = ['files', 'permissions', 'declaredPermissions', 'components', 'deepLinks', 'sdks', 'nativeLibraries', 'splitMismatch']
+  const signature = value.signature as Record<string, unknown> | undefined
+  if (typeof value.app !== 'string' || typeof value.version !== 'string' || lists.some((key) => !Array.isArray(value[key])) || !signature || !Array.isArray(signature.schemes) || !Array.isArray(signature.signers) || !Array.isArray(signature.lineage) || !Array.isArray(signature.warnings)) {
+    throw new Error('Open an app profile first.')
+  }
+  return value as unknown as AppProfile
 }
 
 /** A path for a new folder inside `dir` that does not clash with anything already there. Not created. */

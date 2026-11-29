@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { AppProfile } from '../../shared'
+import { componentGuarded, guardText } from '../../main/component-guard'
 
 const SHOWN = 300
 
@@ -51,7 +52,7 @@ export function Profile({ focusApp }: { focusApp: string | null }) {
           disabled={!profile || Boolean(busy)}
           onClick={() =>
             void run('Exporting…', async () => {
-              const saved = await window.api.exportProfile()
+              const saved = await window.api.exportProfile(profile!)
               if (saved) setNote(`Saved JSON and Markdown to ${saved.path}`)
             })
           }
@@ -83,30 +84,30 @@ function ProfileView({ profile }: { profile: AppProfile }) {
       </p>
       <details open>
         <summary>Signing certificate: {sig.schemes.length ? sig.schemes.join(', ') : 'unsigned'}</summary>
-        {cert ? (
-          <pre className="body">
-            {[
-              `Subject  ${cert.subject}${cert.debug ? '  (Android debug key)' : ''}`,
-              `Issuer   ${cert.issuer}`,
-              `SHA-256  ${cert.sha256}`,
-              `SHA-1    ${cert.sha1}`,
-              `MD5      ${cert.md5}`,
-              `Key      ${cert.publicKey}, serial ${cert.serialNumber}, valid ${cert.validFrom.slice(0, 10)} to ${cert.validTo.slice(0, 10)}`,
-              ...sig.signers
-                .filter((signer) => signer.certificates[0] && signer.certificates[0].sha256 !== cert.sha256)
-                .map((signer) => `${signer.scheme} signed with another certificate: ${signer.certificates[0].sha256}`),
-              ...(sig.lineage.length
-                ? ['', `Key rotation, oldest first:`, ...sig.lineage.map((entry, i) => `${i + 1}. ${entry.certificate.sha256} ${entry.certificate.subject}${entry.capabilities.length ? ` (${entry.capabilities.join(', ')})` : ''}`)]
-                : []),
-              ...profile.splitMismatch.map((file) => `Warning: ${file} is signed with a different certificate`),
-              ...sig.warnings.map((warning) => `Warning: ${warning}`),
-              '',
-              'Read, not verified. apksigner verify checks the signature itself.',
-            ].join('\n')}
-          </pre>
-        ) : (
-          <p className="muted">No signature found.</p>
-        )}
+        <pre className="body">
+          {[
+            ...(cert
+              ? [
+                  `Subject  ${cert.subject}${cert.debug ? '  (Android debug key)' : ''}`,
+                  `Issuer   ${cert.issuer}`,
+                  `SHA-256  ${cert.sha256}`,
+                  `SHA-1    ${cert.sha1}`,
+                  `MD5      ${cert.md5}`,
+                  `Key      ${cert.publicKey}, serial ${cert.serialNumber}, valid ${cert.validFrom.slice(0, 10)} to ${cert.validTo.slice(0, 10)}`,
+                  ...sig.signers
+                    .filter((signer) => signer.certificates[0] && signer.certificates[0].sha256 !== cert.sha256)
+                    .map((signer) => `${signer.scheme} signed with another certificate: ${signer.certificates[0].sha256}`),
+                ]
+              : ['No certificate found.']),
+            ...(sig.lineage.length
+              ? ['', `Key rotation, oldest first:`, ...sig.lineage.map((entry, i) => `${i + 1}. ${entry.certificate.sha256} ${entry.certificate.subject}${entry.capabilities.length ? ` (${entry.capabilities.join(', ')})` : ''}`)]
+              : []),
+            // Shown with or without a certificate: a broken signing block must not look like an unsigned APK.
+            ...profile.splitMismatch.map((file) => `Warning: ${file} is signed with a different certificate`),
+            ...sig.warnings.map((warning) => `Warning: ${warning}`),
+            ...(cert ? ['', 'Read, not verified. apksigner verify checks the signature itself.'] : []),
+          ].join('\n')}
+        </pre>
       </details>
       <details open>
         <summary>
@@ -139,7 +140,7 @@ function ProfileView({ profile }: { profile: AppProfile }) {
                   {component.enabled ? '' : ' (disabled)'}
                 </td>
                 <td>{component.exportedBy === 'attribute' ? 'android:exported' : component.exportedBy === 'intent-filter' ? 'intent filter' : 'old default'}</td>
-                <td>{component.permission ?? <strong>none</strong>}</td>
+                <td>{componentGuarded(component) ? guardText(component) : <strong>none</strong>}</td>
                 <td>{component.actions.join(', ')}</td>
               </tr>
             ))}
@@ -154,7 +155,7 @@ function ProfileView({ profile }: { profile: AppProfile }) {
               <th>URI</th>
               <th>Screen</th>
               <th>Browsable</th>
-              <th>App Link</th>
+              <th>autoVerify</th>
             </tr>
           </thead>
           <tbody>
@@ -163,7 +164,7 @@ function ProfileView({ profile }: { profile: AppProfile }) {
                 <td>{link.uri}</td>
                 <td>{link.component}</td>
                 <td>{link.browsable ? 'yes' : 'no'}</td>
-                <td>{link.autoVerify ? 'verified' : 'no'}</td>
+                <td>{link.autoVerify ? 'yes' : 'no'}</td>
               </tr>
             ))}
           </tbody>

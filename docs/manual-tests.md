@@ -159,7 +159,7 @@ fixture releases in `src/main/version-diff.test.ts` (CAMERA → POST_NOTIFICATIO
 
 | APK | Took | Result |
 |---|---|---|
-| F-Droid 2.0.3 (2000053), 12.8 MB | 0.19 s | pass: v1, v2 and v3 all read, SHA-256 `43238d51…c9ccab` (F-Droid's published fingerprint); 31 permissions, 10 of 36 components exported, 10 deep links (7 verified App Links on `f-droid.org`), 16 libraries |
+| F-Droid 2.0.3 (2000053), 12.8 MB | 0.19 s | pass: v1, v2 and v3 all read, SHA-256 `43238d51…c9ccab` (F-Droid's published fingerprint); 31 permissions, 10 of 36 components exported, 10 deep links (7 with `autoVerify` on `f-droid.org`), 16 libraries |
 | Binary Eye 1.76.1 (184) from the F-Droid repo | under 0.2 s | pass: v1, v2, v3, signed `CN=FDroid`, SHA-256 `9ecdbf06…fe5d57` |
 | Binary Eye 1.76.1 from the GitHub release | under 0.2 s | pass: v1, v2, signed `CN=Markus Fisch`, SHA-256 `dda92196…40cf8e`, the same as `openssl pkcs7 -print_certs` gives for `META-INF/CERT.RSA` |
 

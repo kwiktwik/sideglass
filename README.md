@@ -108,13 +108,15 @@ left; the phone is on the right, and you click and drag on it to use it.
   makes Sideglass Cloud's app diffs.
 - **Profile:** one page per app, from the installed copy (**Profile installed**) or an APK file
   (**Open APK file…**): permissions (dangerous and special ones marked), every component and whether
-  it is exported (and why: `android:exported`, an intent filter, or the old provider default) with
-  the permission a caller needs, deep links as a route map (URI → screen, browsable, verified App
-  Link), SDKs and libraries found in the dex class names, native libraries, and the signing
-  certificate: schemes (v1, v2, v3, v3.1), subject, SHA-256/SHA-1/MD5, validity and the v3
-  key-rotation lineage. An official build and a re-signed copy show different certificates.
-  Certificates are read, not verified (`apksigner verify` does that). **Export JSON + Markdown**
-  labels both files with the source app. A 12 MB APK takes under a second.
+  it is exported (and why: `android:exported`, an intent filter on apps that target Android 11 or
+  lower, or the old provider default) with the permissions a caller needs (a provider's read and
+  write permissions too), deep links as a route map (URI → screen, browsable, and whether the app
+  claims it with `autoVerify`; the site's `assetlinks.json` is not checked), SDKs and libraries
+  found in the dex class names, native libraries, and the signing certificate: schemes (v1, v2, v3,
+  v3.1), subject, SHA-256/SHA-1/MD5, validity and the v3 key-rotation lineage. An official build
+  and a re-signed copy show different certificates. Certificates are read, not verified
+  (`apksigner verify` does that). **Export JSON + Markdown** saves the profile on screen, labelled
+  with the source app. A 12 MB APK takes under a second.
 - **Storage:** databases and shared preferences of the launched app, on a rooted phone or a
   debuggable app.
 - **Launch hooks** (the **Hooks** switch on the virtual phone, on by default): Sideglass watches

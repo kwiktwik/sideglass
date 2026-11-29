@@ -1,5 +1,6 @@
 import { readApkSignature, type ApkSignature, type CertificateInfo } from './apk-signature'
 import { manifestTree, type ManifestNode } from './clone/axml'
+import { componentGuarded, guardText } from './component-guard'
 import { openZipFile } from './clone/zip'
 import { LIBRARY_PREFIXES } from './decompile'
 import { dexStrings } from './string-tables'
@@ -24,10 +25,17 @@ export interface ProfileComponent {
   /** Fully qualified class name. */
   name: string
   exported: boolean
-  /** Why: android:exported says so, an intent filter makes it so (apps that target Android 11 or lower), or the old provider default. */
+  /**
+   * Why: android:exported says so, an intent filter makes it so (apps that target Android 11 or
+   * lower; from Android 12 such a manifest is refused and nothing is exported), or the provider
+   * default for apps that target Android 4.1 or lower.
+   */
   exportedBy: 'attribute' | 'intent-filter' | 'provider-default' | null
   /** The permission a caller needs, when the component asks for one. */
   permission?: string
+  /** Providers: the permission to query or to change the data, when it differs from android:permission. */
+  readPermission?: string
+  writePermission?: string
   authorities?: string
   enabled: boolean
   /** Intent-filter actions, e.g. android.intent.action.VIEW. */
@@ -40,7 +48,7 @@ export interface DeepLink {
   component: string
   /** Has category BROWSABLE: a link on a web page can open it. */
   browsable: boolean
-  /** android:autoVerify: an App Link the app claims over the browser. */
+  /** android:autoVerify: the app claims the link over the browser. Sideglass does not check the site's assetlinks.json. */
   autoVerify: boolean
 }
 
@@ -158,12 +166,13 @@ export async function profileApks(paths: string[], options: ProfileOptions = {})
   for (const { roots } of manifests) {
     const top = manifestRoot(roots)
     for (const node of top?.children ?? []) {
-      if (node.element.startsWith('uses-permission') && node.attrs.name && !permissions.has(node.attrs.name)) {
-        permissions.set(node.attrs.name, { name: node.attrs.name, level: permissionLevel(node.attrs.name), ...(node.ints.maxSdkVersion !== undefined ? { maxSdk: node.ints.maxSdkVersion } : {}) })
+      const name = attr(node, 'name')
+      if (node.element.startsWith('uses-permission') && name && !permissions.has(name)) {
+        permissions.set(name, { name, level: permissionLevel(name), ...(node.ints.maxSdkVersion !== undefined ? { maxSdk: node.ints.maxSdkVersion } : {}) })
       }
-      if (node.element === 'permission' && node.attrs.name) {
+      if (node.element === 'permission' && name) {
         const level = node.ints.protectionLevel
-        declared.push({ name: node.attrs.name, protection: level === undefined ? node.attrs.protectionLevel ?? 'normal' : protection(level) })
+        declared.push({ name, protection: level === undefined ? node.attrs.protectionLevel ?? 'normal' : protection(level) })
       }
     }
     const appNode = top?.children.find((node) => node.element === 'application')
@@ -265,15 +274,17 @@ function readComponent(node: ManifestNode, pkg: string, targetSdk: number | unde
     exported = node.bools.exported
     exportedBy = exported ? 'attribute' : null
   } else if (node.element === 'provider') {
-    // Providers were exported by default for apps that target Android 4.1 or lower.
-    exported = targetSdk !== undefined && targetSdk < 17
+    // Providers were exported by default for apps that target Android 4.1 or lower. No targetSdkVersion means 1.
+    exported = (targetSdk ?? 1) < 17
     exportedBy = exported ? 'provider-default' : null
-  } else if (filters.length) {
+  } else if (filters.length && (targetSdk ?? 1) < 31) {
     exported = true
     exportedBy = 'intent-filter'
   }
   const actions = [...new Set(filters.flatMap((filter) => filter.children.filter((child) => child.element === 'action').map((child) => attr(child, 'name') ?? '')))].filter(Boolean).sort()
   const permission = attr(node, 'permission')
+  const readPermission = node.element === 'provider' ? attr(node, 'readPermission') : undefined
+  const writePermission = node.element === 'provider' ? attr(node, 'writePermission') : undefined
   const authorities = node.element === 'provider' ? attr(node, 'authorities') : undefined
   return {
     kind: node.element as ProfileComponent['kind'],
@@ -281,6 +292,8 @@ function readComponent(node: ManifestNode, pkg: string, targetSdk: number | unde
     exported,
     exportedBy,
     ...(permission ? { permission } : {}),
+    ...(readPermission ? { readPermission } : {}),
+    ...(writePermission ? { writePermission } : {}),
     ...(authorities ? { authorities } : {}),
     enabled: node.bools.enabled !== false,
     actions,
@@ -417,7 +430,7 @@ export function profileMarkdown(profile: AppProfile, generatedAt = new Date()): 
   const lines: string[] = []
   const version = `${profile.version || '?'}${profile.versionCode ? ` (${profile.versionCode})` : ''}`
   const exported = profile.components.filter((component) => component.exported)
-  const open = exported.filter((component) => !component.permission)
+  const open = exported.filter((component) => !componentGuarded(component))
   const sig = profile.signature
   lines.push(`# App profile: ${md(profile.app || 'unknown app')} ${md(version)}`)
   lines.push('')
@@ -429,7 +442,7 @@ export function profileMarkdown(profile: AppProfile, generatedAt = new Date()): 
   lines.push(`| SDK | min ${profile.minSdk ?? '?'}, target ${profile.targetSdk ?? '?'} |`)
   lines.push(`| Permissions | ${profile.permissions.length} (${profile.permissions.filter((p) => p.level === 'dangerous').length} dangerous, ${profile.permissions.filter((p) => p.level === 'special').length} special) |`)
   lines.push(`| Components | ${profile.components.length} (${exported.length} exported, ${open.length} with no permission) |`)
-  lines.push(`| Deep links | ${profile.deepLinks.length} (${profile.deepLinks.filter((link) => link.autoVerify).length} verified App Links) |`)
+  lines.push(`| Deep links | ${profile.deepLinks.length} (${profile.deepLinks.filter((link) => link.autoVerify).length} with autoVerify) |`)
   lines.push(`| SDKs | ${profile.sdks.filter((sdk) => sdk.kind === 'sdk').length} named, ${profile.sdks.filter((sdk) => sdk.kind === 'library').length} libraries |`)
   lines.push(`| Signature | ${sig.schemes.length ? sig.schemes.join(', ') : 'unsigned'}${sig.current ? `, SHA-256 \`${sig.current.sha256}\`` : ''} |`)
   if (profile.debuggable) lines.push('| Debuggable | yes: android:debuggable is set, so this is not a store release |')
@@ -474,15 +487,15 @@ export function profileMarkdown(profile: AppProfile, generatedAt = new Date()): 
     for (const component of exported.slice(0, MD_LIMIT)) {
       const why = component.exportedBy === 'attribute' ? 'android:exported' : component.exportedBy === 'intent-filter' ? 'intent filter' : 'old provider default'
       const extra = component.authorities ? ` (authority \`${cell(component.authorities)}\`)` : ''
-      lines.push(`| ${component.kind} | \`${cell(component.name)}\`${extra}${component.enabled ? '' : ' (disabled)'} | ${why} | ${component.permission ? `\`${cell(component.permission)}\`` : '**none**'} | ${component.actions.map((action) => cell(action)).join(', ')} |`)
+      lines.push(`| ${component.kind} | \`${cell(component.name)}\`${extra}${component.enabled ? '' : ' (disabled)'} | ${why} | ${componentGuarded(component) ? guardText(component, (value) => `\`${cell(value)}\``) : '**none**'} | ${component.actions.map((action) => cell(action)).join(', ')} |`)
     }
     more(lines, exported.length)
   }
 
   lines.push('', `## Deep links (${profile.deepLinks.length})`)
   if (profile.deepLinks.length) {
-    lines.push('', 'Route map: each URI the app opens, and the screen that opens it.', '', '| URI | Screen | Browsable | App Link |', '|---|---|---|---|')
-    for (const link of profile.deepLinks.slice(0, MD_LIMIT)) lines.push(`| \`${cell(link.uri)}\` | \`${cell(link.component)}\` | ${link.browsable ? 'yes' : 'no'} | ${link.autoVerify ? 'verified' : 'no'} |`)
+    lines.push('', 'Route map: each URI the app opens, and the screen that opens it.', '', '| URI | Screen | Browsable | autoVerify |', '|---|---|---|---|')
+    for (const link of profile.deepLinks.slice(0, MD_LIMIT)) lines.push(`| \`${cell(link.uri)}\` | \`${cell(link.component)}\` | ${link.browsable ? 'yes' : 'no'} | ${link.autoVerify ? 'yes' : 'no'} |`)
     more(lines, profile.deepLinks.length)
   }
 
