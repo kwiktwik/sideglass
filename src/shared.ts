@@ -14,13 +14,13 @@ import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
-import type { AccountState, AccountUser, AccountWorkspace } from './main/account'
+import type { AccountState, AccountUser, AccountWorkspace, Entitlements, PlanUsage } from './main/account'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
 export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
-export type { AccountState, AccountUser, AccountWorkspace }
+export type { AccountState, AccountUser, AccountWorkspace, Entitlements, PlanUsage }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
@@ -229,6 +229,10 @@ export interface Api {
   cancelSignIn(): Promise<AccountState>
   /** Delete the token on this computer and revoke it on the server. */
   signOut(): Promise<AccountState>
+  /** Read the plan, limits and usage again; offline, the last ones stay with their time. */
+  refreshAccount(force?: boolean): Promise<AccountState>
+  /** Open the cloud's plan and billing page in the browser. */
+  openManagePlan(): Promise<void>
   on(channel: 'progress', cb: (p: Progress) => void): () => void
   on(channel: 'setup-log', cb: (line: string) => void): () => void
   on(channel: 'exchanges', cb: (batch: ExchangeSummary[]) => void): () => void
