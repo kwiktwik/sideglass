@@ -218,7 +218,7 @@ An agent can then drive the phone and read what it sent:
 | Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
-| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `ws_frames` (WebSocket messages), `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
 | Screens | `screen_map` (the screens visited, the taps between them, and per screen its screenshot, UI tree and calls; `capture` looks now, `export` writes JSON). The Screens tab draws the graph and exports PNG or JSON. Same activity and layout, text ignored, is the same screen. Screens are read after each tap, swipe or key, so a screen reached with no input shows up at the next input or on `capture` |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
@@ -233,6 +233,9 @@ lab server, upload each file first and pass the id it returns, or a path under a
 curl -H "Authorization: Bearer $TOKEN" --data-binary @base.apk "https://lab.example.com/d/1/upload?name=base.apk"
 # {"id":"3f2c…"}
 ```
+
+WebSocket connections appear in the request list marked `ws`; select one for its **Messages** tab, or call
+`ws_frames` with its id. Only the newest 500 frames per connection are kept, and only for the live session.
 
 `get_request` with `decode: "proto"` shows a protobuf, gRPC or binary body as field numbers, or by
 type with `message_type` after `load_proto`. Binary bodies of other content types are kept for this

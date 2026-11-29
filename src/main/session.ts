@@ -1,3 +1,4 @@
+import { presentFrames, type WsFrame } from './ws-frames'
 import { EventEmitter } from 'node:events'
 import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -904,6 +905,11 @@ export class Session extends EventEmitter {
     const live = this.proxy.exchanges.get(id)
     if (live) return live
     return this.opened.get(id) ?? this.history?.find(id) ?? null
+  }
+
+  /** Messages kept for a WebSocket connection of this session, decoded; `messageType` decodes binary ones with the loaded .proto. */
+  wsFrames(id: string, messageType?: string): Omit<WsFrame, 'bytes'>[] {
+    return presentFrames(this.proxy.frames.get(id) ?? [], { schema: this.schema, messageType })
   }
 
   listRules(): ProxyRule[] {

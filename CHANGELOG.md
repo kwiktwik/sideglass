@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- WebSocket frame capture (T-4): each connection now shows as a request, and its **Messages** tab lists every frame with direction, time, size and decoded body (JSON pretty-printed, binary as protobuf field numbers or by type with a loaded `.proto`). Handles masking, fragmentation, ping/pong, close and permessage-deflate; the newest 500 frames per connection are kept for the live session. New MCP tool `ws_frames`.
 - Settings → Sideglass Cloud: after a downgrade, "Choose which stay active" lists every cloud watch and tracked app with a checkbox. The plan's limit is shown and enforced by the server; unticked items are paused, not deleted.
 - Screen-flow map (T-2): a Screens tab and `screen_map` MCP tool. Each screen the app shows becomes one node (same activity and layout, text ignored) with its screenshot, UI tree and the calls it made; the taps between screens are the edges, in order. Saved with the session, exports as PNG and JSON.
 - Notifications tab and Timeline events: every notification the test phone shows (app, channel, title, text, time), found by polling `dumpsys notification` each second, with updates to the same notification merged and each linked to the request just before it and the input before that. MCP tool `notifications`.

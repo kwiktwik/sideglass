@@ -452,6 +452,7 @@ export class Controller {
         return file ? req().loadProto(file) : []
       },
       'proto:decode': (id: string, side: 'request' | 'response', typeName: string) => req().decodeSchema(id, side, typeName),
+      'ws:frames': (id: string, messageType?: string) => req().wsFrames(id, messageType),
       'history:list': () => req().sessions(),
       'history:search': (query: string) => req().searchSessions(query),
       'history:load': (id: string) => req().loadSession(id),

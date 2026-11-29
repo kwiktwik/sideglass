@@ -13,6 +13,7 @@ import type { Controller } from './controller'
 import { toHar } from './har'
 import { publicExchange, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { presentBody } from './protobody'
+import { presentFrames } from './ws-frames'
 import type { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
 import { virtualPhoneUnsupported } from './emulator'
@@ -102,7 +103,7 @@ function clip(body: string | undefined, max: number): string | undefined {
 function requestLine(r: ExchangeSummary): string {
   return `${r.id}  ${new Date(r.startedAt).toISOString().slice(11, 23)}  ${r.status ?? r.state}  ${r.method} ${r.url.slice(0, 160)}${
     r.app ? `  [${r.app}]` : ''
-  }${r.durationMs !== undefined ? `  ${r.durationMs}ms` : ''}`
+  }${r.websocket ? `  ws, ${r.frameCount ?? 0} frames` : ''}${r.durationMs !== undefined ? `  ${r.durationMs}ms` : ''}`
 }
 
 /** The network exit an agent asks for, in the form Settings keeps. A string is what is wrong with it. */
@@ -489,6 +490,45 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           })
         }
         return text({ ...e, requestBody: clip(pretty(e.requestBody), max), responseBody: clip(pretty(e.responseBody), max) })
+      }),
+  )
+
+  server.registerTool(
+    'ws_frames',
+    {
+      description:
+        'Messages of a WebSocket connection (an id from list_requests marked ws), both directions, newest last: number, direction (out = phone to server, in = server to phone), time, size and decoded body. ' +
+        'JSON is pretty-printed; binary frames decode as protobuf field numbers, or by message_type after load_proto. Only the last 500 per connection are kept, and only for the live session.',
+      inputSchema: {
+        id: z.string(),
+        direction: z.enum(['out', 'in']).optional(),
+        limit: z.number().optional().describe('Newest N frames, default 100'),
+        message_type: z.string().optional().describe('Fully qualified message type from load_proto, for binary frames'),
+        max_body: z.number().optional().describe('Characters per frame body, default 2000'),
+      },
+    },
+    ({ id, direction, limit, message_type, max_body }) =>
+      guarded(() => {
+        const s = session()
+        const e = s.proxy.exchanges.get(id)
+        if (!e?.websocket) return fail('Not a WebSocket connection of this session.')
+        const frames = presentFrames(s.proxy.frames.get(id) ?? [], {
+          schema: s.schema,
+          messageType: message_type,
+          direction,
+          limit: Math.min(500, limit ?? 100),
+        })
+        const max = max_body ?? 2000
+        return text({
+          id,
+          url: e.url,
+          state: e.state,
+          status: e.status,
+          closeCode: e.closeCode,
+          closeReason: e.closeReason,
+          totalFrames: e.frameCount ?? 0,
+          frames: frames.map((f) => ({ ...f, body: clip(f.body, max) })),
+        })
       }),
   )
 
