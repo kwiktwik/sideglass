@@ -287,6 +287,56 @@ test('suspending a workspace stops its watches and cloud phones immediately', as
   assert.ok(looked.suspendedAt)
 })
 
+test('an account on an older policy version keeps working, and accepting the new one keeps the old acceptance in its history', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'old@example.com')
+  const user = cloud.store.users[0]
+  user.legal = { terms: '2025-01-01', privacy: LEGAL.privacy, aup: '2025-01-01', acceptedAt: 1 }
+  const me = await cloud.me(session.token)
+  assert.deepEqual(me.legalOutdated, ['terms', 'aup'])
+  assert.equal(me.entitlements.plan, 'free')
+  const who = await cloud.principalFromToken(session.token)
+  assert.throws(() => cloud.acceptLegal(who, { ...legal, terms: '2025-01-01' }), /out of date/)
+  assert.throws(() => cloud.acceptLegal(who, undefined), /out of date/)
+  const api = await cloud.createToken(who, 'ci')
+  const viaToken = await cloud.principalFromToken(api.token)
+  assert.throws(() => cloud.acceptLegal(viaToken, legal), /signed-in browser/)
+  assert.deepEqual(cloud.acceptLegal(who, legal).legalOutdated, [])
+  assert.equal(user.legal.terms, LEGAL.terms)
+  assert.equal(user.legal.aup, LEGAL.aup)
+  assert.deepEqual(user.legalHistory, [{ terms: '2025-01-01', privacy: LEGAL.privacy, aup: '2025-01-01', acceptedAt: 1 }])
+  cloud.acceptLegal(who, legal)
+  assert.equal(user.legalHistory?.length, 1)
+  assert.deepEqual((cloud.exportAccount(who).user as { legalHistory: unknown[] }).legalHistory, user.legalHistory)
+})
+
+test('the HTML sign-up refuses without acceptance, and the dashboard asks for a new policy version', async () => {
+  const { cloud, mailer } = setup()
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const form = (fields: Record<string, string>) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' }, body: new URLSearchParams(fields).toString() })
+  const refused = await call('/login', form({ email: 'html@example.com' }))
+  assert.equal(refused.status, 400)
+  assert.equal(mailer.sent.length, 0)
+  const stale = await call('/login', form({ email: 'html@example.com', accept: 'yes', terms: '2025-01-01', privacy: LEGAL.privacy, aup: LEGAL.aup }))
+  assert.equal(stale.status, 400)
+  assert.equal(cloud.store.users.length, 0)
+  const sent = await call('/login', form({ email: 'html@example.com', accept: 'yes', ...legal }))
+  assert.equal(sent.status, 200)
+  const consumed = await call(`/auth/magic?token=${/token=([0-9a-f]+)/.exec(mailer.sent[0].text)?.[1]}`)
+  const cookie = consumed.headers.get('set-cookie') ?? ''
+  assert.equal(cloud.store.users[0].legal.terms, LEGAL.terms)
+  assert.doesNotMatch(await (await call('/dashboard', { headers: { cookie } })).text(), /action="\/dashboard\/legal"/)
+  cloud.store.users[0].legal = { ...cloud.store.users[0].legal, privacy: '2025-01-01' }
+  const asked = await (await call('/dashboard', { headers: { cookie } })).text()
+  assert.match(asked, /action="\/dashboard\/legal"/)
+  assert.match(asked, /privacy policy/)
+  const accepted = await call('/dashboard/legal', { ...form({ accept: 'yes', ...legal }), headers: { ...form({}).headers, cookie } })
+  assert.equal(accepted.status, 303)
+  assert.equal(cloud.store.users[0].legal.privacy, LEGAL.privacy)
+  const policy = await (await call('/legal/privacy')).text()
+  assert.match(policy, /Draft/)
+})
+
 test('HTML sign-in lands on a dashboard that shows the email', async () => {
   const { cloud, mailer } = setup()
   const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)

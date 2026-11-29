@@ -121,7 +121,14 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
       tokens,
       portalUrl: portal.url,
       billingEnabled: me.entitlements.billingEnabled,
+      legalOutdated: me.legalOutdated,
     }))
+  }
+  if (path === '/dashboard/legal' && request.method === 'POST') {
+    const form = await formOf(request)
+    const who = await cloud.principalFromToken(cookie || '')
+    cloud.acceptLegal(who, form.accept === 'yes' ? { terms: form.terms, privacy: form.privacy, aup: form.aup } : undefined)
+    return redirect('/dashboard')
   }
 
   const appPath = /^\/dashboard\/apps\/([^/]+)$/.exec(path)
@@ -195,6 +202,7 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   if (path === '/v1/account/deletion' && request.method === 'POST') return json(await cloud.requestDeletion(who))
   if (path === '/v1/account/deletion' && request.method === 'DELETE') return json(cloud.cancelDeletion(who))
   if (path === '/v1/account/export' && request.method === 'GET') return json(cloud.exportAccount(who))
+  if (path === '/v1/account/legal' && request.method === 'POST') return json(cloud.acceptLegal(who, ((await jsonBody(request)) as { legal?: unknown }).legal))
   if (path === '/v1/workspaces/current/apps' && request.method === 'GET') return json({ apps: cloud.listApps(who) })
   if (path === '/v1/workspaces/current/apps' && request.method === 'POST') {
     const body = (await jsonBody(request)) as { link?: unknown }
