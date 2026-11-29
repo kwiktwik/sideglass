@@ -108,7 +108,7 @@ left; the phone is on the right, and you click and drag on it to use it.
 
 | Need | Why |
 |---|---|
-| [Node.js](https://nodejs.org) **22.12 or newer** (the version CI uses is 22) | Electron 45 and Vite 8 require it. The Frida hook host also runs under this system Node |
+| [Node.js](https://nodejs.org) **24.15 or newer** (the version CI uses is 24) | Electron 45 and Vite 8 need 22.12+, and mockttp's `tls-impersonate` declares 24.15+. The Frida hook host also runs under this system Node |
 | [pnpm](https://pnpm.io) **11** (`corepack enable && corepack prepare pnpm@11 --activate`, or `npm i -g pnpm@11`) | `pnpm-workspace.yaml` approves the Electron, Frida and esbuild install scripts; older pnpm versions skip them |
 | Git | To clone |
 | macOS (Apple Silicon or Intel), Linux x86_64 with KVM, or Windows (untested) with hardware virtualisation on | Only for the **virtual phone**. A USB phone works anywhere adb does |

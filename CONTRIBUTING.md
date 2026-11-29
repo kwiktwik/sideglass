@@ -5,7 +5,7 @@ It is meant for apps you build or are allowed to test, and contributions should 
 
 ## Getting set up
 
-Follow **Run it** in the [README](README.md): Node 22.12+, pnpm 11, then
+Follow **Run it** in the [README](README.md): Node 24.15+, pnpm 11, then
 
 ```bash
 pnpm install
