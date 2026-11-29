@@ -1,8 +1,11 @@
 # Sideglass: handoff and TODO
 
-Status updated 2026-11-12. Frida unpinning, saved sessions, request tools, schema decode,
-storage, and the unsigned release config are in the tree. Signing and a Windows run are not.
-Repo: https://github.com/rajatdhoot123/sideglass (public, Apache-2.0).
+Status updated 2026-11-29 (through PR #47). Frida unpinning and launch hooks, the Magisk-rooted
+Play Store phone, saved sessions, request tools, schema decode, storage, Code, Clone app, network
+exit, API Watcher, MCP, the lab server, Sideglass Audit for Android, and the unsigned release config
+are in the tree. Signing, auto-update and a Windows run are not.
+Repo: https://github.com/kwiktwik/sideglass (Apache-2.0). Contributor docs: README, CONTRIBUTING.md,
+SECURITY.md, CHANGELOG.md, issue and pull request templates.
 Local folder on the original machine: `~/project/build-with-me`.
 
 ## 1. What Sideglass is
@@ -29,6 +32,22 @@ self-hosted lab server (`pnpm lab`). No capture goes to a third-party cloud serv
 | #7 | The real Play Store is copied onto the capture phone, so a licensed app stays there and its traffic is captured. The capture phone starts with `-writable-system`. |
 | #8 | Test SMS goes to the phone on screen. One shared Play-phone startup. |
 | #11 | First run chooses a virtual phone or the user's own phone over USB. USB mode uses `adb reverse` and the global HTTP proxy, and restores both on quit. No root, so HTTPS bodies only for apps that trust a user CA. |
+| #13 | Light and dark appearance follows the system. |
+| #14 | Requests tagged by app; Timeline groups requests under taps. |
+| #15 | Clone app; switch device from the top bar, other emulators included. |
+| #16 | Chrome-style network filter. |
+| #17, #19, #27, #31, #34, #37 | Launch hooks through Frida (list launch and icon tap via zygote), unpinning, disguise, refusal reasons; fixes for frozen phones, native maps filtering, orphaned hook hosts. |
+| #18, #20, #32 | One Magisk-rooted Play Store capture phone replaces the two-phone setup; verified ramdisk and APK; all traffic through the proxy, PIN unlock. |
+| #22, #24 | Hung emulators force-quit; stale AVD locks; Electron binary ensured before `dev`. |
+| #25, #26, #28 | Save the filtered list as HAR, Postman, cURL or HTTP; virtualised request table. |
+| #29, #30, #38 | Code: jadx decompile, search, export; Flutter URLs, paths and secrets. |
+| #33 | API Watcher hand-off and response diffs. |
+| #35 | Record the phone screen. |
+| #36 | Browser User-Agent forwarded as okhttp. |
+| #39 | Network exit through SSH, SOCKS or HTTP. |
+| #40, #41, #42 | Sideglass Audit Android app, review fixes, Upload to lab. |
+| #43, #47 | MCP server, lab server, rooted devices over adb; more MCP tools. |
+| #44, #45, #46 | Virtual phone only where it can run; HTTP/2 through the proxy (gRPC); ⌘ shortcuts and phone DNS. |
 
 Roadmap 4.2–4.5 is implemented. 4.6 is implemented except README screenshots. 4.7 has the
 installer, Java fallback, electron-builder config, and CI. Signing, auto-update, a local
@@ -81,26 +100,34 @@ scripts/apps.mts     headless check of F-Droid and the Play pull path
 scripts/trust.mts    re-run CA install on a running phone
 ```
 
+The layout above predates PR #18 in places: there is now one Magisk-rooted
+`google_apis_playstore` capture phone (no separate Play phone), and later modules (`hooks.ts`,
+`magisk.ts`, `mcp.ts`, `controller.ts`, `upstream.ts`, `watcher.ts`, `decompile.ts`, `flutter.ts`,
+`recorder.ts`, `src/server/`, `android/`) are described in the README's How it works table.
+
 ### Run
 
+The project uses pnpm 11 and Node 22.12+ (see README, Run it).
+
 ```bash
-npm install            # npm 11 blocks some install scripts; if Electron is missing:
-node node_modules/electron/install.js
-npm run dev            # app with hot reload
-npm run build && npx electron-vite preview
-npm run smoke          # must print "OK example.com captured"
-npx tsx scripts/apps.mts
-npm run typecheck
+pnpm install           # runs the Electron, Frida and esbuild install steps
+pnpm dev               # app with hot reload
+pnpm build && pnpm start
+pnpm smoke             # must print "OK example.com captured"
+pnpm exec tsx scripts/apps.mts
+pnpm typecheck
+pnpm test
 ```
 
-Needs the Android SDK with `emulator`, `platform-tools` and `cmdline-tools/latest`. The first
-run downloads `system-images;android-35;google_apis;<abi>`; the Play flow also downloads
-`google_apis_playstore`.
+Setup uses an existing Android SDK or downloads the command-line tools into
+`~/.sideglass/android-sdk`. The first run downloads
+`system-images;android-35;google_apis_playstore;<abi>`.
 
 ### Things learned the hard way (don't redo)
 
-- **Root only on Google APIs images.** `google_apis_playstore` can't be rooted. That's why the
-  Play phone is a separate, unrooted emulator.
+- **Root on Play Store images needs Magisk.** `google_apis_playstore` has no `adb root`. Until
+  PR #18 the Play phone was a separate, unrooted emulator; now the capture phone is a Play Store
+  image rooted by patching its ramdisk with Magisk.
 - **Android 14+ CA.** The trust store is in the Conscrypt APEX, and each process has its own
   mount namespace. Without the per-namespace bind mount in `caScript()`, about 900 TLS
   refusals came from already-running apps. With it, only pinned hosts refuse.
@@ -121,9 +148,9 @@ run downloads `system-images;android-35;google_apis;<abi>`; the Play flow also d
 
 - Chrome's status bar showed "No internet connection" once, although pages loaded. Probably
   Android's network check (HTTPS to google.com) failing during boot. Check whether it persists.
-- mockttp prints `SSLV3_ALERT_CERTIFICATE_UNKNOWN` stack traces to stdout when a pinned
-  client refuses. Silence or route them into Refused TLS.
-- Requests are not tagged with the app that made them, so the list mixes all apps.
+- [x] mockttp prints `SSLV3_ALERT_CERTIFICATE_UNKNOWN` stack traces to stdout when a pinned
+  client refuses. Fixed: `quiet.ts` sends them to `sideglass.log`; refusals show in Refused TLS.
+- [x] Requests are not tagged with the app that made them. Fixed in PR #14 (see 4.3).
 - The Store tab of Add app was clicked through. The Play, USB and APK-file tabs were not.
 - Not tested: a real Google sign-in and Install on the Play phone; a real USB phone.
 - The first licensed launch reboots the capture phone while Google Play is installed.
@@ -293,6 +320,15 @@ Signing (when the Apple Developer account exists):
       Builds that were already notarised keep working if the membership lapses.
 - [ ] Windows: optional code-signing certificate to remove the SmartScreen warning.
 - [ ] Auto-update with `electron-updater` reading GitHub Releases (needs signed macOS builds).
+
+### 4.8 Public repository (Sideglass Cloud PRD P1-01)
+
+- [x] Apache-2.0 `LICENSE`, matching `package.json`.
+- [x] `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md` (Keep a Changelog), issue templates
+      (bug report with OS, version and setup step; feature request) and a pull request template.
+- [x] README prerequisites and a clone → `pnpm install` → `pnpm dev` → setup screen quick start.
+- [ ] Turn on private vulnerability reporting in the GitHub repo settings (SECURITY.md links to it).
+- [ ] Tag `v0.1.0` so the CHANGELOG compare links resolve to a tag instead of a commit.
 
 ## 5. Rules for this project
 

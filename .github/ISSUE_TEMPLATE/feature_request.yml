@@ -1,0 +1,57 @@
+name: Feature request
+description: Suggest something Sideglass should do.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Sideglass is for apps you build or are allowed to test. Requests that need APK mirror sites,
+        unofficial Google Play download APIs, or bundling Google's images are out of scope
+        (see the project rules in CONTRIBUTING.md).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like Sideglass to do.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Setup and phones
+        - Requests and capture
+        - Phone view and input
+        - Add apps
+        - Hooks and unpinning
+        - Code, Storage, Clone
+        - MCP and agents
+        - Lab server
+        - Sideglass Audit (Android)
+        - Packaging and updates
+        - Other
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other tools you tried.
+
+  - type: checkboxes
+    id: willing
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to work on this myself.
