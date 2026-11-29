@@ -13,10 +13,28 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 - `CONTRIBUTING.md`, `SECURITY.md`, this changelog, issue templates and a pull request template.
 - README: prerequisites table, clone-to-setup quick start, and how the Android SDK and Java are
   found or downloaded.
+- Release workflow: a `v*` tag builds macOS (arm64, x64; dmg and zip), Linux (AppImage, deb) and
+  Windows (NSIS) and publishes one GitHub Release with the auto-update files. macOS is signed and
+  notarised and Windows signed (Azure Trusted Signing or a .pfx) when the secrets are set.
+- Auto-update from GitHub Releases, with an update toast and an Updates section in Settings.
+  It never restarts on its own, and asks or waits while a capture, recording or setup is running.
+- Opt-in usage analytics: asked on first run, changeable in Settings, nothing sent until the user
+  agrees. Only fixed enums are sent (setup steps, first capture, features first used, including
+  over MCP, and error kinds); never URLs, hosts, bodies, package names or paths. See
+  `docs/analytics.md`.
+- CI runs on Windows too.
 
 ### Changed
 
 - `TODO.md` brought up to date with what has shipped.
+
+### Fixed
+
+- Windows setup: run `sdkmanager`/`avdmanager` `.bat` files through cmd.exe with quoted
+  arguments, unzip with the system `tar.exe`, find the emulator without `ps`, check hardware
+  acceleration before boot, and read Magisk binaries without `unzip`.
+- Packaging: `pnpm run pack` (not `pnpm pack`) builds installers, and electron-builder no longer
+  tries to rebuild native modules.
 
 ## [0.1.0] - 2026-11-28
 

@@ -137,7 +137,7 @@ If `pnpm dev` says Electron failed to install, run `node node_modules/electron/i
 pnpm test
 pnpm typecheck
 pnpm smoke         # headless check: boot, trust, open a page, expect it captured
-pnpm build && pnpm pack   # unsigned installers in release/
+pnpm build && pnpm run pack   # unsigned installers in release/ (pnpm 11's bare `pnpm pack` makes a tarball instead)
 ```
 
 The first run downloads the `system-images;android-35;google_apis_playstore;<abi>` image
@@ -311,14 +311,16 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
   `socks5` and `socks4` resolve it on this computer. A proxy URL is stored in the settings file,
   and one that contains a username or password is plain text — prefer SSH, or a URL without a password.
   The SSH path needs OpenSSH installed and on `PATH` (Windows has not been run).
-- The downloadable build (`electron-builder.yml`) is unsigned. macOS users run
-  `xattr -cr /Applications/Sideglass.app` after copying it out of the disk image. Windows
-  SmartScreen warns until the app is signed. Windows itself has not been run.
+- Releases are built by `.github/workflows/release.yml` on a `v*` tag: macOS (arm64 and x64) is
+  signed and notarised and Windows is signed when the repository's signing secrets are set;
+  without them the installers are unsigned (macOS then needs `xattr -cr /Applications/Sideglass.app`,
+  and Windows SmartScreen warns). The app updates itself from GitHub Releases and asks before
+  restarting. Windows setup has fixes but has not yet been run end to end on Windows 11.
 
 ## Roadmap
 
 1. Harden the hook agent: Flutter pinning, per-app script choices
-2. Code signing and a Windows run of the unsigned release
+2. A full Windows 11 run (`pnpm smoke`) and the first signed release
 
 ## Contributing
 
