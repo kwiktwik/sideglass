@@ -333,3 +333,9 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .usage-bar > div { height: 100%; background: var(--accent); }
 .usage-bar.near > div { background: var(--warn); }
 .usage-bar.over > div { background: var(--bad); }
+.upsell { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; padding: 6px 8px; border: 1px dashed var(--line); border-radius: 6px; font-size: 12px; }
+.upsell-actions { display: flex; gap: 10px; white-space: nowrap; }
+.upsell .link { border: none; background: none; color: var(--accent); padding: 0; font-size: 12px; }
+.upsell .link.muted { color: var(--muted); }
+.modal.upsell-dialog { width: 460px; height: auto; }
+.modal.upsell-dialog .modal-body { padding: 12px; }

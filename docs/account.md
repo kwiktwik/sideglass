@@ -32,6 +32,26 @@ Builds made without `SIDEGLASS_CLOUD_URL` have no sign-in at all. Setting `SIDEG
 running the app overrides the built-in URL (https, or `http://localhost` for development). The lab
 server (`pnpm lab`) has no sign-in.
 
+## Upgrade prompts
+
+Sideglass mentions a paid Sideglass Cloud feature in three places, each in one sentence:
+
+| Where | Prompt |
+| --- | --- |
+| Requests → a request → **Watch…** | Hosted watches: the cloud runs your watches, with no Worker of your own. |
+| The device menu in the top bar | **Cloud phone (Sideglass Cloud)…**, an entry that opens the prompt; it is not a device and never changes the session. |
+| Requests → **Save…** | Share link: a private link teammates open in the browser. |
+
+- **See plans** opens the cloud's `/pricing` page when signed out, and the plan and billing page
+  (`manage_url`) when signed in.
+- **Don't show again** hides that prompt for good. It is saved in `settings.json`
+  (`upsellsDismissed`), so it survives restarts and changing phones.
+- A prompt never blocks or delays anything: Watch, the device menu and Save work exactly the same
+  next to it.
+- No prompts in builds without a cloud, on the lab server, or for a workspace on a paid plan. Signed
+  in, they wait until the plan is read, so someone who pays never sees one; only plan `free` gets
+  them.
+
 ## Wire contract
 
 The OAuth 2.0 device authorization grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) and

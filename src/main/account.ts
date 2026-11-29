@@ -23,6 +23,8 @@ export const PATHS = {
 } as const
 /** Where Manage plan goes when the cloud names no page of its own. */
 export const DEFAULT_MANAGE_PATH = '/billing'
+/** The cloud's plans and prices, for upgrade prompts when no one is signed in. */
+export const PRICING_PATH = '/pricing'
 /** Opening Settings again within this long reuses the plan already shown. */
 const FRESH_MS = 30_000
 /** RFC 8628 §3.2: when the server names no interval. */
@@ -416,6 +418,7 @@ export class Account {
       'account:sign-out': () => this.signOut(),
       'account:refresh': (force?: unknown) => this.refresh(force === true),
       'account:manage': () => this.manage(),
+      'account:plans': () => this.plans(),
     }
   }
 
@@ -619,6 +622,12 @@ export class Account {
   async manage(): Promise<void> {
     const origin = this.requireOrigin()
     await this.deps.openExternal(this.session?.entitlements?.manageUrl ?? `${origin}${DEFAULT_MANAGE_PATH}`)
+  }
+
+  /** Upgrade prompts: the plan and billing page when signed in, the pricing page otherwise. */
+  async plans(): Promise<void> {
+    if (this.session) return this.manage()
+    await this.deps.openExternal(`${this.requireOrigin()}${PRICING_PATH}`)
   }
 
   cancel(): AccountState {

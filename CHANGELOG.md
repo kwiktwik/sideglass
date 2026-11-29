@@ -10,6 +10,10 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Sideglass Cloud upgrade prompts in three places: the Watch… panel (hosted watches), the device
+  menu (Cloud phone) and Save (Share link). Each names the paid benefit in one sentence and has
+  **Don't show again**, which is saved for good. They never block a local feature, are hidden on a
+  paid plan, and builds without a cloud have none (P2-09).
 - Settings → Sideglass Cloud shows your plan, usage bars and a Manage plan link once signed in.
   Offline it shows the last plan Sideglass read and when. The limits are only shown; nothing on
   this computer is gated by them (P2-08).

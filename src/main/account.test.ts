@@ -489,3 +489,16 @@ test('Manage plan opens the page the cloud named, or its billing page before any
     t.cleanup()
   }
 })
+
+test('See plans opens the pricing page signed out, and the plan page signed in', async () => {
+  const { fetcher } = cloud(() => json(500, {}))
+  const t = setup(fetcher)
+  try {
+    await t.make().plans()
+    saveAccount(t.file, rot, { ...signedIn, entitlements: proPlan, checkedAt: 1 })
+    await t.make().plans()
+    assert.deepEqual(t.opened, [`${ORIGIN}/pricing`, `${ORIGIN}/billing/ws_1`])
+  } finally {
+    t.cleanup()
+  }
+})
