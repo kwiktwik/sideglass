@@ -304,6 +304,13 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .version-diff th, .version-diff td { padding: 2px 10px 2px 0; text-align: left; }
 .version-diff details { border-bottom: 1px solid var(--line); padding: 6px 0; }
 .version-diff summary { cursor: pointer; }
+.sdk-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.sdk-table th { text-align: left; color: var(--muted); font-weight: normal; padding: 2px 8px 2px 0; }
+.sdk-table td { border-top: 1px solid var(--line); padding: 3px 8px 3px 0; vertical-align: top; }
+.sdk-row { cursor: pointer; }
+.sdk-row:hover { background: var(--hover, rgba(127, 127, 127, 0.08)); }
+.sdk-value { word-break: break-all; white-space: pre-wrap; }
+.versions h3 { margin: 8px 0 2px; font-size: 13px; }
 .detail-actions button.on { border-color: var(--accent); color: var(--accent); }
 
 /* Network exit (Settings) and its top-bar badge */

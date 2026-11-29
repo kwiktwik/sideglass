@@ -248,6 +248,7 @@ An agent can then drive the phone and read what it sent:
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
 | Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `ws_frames` (WebSocket messages), `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
 | Screens | `screen_map` (the screens visited, the taps between them, and per screen its screenshot, UI tree and calls; `capture` looks now, `export` writes JSON). The Screens tab draws the graph and exports PNG or JSON. Same activity and layout, text ignored, is the same screen. Screens are read after each tap, swipe or key, so a screen reached with no input shows up at the next input or on `capture` |
+| Analytics | `analytics_events` (events Firebase / GA4, AppsFlyer, Adjust and Amplitude sent, with properties and user properties; filter by `sdk`, `package`, `name`), `remote_config` (Firebase Remote Config and Amplitude Experiment: latest value per key, experiment, rollout and flag variants, and each fetch). Both read a saved `session` too |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
@@ -266,6 +267,13 @@ curl -H "Authorization: Bearer $TOKEN" --data-binary @base.apk "https://lab.exam
 
 WebSocket connections appear in the request list marked `ws`; select one for its **Messages** tab, or call
 `ws_frames` with its id. Only the newest 500 frames per connection are kept, and only for the live session.
+
+The **Analytics** tab lists the events an app's SDKs sent (Firebase / GA4 `app-measurement` batches,
+AppsFlyer, Adjust, Amplitude), with their properties; Firebase shorthand such as `_vs` is shown as
+`screen_view`. The **Config** tab lists the remote-config values the app was served (latest per key)
+and the A/B experiments, rollouts and flag variants it was put in. Firebase answers `NO_CHANGE` when the
+phone already has the values cached: clear the app's data and launch it again to see a full fetch. Each
+SDK is one decoder in `src/main/sdk-events.ts`; add one there to read another SDK.
 
 `get_request` with `decode: "proto"` shows a protobuf, gRPC or binary body as field numbers, or by
 type with `message_type` after `load_proto`. Binary bodies of other content types are kept for this

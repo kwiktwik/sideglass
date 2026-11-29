@@ -9,6 +9,7 @@ import { Setup } from './Setup'
 import { Storage } from './Storage'
 import { Versions } from './Versions'
 import { Profile } from './Profile'
+import { RemoteConfig, SdkEvents } from './SdkViews'
 import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
 import { Notifications } from './Notifications'
@@ -18,7 +19,7 @@ import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
 import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
-type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code' | 'versions' | 'profile'
+type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code' | 'versions' | 'profile' | 'events' | 'config'
 
 export function App() {
   const [progress, setProgress] = useState<Record<string, Progress>>({})
@@ -166,6 +167,12 @@ export function App() {
           <button className={tab === 'screens' ? 'on' : ''} onClick={() => setTab('screens')} title="The screens visited, and the taps between them">
             Screens
           </button>
+          <button className={tab === 'events' ? 'on' : ''} onClick={() => setTab('events')} title="Analytics events the app's SDKs sent">
+            Analytics
+          </button>
+          <button className={tab === 'config' ? 'on' : ''} onClick={() => setTab('config')} title="Remote config, feature flags and experiments the app was served">
+            Config
+          </button>
           <button className={tab === 'logs' ? 'on' : ''} onClick={() => setTab('logs')}>
             Logs
           </button>
@@ -234,6 +241,8 @@ export function App() {
         {tab === 'timeline' && <Timeline inputs={inputs} requests={list} notifications={notes} />}
         {tab === 'notifications' && <Notifications list={notes} requests={list} />}
         {tab === 'screens' && <ScreenMap requestCount={list.length} />}
+        {tab === 'events' && <SdkEvents requestCount={list.length} />}
+        {tab === 'config' && <RemoteConfig requestCount={list.length} />}
         {tab === 'logs' && <Logs lines={logs} pid={appPid} />}
         {tab === 'refused' && <Refused list={refused} onUnpin={(pkg) => setUnpinRequest({ pkg, n: Date.now() })} />}
         {tab === 'storage' && <Storage pkg={focusApp} />}

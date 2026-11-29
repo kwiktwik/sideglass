@@ -1,6 +1,7 @@
 import type { LogLine } from './main/logcat'
 import type { PhoneInput } from './main/timeline'
 import type { WsFrame } from './main/ws-frames'
+import type { ConfigView, SdkEvent } from './main/sdk-events'
 import type { ScreenMapData, ScreenNode } from './main/screen-map'
 import type { NotificationEntry } from './main/notifications'
 import type { ExchangeSummary, Exchange, TlsFailure } from './main/proxy'
@@ -28,6 +29,7 @@ import type { Feature } from './main/analytics-schema'
 
 export type { AccountCapacity, AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
 export type { AppProfile, SavedVersion, VersionDiff }
+export type { ConfigView, SdkEvent }
 
 /** Two saved versions to diff, by id, and optionally the same flow captured on each (two saved session ids). */
 export interface VersionDiffPick {
@@ -211,6 +213,10 @@ export interface Api {
   loadProto(): Promise<string[]>
   decodeSchema(id: string, side: 'request' | 'response', typeName: string): Promise<string>
   wsFrames(id: string, messageType?: string): Promise<WsFrameView[]>
+  /** Analytics events decoded from this session's calls, or a saved session's. */
+  sdkEvents(session?: string): Promise<SdkEvent[]>
+  /** Remote-config values and experiments decoded from this session's calls, or a saved session's. */
+  remoteConfig(session?: string): Promise<ConfigView>
   sessions(): Promise<SavedSession[]>
   searchSessions(query: string): Promise<ExchangeSummary[]>
   loadSession(id: string): Promise<ExchangeSummary[]>

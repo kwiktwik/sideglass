@@ -47,6 +47,8 @@ const CHANNELS: Record<string, string> = {
   removeRule: 'rule:remove',
   decodeSchema: 'proto:decode',
   wsFrames: 'ws:frames',
+  sdkEvents: 'sdk:events',
+  remoteConfig: 'sdk:config',
   sessions: 'history:list',
   searchSessions: 'history:search',
   loadSession: 'history:load',

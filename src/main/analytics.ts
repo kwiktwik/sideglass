@@ -350,6 +350,8 @@ const MCP_TOOL_FEATURES: Record<string, Feature> = {
   export_code: 'code_export',
   diff_versions: 'version_diff',
   app_profile: 'app_profile',
+  analytics_events: 'sdk_events',
+  remote_config: 'remote_config',
   watch_request: 'watcher',
   start_recording: 'recording',
   clone_app: 'clone',
