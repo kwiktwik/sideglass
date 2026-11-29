@@ -8,6 +8,16 @@ left; the phone is on the right, and you click and drag on it to use it.
 
 > Use it on apps you build, or apps you are allowed to test.
 
+![Sideglass: taps on the phone on the right, the API calls they cause on the left](docs/images/sideglass.gif)
+
+| Requests | Timeline |
+| --- | --- |
+| [![Requests: every call with method, status, app, host and path; the selected one's JSON response below](docs/images/requests.png)](docs/images/requests.png) | [![Timeline: each tap, swipe and typed text with a thumbnail of the phone, opened to the requests that followed](docs/images/timeline.png)](docs/images/timeline.png) |
+| **Code** | **Phone** |
+| [![Code: the app decompiled with jadx, searched for an API path, the Retrofit interface open at the match](docs/images/code.png)](docs/images/code.png) | [![Phone: the live screen with Launch, Hooks, Record and Add app above it](docs/images/phone.png)](docs/images/phone.png) |
+
+<sub>The Wikipedia app (F-Droid) browsing public articles. To make these again, see `scripts/readme-shots.mts`.</sub>
+
 ## What works (v0.1)
 
 - **Choose your phone** on first run. Switch any time from the device menu in the top bar (or ⚙):
@@ -31,6 +41,9 @@ left; the phone is on the right, and you click and drag on it to use it.
   "hide Google system traffic" switch.
 - **Timeline:** each tap, swipe, key and typed text, opened to the requests that followed within
   two seconds. Export HAR keeps that timeline in `_sideglass`.
+- **Notifications:** every notification the phone shows, push or scheduled, with app, channel, title and text, in
+  its own tab and in the Timeline. Each is linked to the latest request from that app in the 30 seconds before it. Read
+  from the phone's notification list once a second; what is showing at start is skipped.
 - **Refused TLS:** hosts that rejected our certificate, which usually means certificate
   pinning. On the rooted virtual phone, **Unpin** (or **Retry with unpinning**) restarts
   that app under Frida so those calls can be read.
@@ -58,13 +71,14 @@ left; the phone is on the right, and you click and drag on it to use it.
   It applies immediately and the phone keeps running. SSH needs OpenSSH on `PATH` and key-based
   login (`BatchMode`). A `~/.ssh/config` Host works, including a Cloudflare Tunnel `ProxyCommand`.
   Sideglass keeps a remote `cat` running on that session so the tunnel closes if Sideglass exits.
-- **Watch an API:** **Watch…** on a request hands it to an API Watcher service (a small Cloudflare
-  Worker you deploy) with an interval, every N seconds, minutes, hours or days. It re-sends the request
-  with its captured headers and keeps a diff each time the response changes, also while Sideglass is
-  closed. Ignore volatile JSON keys such as `timestamp`. **Watchers** opens its dashboard in a window,
-  and each change shows a desktop notification while Sideglass is open. Right-click **Watchers** to set
-  its URL and token. The token is encrypted with the OS keychain; where none is available (some
-  Linux setups) it is saved as plain text readable only by your user, and the setup panel says so.
+- **Watch an API:** **Watch…** on a request hands it to Sideglass Cloud (sign in from Settings) with
+  an interval, every N seconds, minutes, hours or days. The cloud re-sends the request with its
+  captured headers and keeps a diff each time the response changes, also while Sideglass is closed.
+  Ignore volatile JSON keys such as `timestamp`. Your plan sets the fastest interval and how many
+  watches you can have. **Watchers** opens the Cloud watches page in your browser, already signed
+  in as the desktop account: each watch, its last check, and the response changes it found. Add an
+  email, Slack, or webhook alert channel on that page to be told about changes; with no channel,
+  changes only show there.
 - **Saved sessions:** captures are kept in a local SQLite file. Search them, open one, or open
   a HAR file.
 - **Code:** decompile an installed app with [jadx](https://github.com/skylot/jadx) (Apache-2.0, downloaded on
@@ -112,7 +126,8 @@ left; the phone is on the right, and you click and drag on it to use it.
 | [pnpm](https://pnpm.io) **11** (`corepack enable && corepack prepare pnpm@11 --activate`, or `npm i -g pnpm@11`) | `pnpm-workspace.yaml` approves the Electron, Frida and esbuild install scripts; older pnpm versions skip them |
 | Git | To clone |
 | macOS (Apple Silicon or Intel), Linux x86_64 with KVM, or Windows (untested) with hardware virtualisation on | Only for the **virtual phone**. A USB phone works anywhere adb does |
-| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. A `java` on `PATH` alone is not picked up |
+| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. A `java` on `PATH` also works |
+| About 9 GB free disk space | 1 GB for the SDK tools and 8 GB for the system image, emulator and the phone's data, on the disk that holds the SDK. Checked before each download |
 
 The Android SDK does not need to be installed beforehand. Setup uses `ANDROID_HOME` or Android
 Studio's SDK if it finds one; otherwise it downloads Google's command-line tools into
@@ -130,6 +145,10 @@ pnpm dev           # opens the app with hot reload
 The window opens on **Choose your phone**. Pick one and press **Continue** to reach the setup
 screen, which lists each step (SDK, certificate, proxy, phone, boot, root, trust) as it runs.
 If `pnpm dev` says Electron failed to install, run `node node_modules/electron/install.js` once.
+
+When a step fails because virtualisation is off, the disk is full, Java is missing or a proxy or
+firewall blocks the SDK download from `dl.google.com`, the setup screen names the cause and lists
+the fix for your OS under it; fix it and press **Try again**.
 
 ### Other commands
 
@@ -199,12 +218,12 @@ An agent can then drive the phone and read what it sent:
 | Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
-| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
 | Screens | `screen_map` (the screens visited, the taps between them, and per screen its screenshot, UI tree and calls; `capture` looks now, `export` writes JSON). The Screens tab draws the graph and exports PNG or JSON. Same activity and layout, text ignored, is the same screen. Screens are read after each tap, swipe or key, so a screen reached with no input shows up at the next input or on `capture` |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
-| API Watcher | `watcher_status`, `watcher_configure`, `watch_request` |
+| Watch | `watch_request` (needs a signed-in Sideglass Cloud account) |
 
 Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the
 lab server, upload each file first and pass the id it returns, or a path under a folder listed in

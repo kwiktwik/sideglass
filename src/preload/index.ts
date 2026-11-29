@@ -75,8 +75,6 @@ contextBridge.exposeInMainWorld('api', {
   exportScreenMapJson: invoke('screenmap:export-json'),
   saveScreenMapPng: invoke('screenmap:save-png'),
   saveCalls: invoke('calls:save'),
-  watcherStatus: invoke('watcher:status'),
-  configureWatcher: invoke('watcher:configure'),
   watch: invoke('watcher:watch'),
   openWatcher: invoke('watcher:open'),
   accountStatus: invoke('account:status'),
