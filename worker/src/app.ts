@@ -248,13 +248,15 @@ app.post('/dashboard/billing', async (c) => {
 app.get('/dashboard/billing/return', async (c) => {
   const cookie = sessionOf(c)
   if (!cookie) return redirect('/login')
+  let confirmed = false
   try {
-    await cloudOf(c).confirmCheckout(await browser(c), c.req.query('session_id') ?? '')
+    confirmed = (await cloudOf(c).confirmCheckout(await browser(c), c.req.query('session_id') ?? '')).confirmed
   } catch (error) {
     // The webhook still applies the plan. The return page never strands the buyer on an error.
     if (!isCloudError(error) || error.status === 404) throw error
   }
-  return redirect('/dashboard?billing=return')
+  // "Updated" only once the provider confirmed payment; otherwise say it is on its way.
+  return redirect(`/dashboard?billing=${confirmed ? 'return' : 'pending'}`)
 })
 app.post('/dashboard/legal', async (c) => {
   const form = await formOf(c.req.raw)

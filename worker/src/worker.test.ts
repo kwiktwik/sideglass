@@ -1982,6 +1982,9 @@ test('a paid checkout session is read back as a checkout notice; an unpaid one i
   const [notice] = await stripeConfirmCheckout(stripeConfig, 'cs_test_abc', fetcher)
   assert.match(calls[0].url, /\/v1\/checkout\/sessions\/cs_test_abc\?expand\[\]=subscription$/)
   assert.deepEqual(notice, { eventId: 'checkout_return:cs_test_abc', occurredAt: t * 1000, workspaceId: 'ws_7', customerId: 'cus_7', subscriptionId: 'sub_7', type: 'checkout.completed', plan: 'pro', periodEnd: (t + 30 * 86_400) * 1000 })
+  // The subscription's price is what was bought, even if the session metadata says otherwise.
+  answer = { ...session('complete', 'paid'), metadata: { workspace_id: 'ws_7', plan: 'team' } }
+  assert.equal((await stripeConfirmCheckout(stripeConfig, 'cs_test_abc', fetcher, { price_pro: 'pro' }))[0].plan, 'pro')
   answer = session('complete', 'unpaid')
   assert.deepEqual(await stripeConfirmCheckout(stripeConfig, 'cs_test_abc', fetcher), [])
   answer = session('open', 'unpaid')
@@ -2021,8 +2024,16 @@ test('returning from checkout applies the plan at once, only for the workspace t
   let view = await cloud.entitlements(who)
   assert.equal(view.plan, 'team')
   assert.equal(view.status, 'active')
+  const thanks = await (await handle(new Request('https://cloud.test/dashboard?billing=return', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)).text()
+  assert.match(thanks, /Your plan is updated/)
+  // A session Stripe has not confirmed as paid (or a Stripe error) is "pending", never "updated".
+  const unpaid = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_unpaid', { headers: { cookie: `sg_session=${other.token}` } }), cloud)
+  assert.equal(unpaid.headers.get('location'), '/dashboard?billing=pending')
+  const pending = await (await handle(new Request('https://cloud.test/dashboard?billing=pending', { headers: { cookie: `sg_session=${other.token}` } }), cloud)).text()
+  assert.match(pending, /Payment is not confirmed yet/)
+  assert.doesNotMatch(pending, /Your plan is updated/)
   // Coming back twice, and the webhook for the same checkout, leave it as it is.
-  assert.deepEqual(await cloud.confirmCheckout(who, 'cs_test_b'), { plan: 'team', status: 'active' })
+  assert.deepEqual(await cloud.confirmCheckout(who, 'cs_test_b'), { confirmed: true, plan: 'team', status: 'active' })
   const t = Math.floor(clock.t / 1000)
   const hook = await stripeSigned({ id: 'evt_cs_b', type: 'checkout.session.completed', created: t, data: { object: { object: 'checkout.session', customer: 'cus_b', subscription: 'sub_b', client_reference_id: who.workspace.id, metadata: { workspace_id: who.workspace.id, plan: 'team' } } } })
   assert.equal((await cloud.ingestWebhook(hook.body, hook.signature)).applied, 1)
@@ -2036,25 +2047,39 @@ test('returning from checkout applies the plan at once, only for the workspace t
   assert.match((await cloud.checkout(stranger, 'pro')).url, /checkout\?plan=pro/)
   await assert.rejects(() => cloud.portal(stranger, 'invoices'), /no billing account yet/)
 
-  // Canceled in the portal: Stripe keeps the subscription active with cancel_at_period_end until the period ends.
+  // A plan change in the portal swaps the price and keeps the metadata from the first checkout (plan: team).
   const end = t + 30 * 86_400
   const meta = { workspace_id: who.workspace.id, plan: 'team' }
-  const sub = (id: string, at: number, extra: Record<string, unknown>) => stripeSigned({ id, type: 'customer.subscription.updated', created: at, data: { object: { object: 'subscription', id: 'sub_b', customer: 'cus_b', status: 'active', metadata: meta, items: { data: [{ current_period_end: end }] }, ...extra } } })
-  const canceled = await sub('evt_cancel', t + 60, { cancel_at_period_end: true, canceled_at: t + 60, cancel_at: end })
+  const sub = (id: string, at: number, price: string, extra: Record<string, unknown> = {}) => stripeSigned({ id, type: 'customer.subscription.updated', created: at, data: { object: { object: 'subscription', id: 'sub_b', customer: 'cus_b', status: 'active', metadata: meta, items: { data: [{ current_period_end: end, price: { id: price } }] }, ...extra } } })
+  const switched = await sub('evt_switch', t + 30, 'price_pro')
+  await cloud.ingestWebhook(switched.body, switched.signature)
+  view = await cloud.entitlements(who)
+  assert.equal(view.plan, 'pro')
+  assert.equal(view.status, 'active')
+
+  // Canceled in the portal: Stripe keeps the subscription active with cancel_at_period_end until the period ends.
+  const canceled = await sub('evt_cancel', t + 60, 'price_pro', { cancel_at_period_end: true, canceled_at: t + 60, cancel_at: end })
   await cloud.ingestWebhook(canceled.body, canceled.signature)
   view = await cloud.entitlements(who)
-  assert.equal(view.plan, 'team')
+  assert.equal(view.plan, 'pro')
   assert.equal(view.status, 'canceled')
   assert.equal(view.periodEnd, end * 1000)
   const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `sg_session=${buyer.token}` } }), cloud)).text()
   assert.match(page, /Canceled\. The plan stays until/)
   assert.match(page, /Renew plan/)
+  // A plan change while the cancel is still scheduled lands, and the cancel date stays.
+  const changedWhileEnding = await sub('evt_switch_ending', t + 90, 'price_team', { cancel_at_period_end: true, cancel_at: end })
+  await cloud.ingestWebhook(changedWhileEnding.body, changedWhileEnding.signature)
+  view = await cloud.entitlements(who)
+  assert.equal(view.plan, 'team')
+  assert.equal(view.status, 'canceled')
+  assert.equal(view.periodEnd, end * 1000)
   // Undoing it in the portal puts it back to a normal renewal.
-  const resumed = await sub('evt_resume', t + 120, { cancel_at_period_end: false, cancel_at: null })
+  const resumed = await sub('evt_resume', t + 120, 'price_team', { cancel_at_period_end: false, cancel_at: null })
   await cloud.ingestWebhook(resumed.body, resumed.signature)
   assert.equal((await cloud.entitlements(who)).status, 'active')
   // Canceled again, it lasts to the period end and not a second longer.
-  const again = await sub('evt_cancel_2', t + 180, { cancel_at_period_end: true, cancel_at: end })
+  const again = await sub('evt_cancel_2', t + 180, 'price_team', { cancel_at_period_end: true, cancel_at: end })
   await cloud.ingestWebhook(again.body, again.signature)
   clock.t = end * 1000 - 1
   assert.equal((await cloud.entitlements(who)).plan, 'team')
