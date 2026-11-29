@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PhoneMode, StoreApp, UsbPhone } from '../../shared'
 import { DeviceScreen, NavKeys, TypeBar } from './DeviceScreen'
 
@@ -18,9 +18,25 @@ export function AddApp({
   const [log, setLog] = useState<string[]>([])
   useEffect(() => window.api.on('store-log', (l) => setLog((prev) => [...prev.slice(-30), l])), [])
   const note = (l: string) => setLog((prev) => [...prev.slice(-30), l])
+  const apk = useApkInstall(note, onInstalled)
 
+  // The dialog sits inside the phone panel's drop target. Take every drop here, so the result
+  // shows in this dialog and not on the status line hidden behind it.
   return (
-    <div className="modal-back" onClick={onClose}>
+    <div
+      className="modal-back"
+      onClick={onClose}
+      onDragOver={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        setSource('file')
+        void apk.install(e.dataTransfer.files)
+      }}
+    >
       <div className={`modal ${source === 'play' ? 'wide' : ''}`} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <b>Add an app</b>
@@ -47,12 +63,7 @@ export function AddApp({
           {source === 'store' && <Store note={note} onInstalled={onInstalled} />}
           {source === 'play' && <Play note={note} onInstalled={onInstalled} />}
           {source === 'usb' && <Usb note={note} onInstalled={onInstalled} />}
-          {source === 'file' && (
-            <p className="muted">
-              Drag one or more <code>.apk</code> files onto the phone on the right. For an app split into several
-              files, drop all of them together.
-            </p>
-          )}
+          {source === 'file' && <ApkFiles {...apk} />}
         </div>
         <pre className="store-log">{log.slice(-6).join('\n') || ' '}</pre>
       </div>
@@ -130,8 +141,8 @@ function Play({ note, onInstalled }: Props) {
           </div>
         )}
         <p className="muted">
-          Paste a Play Store link. Sideglass opens it on a second phone that has the Play Store. Sign in there once with
-          your own Google account and tap <b>Install</b>; the app is then copied to the capture phone.
+          Paste a Play Store link. Sideglass opens it in the Play Store on the capture phone and taps <b>Install</b>.
+          Sign in there once with your own Google account when the store asks.
         </p>
         <form
           className="filterbar"
@@ -171,9 +182,8 @@ function Play({ note, onInstalled }: Props) {
         </label>
         <ul className="muted small">
           <li>Sideglass taps Install for you and only stops when it needs you (sign-in, a prompt, a paid app).</li>
-          <li>The Play phone keeps your sign-in between runs.</li>
+          <li>The phone keeps your sign-in between runs.</li>
           <li>Paid apps and apps not offered on this phone cannot be installed.</li>
-          <li>The first start downloads the Play Store system image (about 1.5 GB).</li>
         </ul>
       </div>
       {started && (
@@ -248,6 +258,59 @@ function Usb({ note, onInstalled }: Props) {
           </div>
         </>
       )}
+    </div>
+  )
+}
+
+/** Installs picked or dropped APK files and reports in the dialog's log. */
+function useApkInstall(note: (l: string) => void, onInstalled: () => void) {
+  const [busy, setBusy] = useState(false)
+  const install = async (files: FileList | null) => {
+    if (busy) return
+    const paths = [...(files ?? [])].map((f) => window.api.pathForFile(f)).filter((p) => p.endsWith('.apk'))
+    if (!paths.length) return note('Pick .apk files (all split APKs of one app together).')
+    setBusy(true)
+    note(`Installing ${paths.length} APK file(s)…`)
+    try {
+      note(await window.api.installApk(paths))
+      onInstalled()
+    } catch (err) {
+      note(`Install failed: ${(err as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return { busy, install }
+}
+
+/** Pick or drop APK files. Drops anywhere on the dialog land here too. */
+function ApkFiles({ busy, install }: ReturnType<typeof useApkInstall>) {
+  const [over, setOver] = useState(false)
+  const picker = useRef<HTMLInputElement>(null)
+  return (
+    <div
+      className={`apk-drop ${over ? 'drop' : ''}`}
+      onDragOver={() => setOver(true)}
+      onDragLeave={() => setOver(false)}
+      onDrop={() => setOver(false)}
+    >
+      <p className="muted">
+        Drop one or more <code>.apk</code> files here. For an app split into several files, drop all of them together.
+      </p>
+      <button disabled={busy} onClick={() => picker.current?.click()}>
+        {busy ? 'Installing…' : 'Choose APK files'}
+      </button>
+      <input
+        ref={picker}
+        type="file"
+        accept=".apk"
+        multiple
+        hidden
+        onChange={(e) => {
+          void install(e.target.files)
+          e.target.value = ''
+        }}
+      />
     </div>
   )
 }

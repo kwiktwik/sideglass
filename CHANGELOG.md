@@ -31,9 +31,13 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 ### Changed
 
 - `TODO.md` brought up to date with what has shipped.
+- Add app → APK file has its own drop area and a **Choose APK files** button, and shows the result
+  in the dialog. `docs/manual-tests.md` lists the hand-tested paths and their results.
 
 ### Fixed
 
+- Add app → Play Store link showed a blank phone, so you could not sign in to Google Play from
+  that dialog.
 - Windows setup: run `sdkmanager`/`avdmanager` `.bat` files through cmd.exe with quoted
   arguments, unzip with the system `tar.exe`, find the emulator without `ps`, check hardware
   acceleration before boot, and read Magisk binaries without `unzip`.

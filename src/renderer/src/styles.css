@@ -53,6 +53,8 @@ button:hover { border-color: var(--accent); }
 .left { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-right: 1px solid var(--line); }
 .right { display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--panel); min-width: 0; min-height: 0; overflow: hidden; }
 .right.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
+.apk-drop { margin: 12px; padding: 24px; min-height: 160px; border: 2px dashed var(--line); border-radius: 10px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+.apk-drop.drop { border-color: var(--accent); }
 .tabs, .subtabs { display: flex; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); align-items: center; }
 /* Keep one row: labels never wrap inside a button, the phone menu gives up width first, and only a
    very narrow window scrolls the row sideways. */

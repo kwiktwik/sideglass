@@ -5,6 +5,9 @@ import type { Device, KeyEvent, VideoPacket } from '../../shared'
 
 /** A live phone. Video when scrcpy is up; screenshots if it is not. */
 export function DeviceScreen({ device, className }: { device: Device; className?: string }) {
+  // Sideglass has one phone: the Add app → Play view shows the capture phone's picture.
+  // Input still goes out as `device`, so the timeline says where the tap was made.
+  const source: Device = device === 'play' ? 'capture' : device
   const [src, setSrc] = useState<string | null>(null)
   const [live, setLive] = useState(false)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -73,10 +76,10 @@ export function DeviceScreen({ device, className }: { device: Device; className?
     }
 
     const offVideo = window.api.on('video', (from, packet) => {
-      if (from === device) enqueue(packet)
+      if (from === source) enqueue(packet)
     })
     const offMode = window.api.on('screen-mode', (from, mode) => {
-      if (from !== device || mode !== 'frames') return
+      if (from !== source || mode !== 'frames') return
       liveRef.current = false
       setLive(false)
       configured = false
@@ -84,7 +87,7 @@ export function DeviceScreen({ device, className }: { device: Device; className?
     let last: string | null = null
     shots.set(device, () => snapshot(canvasRef.current, imgRef.current, liveRef.current))
     const offFrame = window.api.on('frame', (from, png) => {
-      if (from !== device || liveRef.current) return
+      if (from !== source || liveRef.current) return
       const url = URL.createObjectURL(new Blob([png.slice()], { type: 'image/png' }))
       setSrc(url)
       if (last) URL.revokeObjectURL(last)
@@ -93,7 +96,7 @@ export function DeviceScreen({ device, className }: { device: Device; className?
 
     // If the stream was already running when this view mounted, ask for a fresh keyframe.
     void window.api.screenState().then((state) => {
-      if (!disposed && state[device] === 'video') void window.api.refreshVideo(device)
+      if (!disposed && state[source] === 'video') void window.api.refreshVideo(device)
     })
 
     const onWheel = (event: WheelEvent) => {
@@ -120,7 +123,7 @@ export function DeviceScreen({ device, className }: { device: Device; className?
       }
       decoder?.dispose()
     }
-  }, [device])
+  }, [device, source])
 
   const token = (e: React.PointerEvent) => {
     if (e.pointerType === 'mouse') return -1
