@@ -1,0 +1,9 @@
+# Cloudflare Pages response headers. Everything comes from this site; nothing loads from a third party.
+/*
+  Content-Security-Policy: default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Content-Type-Options: nosniff
+  Permissions-Policy: interest-cohort=(), browsing-topics=()
+
+/assets/*
+  Cache-Control: public, max-age=3600

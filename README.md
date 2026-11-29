@@ -329,6 +329,12 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
 1. Harden the hook agent: Flutter pinning, per-app script choices
 2. A full Windows 11 run (`pnpm smoke`) and the first signed release
 
+## Website
+
+The public site (downloads, docs, Sideglass Cloud waitlist) is in [`website/`](website): static
+files and two Cloudflare Pages Functions. How to run and deploy it is in
+[`website/README.md`](website/README.md). The docs pages there follow this README; change both together.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in

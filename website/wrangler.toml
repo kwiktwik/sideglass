@@ -1,0 +1,12 @@
+# Cloudflare Pages project for the Sideglass website. Static files in public/, API in functions/.
+# See README.md in this folder before deploying: production needs Rajat's OK.
+name = "sideglass"
+pages_build_output_dir = "./public"
+compatibility_date = "2026-11-01"
+
+# The Sideglass Cloud waitlist. Create it once with `wrangler d1 create sideglass-site`,
+# put the id it prints here, then apply schema.sql.
+[[d1_databases]]
+binding = "WAITLIST_DB"
+database_name = "sideglass-site"
+database_id = "00000000-0000-0000-0000-000000000000"

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Network exit · Sideglass docs</title>
+  <meta name="description" content="Send the Sideglass phone's traffic out through another computer over SSH, or through an HTTP or SOCKS proxy.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/assets/favicon.svg" alt="" width="22" height="22"> Sideglass</a>
+    <nav>
+      <a href="/#download">Download</a>
+      <a href="/docs/" aria-current="page">Docs</a>
+      <a href="/#cloud">Cloud</a>
+      <a href="https://github.com/kwiktwik/sideglass">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap docs">
+  <aside>
+    <nav>
+      <a href="/docs/">Install and first capture</a>
+      <a href="/docs/tabs">The tabs</a>
+      <a class="sub" href="/docs/tabs#requests">Requests</a>
+      <a class="sub" href="/docs/tabs#timeline">Timeline</a>
+      <a class="sub" href="/docs/tabs#logs">Logs</a>
+      <a class="sub" href="/docs/tabs#refused">Refused TLS</a>
+      <a class="sub" href="/docs/tabs#storage">Storage</a>
+      <a class="sub" href="/docs/tabs#code">Code</a>
+      <a href="/docs/mcp">Agents (MCP)</a>
+      <a href="/docs/network-exit" aria-current="page">Network exit</a>
+      <a href="/docs/privacy">Privacy and analytics</a>
+    </nav>
+  </aside>
+  <article>
+<h1>Network exit</h1>
+<p>By default the phone's traffic leaves from this computer. <b>Network exit</b> (⚙ Settings) sends it out through another machine instead, so servers see that machine's IP address and country. It applies immediately and the phone keeps running. The badge in the top bar shows the exit IP and country.</p>
+
+<h2 id="ssh">Through another computer over SSH</h2>
+<ul>
+  <li>Needs OpenSSH on <code>PATH</code> and key-based login (Sideglass runs <code>ssh</code> with <code>BatchMode</code>, so it cannot answer a password prompt).</li>
+  <li>Enter <code>user@host</code>, or a <code>Host</code> name from <code>~/.ssh/config</code>. A Cloudflare Tunnel <code>ProxyCommand</code> there works too.</li>
+  <li>Sideglass opens a SOCKS tunnel (<code>ssh -D</code>) and keeps a remote <code>cat</code> running on that session, so the tunnel closes if Sideglass exits.</li>
+</ul>
+
+<h2 id="proxy">Through an HTTP or SOCKS proxy</h2>
+<p>Enter a proxy URL: <code>http://</code>, <code>https://</code>, <code>socks5h://</code>, <code>socks5://</code> or <code>socks4://</code>. <code>socks5h</code> resolves DNS at the exit; <code>socks5</code> and <code>socks4</code> resolve it on this computer.</p>
+<p>The proxy URL is stored in Sideglass's settings file. One that contains a username or password is plain text there, so prefer SSH, or a proxy that does not need a password in the URL.</p>
+
+<h2 id="limits">Good to know</h2>
+<ul>
+  <li><b>Fails closed:</b> while a configured exit is down, captured requests fail instead of quietly leaving from this computer.</li>
+  <li>Only HTTP(S) and WebSocket traffic the capture proxy sees goes through the exit. Other TCP still leaves from this computer.</li>
+  <li>The country on the badge comes from looking up ipinfo.io through the exit. If that lookup fails, traffic still uses the exit and the badge says the IP is unknown.</li>
+  <li>Agents can set it too: <code>set_network_exit</code> and <code>check_network_exit</code> over <a href="/docs/mcp">MCP</a>.</li>
+</ul>
+  </article>
+</main>
+<footer class="site">
+  <div class="wrap">
+    <span>Sideglass · Apache-2.0</span>
+    <a href="https://github.com/kwiktwik/sideglass/edit/main/website/public/docs/network-exit">Edit this page</a>
+    <a href="https://github.com/kwiktwik/sideglass/issues">Report a problem</a>
+  </div>
+</footer>
+</body>
+</html>

@@ -11,7 +11,7 @@
     "typecheck": "tsc -p .",
     "smoke": "tsx scripts/smoke.mts",
     "lab": "node out/main/server.js",
-    "test": "tsx --test src/*.test.ts src/main/*.test.ts src/main/clone/*.test.ts src/server/*.test.ts src/renderer/src/*.test.ts",
+    "test": "tsx --test src/*.test.ts src/main/*.test.ts src/main/clone/*.test.ts src/server/*.test.ts src/renderer/src/*.test.ts website/functions/_lib/*.test.ts",
     "pack": "electron-builder --publish never"
   },
   "license": "Apache-2.0",
