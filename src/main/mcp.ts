@@ -20,6 +20,8 @@ import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
 import type { Adb } from './adb'
+import { describeMap } from './screen-map'
+import { parseUiDump, type UiNode } from './ui-dump'
 
 /** Where an agent's recordings and HAR files go, and the link to fetch them (lab server only). */
 export interface ArtifactStore {
@@ -81,38 +83,7 @@ const KEYS: Record<string, number> = {
   VOLUME_DOWN: 25,
 }
 
-export interface UiNode {
-  text: string
-  desc: string
-  id: string
-  cls: string
-  clickable: boolean
-  bounds: [number, number, number, number]
-}
-
-/** Parse a `uiautomator dump`: only nodes with something to say or something to tap. */
-export function parseUiDump(xml: string): UiNode[] {
-  const nodes: UiNode[] = []
-  const attr = (tag: string, name: string) => {
-    const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag)
-    return m ? m[1].replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : ''
-  }
-  for (const match of xml.matchAll(/<node\b[^>]*>/g)) {
-    const tag = match[0]
-    const b = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/.exec(attr(tag, 'bounds'))
-    if (!b) continue
-    const node: UiNode = {
-      text: attr(tag, 'text'),
-      desc: attr(tag, 'content-desc'),
-      id: attr(tag, 'resource-id'),
-      cls: attr(tag, 'class').replace(/^android\.(widget|view)\./, ''),
-      clickable: attr(tag, 'clickable') === 'true',
-      bounds: [Number(b[1]), Number(b[2]), Number(b[3]), Number(b[4])],
-    }
-    if (node.text || node.desc || node.clickable || node.id) nodes.push(node)
-  }
-  return nodes
-}
+export { parseUiDump, type UiNode }
 
 const centre = (n: UiNode) => ({ x: Math.round((n.bounds[0] + n.bounds[2]) / 2), y: Math.round((n.bounds[1] + n.bounds[3]) / 2) })
 
@@ -619,6 +590,76 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       }),
   )
 
+  server.registerTool(
+    'screen_map',
+    {
+      description:
+        'The screens visited this session as a graph: each screen once (same activity and layout, text ignored), the taps that moved between them in order, ' +
+        'and for each screen its screenshot, UI tree and the requests it made. Screens are added after every tap, swipe or key, and on action "capture". ' +
+        'Actions: show (default, the outline), capture (look at the phone now), screen (one screen: needs id; returns its screenshot, elements and calls), ' +
+        'export (the whole map as JSON; the PNG export is in the window).',
+      inputSchema: {
+        action: z.enum(['show', 'capture', 'screen', 'export']).optional(),
+        id: z.string().optional().describe('Screen id from show, for action "screen"'),
+        session: z.string().optional().describe('A saved session id, to read its map instead of this one'),
+      },
+    },
+    ({ action, id, session: saved }) =>
+      guarded(async () => {
+        const s = session()
+        if (action === 'capture') {
+          const seen = await s.captureScreen()
+          if (!seen.node) return fail('The phone did not return its screen layout (a secure or animating screen?). Try again, or use screenshot.')
+          return text(`${seen.changed ? 'New screen or move recorded' : 'Same screen as before'}: ${seen.node}`)
+        }
+        if (action === 'screen') {
+          if (!id) return fail('Give the screen id from screen_map.')
+          const found = s.screenMapNode(id, saved)
+          if (!found) return fail(`No screen "${id}". Call screen_map to list them.`)
+          const header = `${found.node.id}  ${found.node.activity}\n${found.node.ui.map(nodeLine).join('\n') || 'No elements.'}\n\nCalls (${found.requests.length}):\n${found.requests.map(requestLine).join('\n') || 'none'}`
+          const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [{ type: 'text', text: header }]
+          if (found.shot) content.push({ type: 'image', data: found.shot, mimeType: 'image/png' })
+          return { content }
+        }
+        if (action === 'export') {
+          const doc = JSON.stringify(s.exportScreenMap(saved), null, 2)
+          return text(await artifacts.save(`screen-map-${Date.now()}.json`, (path) => writeFileSync(path, doc)))
+        }
+        const data = s.screenMapData(saved)
+        const calls = new Map(data.nodes.map((n) => [n.id, n.requestIds.length]))
+        return text(describeMap(data, (n) => calls.get(n.id) ?? 0))
+      }),
+  )
+
+  server.registerTool(
+    'notifications',
+    {
+      description:
+        'Notifications the phone showed since the session started (push and local), with app, channel, title, text and the request that came just before each.',
+      inputSchema: { package: z.string().optional(), limit: z.number().optional().describe('Default 50') },
+    },
+    ({ package: pkg, limit }) =>
+      guarded(() => {
+        const s = session()
+        const rows = (s.notifications?.entries ?? []).filter((n) => !pkg || n.app === pkg).slice(-(limit ?? 50))
+        return text(
+          rows.map((n) => {
+            const req = n.requestId ? s.proxy.exchanges.get(n.requestId) : undefined
+            return {
+              at: new Date(n.at).toISOString(),
+              app: n.app,
+              channel: n.channel,
+              title: n.title,
+              text: n.text,
+              updates: n.updates,
+              after_request: req ? `${req.id} ${req.method} ${req.url.slice(0, 120)}` : undefined,
+              after_input: n.inputId ? s.timeline.inputs.find((i) => i.id === n.inputId)?.label : undefined,
+            }
+          }),
+        )
+      }),
+  )
+
   server.registerTool('refused_tls', { description: 'Hosts that refused the Sideglass certificate, which usually means certificate pinning.' }, () =>
     guarded(() => {
       const counts = new Map<string, { app?: string; cause: string; n: number }>()
@@ -913,30 +954,11 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   )
 
   server.registerTool(
-    'watcher_status',
-    {
-      description:
-        'The API Watcher this Sideglass uses: a separate Cloudflare Worker you deploy that re-sends a captured request on an interval ' +
-        'and keeps a diff when the response changes. No root or Java needed.',
-    },
-    () => guarded(async () => text(await controller.invoke('watcher:status', []))),
-  )
-
-  server.registerTool(
-    'watcher_configure',
-    {
-      description: 'Set the API Watcher URL and token (checked against the watcher before saving). Leave token empty to keep the saved one for the same URL.',
-      inputSchema: { url: z.string(), token: z.string().optional() },
-    },
-    ({ url, token }) => guarded(async () => text(await controller.invoke('watcher:configure', [url, token ?? '']))),
-  )
-
-  server.registerTool(
     'watch_request',
     {
       description:
-        'Hand a captured request (headers and body as captured, so its auth token too) to the API Watcher to re-send every N units ' +
-        'and diff the responses. At most every 10 seconds, at least every 30 days.',
+        'Hand a captured request (headers and body as captured, so its auth token too) to Sideglass Cloud to re-send every N units ' +
+        'and diff the responses. Needs a signed-in Sideglass account; the plan sets the fastest interval (never under 10 seconds, at least every 30 days).',
       inputSchema: {
         id: z.string(),
         name: z.string(),

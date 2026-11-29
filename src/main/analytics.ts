@@ -24,6 +24,7 @@ import {
   classifyError,
   setupStepOf,
   type ErrorArea,
+  type ErrorClass,
   type Feature,
 } from './analytics-schema'
 import { loadSettings, saveSettings } from './settings'
@@ -341,7 +342,6 @@ const MCP_TOOL_FEATURES: Record<string, Feature> = {
   search_code: 'code_search',
   export_code: 'code_export',
   watch_request: 'watcher',
-  watcher_configure: 'watcher',
   start_recording: 'recording',
   clone_app: 'clone',
   install_apk: 'apk_install',
@@ -387,6 +387,8 @@ interface StepProgress {
   step: string
   state: 'running' | 'done' | 'failed'
   message: string
+  /** Set by the session for a failure it explained; used as is so the window and the event agree. */
+  errorClass?: ErrorClass
 }
 
 /**
@@ -422,7 +424,7 @@ export class SessionAnalytics {
       const reason = label && p.message.startsWith(`${label}: `) ? p.message.slice(label.length + 2) : p.message
       this.analytics.track({
         event: 'setup_step_failed',
-        properties: { step, phone_mode: this.phoneMode, error_class: classifyError(reason) },
+        properties: { step, phone_mode: this.phoneMode, error_class: p.errorClass ?? classifyError(reason) },
       })
     }
   }

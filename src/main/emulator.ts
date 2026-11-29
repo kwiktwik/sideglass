@@ -6,7 +6,8 @@ import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Adb } from './adb'
-import { sdkEnv, spawnTool, type Sdk } from './sdk'
+import { requireJava, runSdkManager, sdkEnv, spawnTool, type Sdk } from './sdk'
+import { ensureFreeSpace, sdkManagerFailure, SDK_REPOSITORY_URL, SYSTEM_IMAGE_BYTES, virtualizationError } from './setup-errors'
 
 const run = promisify(execFile)
 
@@ -276,21 +277,16 @@ export async function ensureAvd(sdk: Sdk, spec: PhoneSpec, log: Log): Promise<vo
   const image = imageOf(spec)
   if (!imageInstalled(sdk, spec)) {
     if (!sdk.sdkmanager) throw new Error('Android cmdline-tools (sdkmanager) not found')
+    await ensureFreeSpace(sdk.root, SYSTEM_IMAGE_BYTES)
     log(`Downloading ${image} (about 1.5 GB, first time only)...`)
-    await new Promise<void>((resolve, reject) => {
-      const child = spawnTool(sdk.sdkmanager, ['--install', image, 'platform-tools', 'emulator'], { env: sdkEnv(sdk) })
-      child.stdin.write('y\n'.repeat(20))
-      child.stdin.end()
-      child.stdout.on('data', (d: Buffer) => log(d.toString().trim()))
-      child.on('error', reject)
-      child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`sdkmanager exited ${code}`))))
-    })
+    await runSdkManager(sdk, ['--install', image, 'platform-tools', 'emulator'], log)
   }
   if (avdExists(spec.avd)) {
     enablePlayStore(spec)
     return
   }
   if (!sdk.avdmanager) throw new Error('Android cmdline-tools (avdmanager) not found')
+  requireJava()
   log(`Creating virtual phone ${spec.avd}...`)
   await new Promise<void>((resolve, reject) => {
     const child = spawnTool(
@@ -303,7 +299,7 @@ export async function ensureAvd(sdk: Sdk, spec: PhoneSpec, log: Log): Promise<vo
     let err = ''
     child.stderr.on('data', (d: Buffer) => (err += d.toString()))
     child.on('error', reject)
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`avdmanager exited ${code}: ${err}`))))
+    child.on('close', (code) => (code === 0 ? resolve() : reject(sdkManagerFailure(code, err, SDK_REPOSITORY_URL, sdk.root, process.platform, 'avdmanager'))))
   })
   enablePlayStore(spec)
 }
@@ -364,7 +360,7 @@ export async function startEmulator(
   const coldBoot = forceColdBoot || configChanged || (play && !playStoreRuntimeEnabled(spec))
   if (process.platform === 'win32') {
     const problem = await windowsAccelProblem(sdk)
-    if (problem) throw new Error(problem)
+    if (problem) throw virtualizationError('win32', problem)
   }
   log(`Starting ${spec.avd} on ${serial}...`)
   const args = ['-avd', spec.avd, '-port', String(spec.port), '-no-window', '-no-boot-anim', '-no-audio', '-gpu', 'auto']

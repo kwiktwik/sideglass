@@ -18,22 +18,11 @@ import { findAdbOnly } from './sdk'
 import { usbPhones } from './store/usb'
 import { virtualPhoneUnsupported } from './emulator'
 import { SessionAnalytics, type Analytics } from './analytics'
-import {
-  ChangePoller,
-  changeMessage,
-  checkWatcher,
-  createWatch,
-  dashboardUrl,
-  loadWatcherConfig,
-  normalizeWatcherUrl,
-  parseWatchOptions,
-  saveWatcherConfig,
-  type TokenCipher,
-  type WatcherConfig,
-  type WatcherStatus,
-} from './watcher'
+import { parseWatchOptions, type TokenCipher } from './watcher'
 import {
   beginDeviceSignIn,
+  chooseActive,
+  openWatchesUrl,
   cloudOrigin,
   createCloudWatch,
   createShareLink,
@@ -43,11 +32,12 @@ import {
   pushAnalysis,
   loadAccount,
   readAccount,
+  readCapacity,
   signOutAccount,
   visiblePrompts,
 } from './account'
 import { extractApkFiles } from './apk-facts'
-import { enforcePlanLimits } from '../../cloud/src/billing-flag'
+import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { templatePath } from './url-template'
 
 export interface OpenFileOptions {
@@ -94,8 +84,6 @@ export interface Host {
   /** Point at a saved file (Finder or Explorer on the desktop). */
   showItem?(path: string): void
   notify?(title: string, body: string, onClick?: () => void): void
-  /** Show the API Watcher dashboard. `origin` is the only origin it may navigate to. */
-  openDashboard(url: string, origin: string): Promise<unknown> | unknown
   readonly tokenCipher: TokenCipher
   /** Open a URL in the user's browser. The desktop uses the OS; the lab tells the page. */
   openExternal?(url: string): void
@@ -118,8 +106,6 @@ export class Controller {
   private exchangeBatch: Batcher<ExchangeSummary> | null = null
   private readonly fingers = new Map<string, { x: number; y: number }>()
   private readonly lastScroll = new Map<Device, number>()
-  private watcherConfig: WatcherConfig | null | undefined
-  private readonly changePoller: ChangePoller
   readonly handlers: Record<string, Handler>
   /** Last setup step and the recent setup log, for agents that ask how the phone is doing. */
   progress: Progress | null = null
@@ -136,22 +122,6 @@ export class Controller {
     readonly host: Host,
     readonly slot = 0,
   ) {
-    this.changePoller = new ChangePoller(
-      () => this.currentWatcher(),
-      (change) => {
-        // The change belongs to the watcher configured now; a click after the URL changed must
-        // not open the new watcher at an old watch id.
-        const origin = this.currentWatcher()?.url
-        host.notify?.(`Changed: ${change.name}`, changeMessage(change), () => {
-          if (!origin || this.currentWatcher()?.url !== origin) return
-          try {
-            this.openDashboard(change.watchId)
-          } catch {
-            // Watcher settings were removed since.
-          }
-        })
-      },
-    )
     this.handlers = this.buildHandlers()
   }
 
@@ -166,12 +136,13 @@ export class Controller {
     appendLog(this.logFile, line)
   }
 
-  /** Start the network exit and the watcher poller. */
+  /** Start the network exit. */
   init(): void {
     this.upstream.on('state', (state) => this.host.send('upstream-state', state))
     this.upstream.on('log', (line) => this.log(line))
     void this.upstream.apply(loadSettings(this.settingsFile).upstream)
-    this.changePoller.start()
+    // Self-hosted watcher settings from before watches moved to Sideglass Cloud. It held a token.
+    rmSync(join(this.host.dataDir, 'watcher.json'), { force: true })
   }
 
   async invoke(channel: string, args: unknown[]): Promise<unknown> {
@@ -203,7 +174,6 @@ export class Controller {
     this.session = null
     await current?.stop(ms).catch(() => undefined)
     this.upstream.stop()
-    this.changePoller.stop()
   }
 
   async start(): Promise<void> {
@@ -262,9 +232,11 @@ export class Controller {
     current.on('store-log', (l) => send('store-log', l))
     current.on('play-stage', (st) => send('play-stage', st))
     current.on('logcat', (lines) => send('logcat', lines))
+    current.on('notification', (n) => send('notification', n))
     current.on('hooks-log', (l) => send('hooks-log', l))
     current.on('hooks-state', (s) => send('hooks-state', s))
     current.on('app-refusal', (r) => send('app-refusal', r))
+    current.on('screen-map', (map) => send('screen-map', map))
     current.on('code-progress', (p) => send('code-progress', p))
     this.exchangeBatch?.discard()
     const batch = new Batcher<ExchangeSummary>((items) => send('exchanges', items))
@@ -300,29 +272,8 @@ export class Controller {
     if (!this.session) return null
     const input = this.session.timeline.add({ device, kind, label })
     this.host.send('input', input)
+    if (device === 'capture') this.session.screenMapSoon()
     return input.id
-  }
-
-  // API Watcher: a separate Cloudflare Worker that re-sends a request on an interval and diffs the responses.
-  private get watcherFile(): string {
-    return join(this.host.dataDir, 'watcher.json')
-  }
-  currentWatcher(): WatcherConfig | null {
-    if (this.watcherConfig === undefined) this.watcherConfig = loadWatcherConfig(this.watcherFile, this.host.tokenCipher)
-    return this.watcherConfig
-  }
-  private requireWatcher(): WatcherConfig {
-    const config = this.currentWatcher()
-    if (!config) throw new Error('Set up the watcher first: its URL and token')
-    return config
-  }
-  private watcherStatus(): WatcherStatus {
-    const config = this.currentWatcher()
-    return { url: config?.url ?? '', hasToken: Boolean(config?.token), encrypted: this.host.tokenCipher.available() }
-  }
-  private openDashboard(watchId?: string): unknown {
-    const config = this.requireWatcher()
-    return this.host.openDashboard(dashboardUrl(config, watchId), new URL(config.url).origin)
   }
 
   /** Stop the recording and hand the video to the host to save. */
@@ -404,6 +355,7 @@ export class Controller {
         this.exchangeBatch?.discard()
         current.proxy.clear()
         current.timeline.clear()
+        current.notifications?.clear()
       },
       'screen:tap': (device: Device, x: number, y: number) => {
         const id = this.note(device, 'tap', `Tap at ${this.point(device, x, y)}`)
@@ -533,6 +485,23 @@ export class Controller {
       'record:stop': () => this.saveRecording(),
       'sms:send': (device: Device, from: string, text: string) => req().sendSms(device, from, text),
       'har:export': () => this.exportHar(),
+      'screenmap:get': (sessionId?: string) => req().screenMapData(sessionId),
+      'screenmap:node': (id: string, sessionId?: string) => req().screenMapNode(String(id), sessionId),
+      'screenmap:sessions': () => req().screenMapSessions(),
+      'screenmap:capture': () => req().captureScreen(),
+      'screenmap:export-json': (sessionId?: string) => {
+        const doc = JSON.stringify(req().exportScreenMap(sessionId), null, 2)
+        return host.saveFile({ title: 'Export screen map', defaultName: `screen-map-${Date.now()}.json`, filterName: 'JSON', extensions: ['json'] }, (path) =>
+          writeFileSync(path, doc),
+        )
+      },
+      // The window draws the graph, so it sends the PNG bytes and the main process writes them where the user picks.
+      'screenmap:save-png': (png: Uint8Array) => {
+        if (!(png instanceof Uint8Array) || png.length < 8 || png.length > 50_000_000) throw new Error('That is not a PNG')
+        return host.saveFile({ title: 'Export screen map', defaultName: `screen-map-${Date.now()}.png`, filterName: 'PNG', extensions: ['png'] }, (path) =>
+          writeFileSync(path, png),
+        )
+      },
       'calls:save': async (ids: unknown, format: unknown, layout: unknown) => {
         const request = parseSaveRequest(ids, format, layout)
         const current = req()
@@ -572,35 +541,17 @@ export class Controller {
         )
         return path ? { path, count: exchanges.length, missing } : null
       },
-      'watcher:status': () => this.watcherStatus(),
-      'watcher:configure': async (url: unknown, token: unknown) => {
-        if (typeof url !== 'string') throw new Error('Missing watcher URL')
-        const given = typeof token === 'string' ? token.trim() : ''
-        const nextUrl = normalizeWatcherUrl(url)
-        const saved = this.currentWatcher()
-        // An empty token field keeps the saved one, so the window never has to hold it. Only for the
-        // same watcher: the saved token must never be sent to a URL it was not saved for.
-        const kept = saved && saved.url === nextUrl ? saved.token : ''
-        const next: WatcherConfig = { url: nextUrl, token: given || kept }
-        if (!next.token) throw new Error(saved && saved.url !== nextUrl ? 'Paste the token for this watcher URL' : 'Paste the watcher token')
-        await checkWatcher(next)
-        saveWatcherConfig(this.watcherFile, host.tokenCipher, next)
-        this.watcherConfig = next
-        this.changePoller.reset()
-        return this.watcherStatus()
-      },
       'watcher:watch': async (id: unknown, options: unknown) => {
         if (typeof id !== 'string') throw new Error('Pick a request')
         const exchange = req().getExchange(id)
         if (!exchange) throw new Error('That request is no longer in this session')
-        const parsed = parseWatchOptions(options)
-        // Cloud is the default only when the user is signed in and did not already set up a watcher.
-        // An existing self-hosted URL keeps working when the caller does not name a target.
-        const target = parsed.target ?? (this.cloudSignedIn() && !this.currentWatcher() ? 'cloud' : 'self')
-        if (target === 'cloud') return createCloudWatch(this.accountFile, host.tokenCipher, exchange, parsed)
-        return createWatch(this.requireWatcher(), exchange, parsed)
+        return createCloudWatch(this.accountFile, host.tokenCipher, exchange, parseWatchOptions(options))
       },
-      'watcher:open': (watchId?: unknown) => this.openDashboard(typeof watchId === 'string' ? watchId : undefined),
+      'watcher:open': async () => {
+        const url = await openWatchesUrl(this.accountFile, host.tokenCipher)
+        host.openExternal?.(url)
+        return url
+      },
       'account:status': () => readAccount(this.accountFile, host.tokenCipher),
       'account:start': async () => {
         const started = await beginDeviceSignIn(cloudOrigin())
@@ -616,6 +567,12 @@ export class Controller {
         const url = await openPortal(this.accountFile, host.tokenCipher)
         host.openExternal?.(url)
         return url
+      },
+      'account:capacity': () => readCapacity(this.accountFile, host.tokenCipher),
+      'account:choose-active': (choice: unknown) => {
+        const input = choice && typeof choice === 'object' ? (choice as { watchIds?: unknown; appIds?: unknown }) : {}
+        const ids = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])
+        return chooseActive(this.accountFile, host.tokenCipher, { watchIds: ids(input.watchIds), appIds: ids(input.appIds) })
       },
       'account:prompts': async () => {
         const account = await readAccount(this.accountFile, host.tokenCipher, fetch, { refresh: false })
@@ -664,11 +621,6 @@ export class Controller {
 
   private get promptsFile(): string {
     return join(this.host.dataDir, 'prompts.json')
-  }
-
-  /** True when a cloud token is saved. Does not contact the network. */
-  private cloudSignedIn(): boolean {
-    return loadAccount(this.accountFile, this.host.tokenCipher) !== null
   }
 }
 
