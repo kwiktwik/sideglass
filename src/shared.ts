@@ -12,12 +12,16 @@ import type { StoreApp } from './main/store/fdroid'
 import type { UsbPhone } from './main/store/usb'
 import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
-import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
+import type { AccountSnapshot, DeviceSignIn } from './main/account'
+import type { SessionCompare } from './main/compare-sessions'
+import type { UpgradePromptId } from './main/prompts'
+import type { IntervalUnit, WatchCreated, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
-export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
+export type { AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
+export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
@@ -210,14 +214,30 @@ export interface Api {
    * `each` asks for a folder and writes one file per request. Cancelled dialogs return null.
    */
   saveCalls(ids: string[], format: SaveFormat, layout: SaveLayout): Promise<SaveResult | null>
-  /** The API Watcher's URL, and whether a token is saved. The token itself stays in the main process. */
-  watcherStatus(): Promise<WatcherStatus>
-  /** Check the URL and token against the watcher, then save them. An empty token keeps the saved one. */
-  configureWatcher(url: string, token: string): Promise<WatcherStatus>
-  /** Hand a captured request to the watcher, to re-send on an interval and diff the responses. */
+  /** Hand a captured request to Sideglass Cloud, to re-send on an interval and diff the responses. Needs sign-in. */
   watch(id: string, options: WatchOptions): Promise<WatchCreated>
-  /** Open the watcher dashboard in its own window, at one watch if given. */
-  openWatcher(watchId?: string): Promise<void>
+  /** Open the Sideglass Cloud dashboard in the browser. Returns its URL. */
+  openWatcher(): Promise<string>
+  /** Sideglass Cloud account. Signed out, this does not use the network. Offline, it is the last entitlements and when they were fetched. */
+  accountStatus(): Promise<AccountSnapshot>
+  /** Start a device-code sign-in and open the browser. */
+  accountStart(): Promise<DeviceSignIn>
+  /** One poll of a device-code sign-in. Pending until the browser approves it. */
+  accountPoll(deviceCode: string): Promise<AccountSnapshot | { pending: true }>
+  /** Delete the local token and revoke it on the server. Offline still deletes the local token. */
+  accountSignOut(): Promise<{ revoked: boolean }>
+  /** Open the billing provider's page for plan, cancel, invoices, and payment method. */
+  accountPortal(): Promise<string>
+  /** Upgrade prompts still showing. Each sentence is the paid benefit. */
+  accountPrompts(): Promise<{ id: UpgradePromptId; sentence: string }[]>
+  /** Hide one upgrade prompt on this computer. */
+  accountDismiss(id: UpgradePromptId): Promise<{ id: UpgradePromptId; sentence: string }[]>
+  /** Added, removed, and changed calls between two saved sessions. Local history only. */
+  compareSessions(a: string, b: string): Promise<SessionCompare>
+  /** A cloud share link for these calls. The server refuses it when the plan does not include one. */
+  shareCalls(title: string, calls: { method: string; host: string; path: string }[]): Promise<{ url: string }>
+  /** Extract an installed app and send the facts to Sideglass Cloud. confirmed must be true. */
+  analyseApp(pkg: string, confirmed: boolean): Promise<{ id: string }>
   /** Whether the phone's screen is being recorded. Null before the phone is up. */
   recordingState(): Promise<RecordingState | null>
   startRecording(): Promise<RecordingState>

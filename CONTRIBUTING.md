@@ -32,7 +32,8 @@ them before opening a pull request.
 - `src/main/` Electron main process: setup, emulator, proxy, certificate, hooks, MCP.
 - `src/renderer/src/` React UI.
 - `src/server/` the lab server (same engine, no Electron).
-- `scripts/` headless checks and the Frida hook host (runs under system Node).
+- `scripts/` headless checks and the Frida hook host (runs under system Node). `readme-shots.mts`
+  remakes the README images in `docs/images/`.
 - `android/` Sideglass Audit, the on-phone capture app.
 - `TODO.md` the handoff notes, open checks and the project rules.
 

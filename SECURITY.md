@@ -29,7 +29,7 @@ Only the latest release and `main` receive security fixes while Sideglass is at 
 - The Sideglass Audit Android app, including Upload to lab.
 - Downloads Sideglass makes at runtime (Android SDK, Magisk, Frida, scrcpy, jadx, apktool) and how
   they are pinned and checked.
-- Secrets Sideglass stores: API Watcher token, network-exit settings, Audit lab credentials.
+- Secrets Sideglass stores: the Sideglass Cloud account token (`account.json`), network-exit settings, Audit lab credentials.
 
 ## Out of scope
 

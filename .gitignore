@@ -23,3 +23,6 @@ scripts/frida-agent.bundle.js
 *.xapk
 .env
 .env.*
+
+# Local Cloudflare state (website/)
+.wrangler/

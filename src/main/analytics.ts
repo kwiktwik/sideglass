@@ -342,7 +342,6 @@ const MCP_TOOL_FEATURES: Record<string, Feature> = {
   search_code: 'code_search',
   export_code: 'code_export',
   watch_request: 'watcher',
-  watcher_configure: 'watcher',
   start_recording: 'recording',
   clone_app: 'clone',
   install_apk: 'apk_install',

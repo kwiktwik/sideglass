@@ -28,7 +28,6 @@ function createWindow(): void {
     backgroundColor: windowColor(),
     webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: false, contextIsolation: true },
   })
-  // Only this window's renderer is ours; the API Watcher dashboard is someone else's page.
   window.webContents.on('render-process-gone', (_event, details) => crashReports.reportGone('renderer', details.reason))
   if (process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else void window.loadFile(join(__dirname, '../renderer/index.html'))
@@ -38,76 +37,6 @@ const tokenCipher: TokenCipher = {
   available: () => safeStorage.isEncryptionAvailable(),
   encrypt: (text) => safeStorage.encryptString(text).toString('base64'),
   decrypt: (stored) => safeStorage.decryptString(Buffer.from(stored, 'base64')),
-}
-
-let dashboard: BrowserWindow | null = null
-let dashboardOrigin = ''
-
-/** The dashboard is the worker's own web page, in its own window, with no access to Sideglass. */
-function openDashboard(target: string, origin: string): void {
-  // The navigation guard holds the origin it was made for. A new watcher URL gets a new window.
-  if (dashboard && !dashboard.isDestroyed() && dashboardOrigin !== origin) {
-    dashboard.destroy()
-    dashboard = null
-  }
-  if (dashboard && !dashboard.isDestroyed()) {
-    // A failed load would log the URL, and the URL carries the token in its fragment.
-    dashboard.loadURL(target).catch(() => undefined)
-    dashboard.show()
-    dashboard.focus()
-    return
-  }
-  const opened = new BrowserWindow({
-    width: 1200,
-    height: 820,
-    minWidth: 640,
-    minHeight: 480,
-    title: 'API Watcher',
-    backgroundColor: windowColor(),
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-  })
-  dashboard = opened
-  dashboardOrigin = origin
-  // The page holds the token, so it may only ever show the watcher's own origin: every
-  // navigation, redirect and frame navigation is checked, and a bad URL counts as foreign.
-  const sameOrigin = (url: string) => {
-    try {
-      return new URL(url).origin === origin
-    } catch {
-      return false
-    }
-  }
-  const guard = (event: { preventDefault(): void }, url: string) => {
-    if (!sameOrigin(url)) event.preventDefault()
-  }
-  opened.webContents.on('will-navigate', (event, url) => guard(event, url))
-  opened.webContents.on('will-redirect', (event, url) => guard(event, url))
-  opened.webContents.on('will-frame-navigate', (event) => guard(event, event.url))
-  // loadURL fires none of the above; if anything still lands elsewhere, close the window.
-  const leftOrigin = () => {
-    if (!opened.isDestroyed() && !sameOrigin(opened.webContents.getURL())) opened.destroy()
-  }
-  opened.webContents.on('did-navigate', leftOrigin)
-  opened.webContents.on('did-redirect-navigation', (_event, url) => {
-    if (!sameOrigin(url)) opened.destroy()
-  })
-  opened.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const external = new URL(url)
-      if (external.protocol === 'http:' || external.protocol === 'https:') {
-        // Never hand the token on: drop a fragment that carries it.
-        if (external.hash.includes('token')) external.hash = ''
-        void shell.openExternal(external.toString())
-      }
-    } catch {
-      // Not a URL: nothing to open.
-    }
-    return { action: 'deny' }
-  })
-  opened.on('closed', () => {
-    if (dashboard === opened) dashboard = null
-  })
-  opened.loadURL(target).catch(() => undefined)
 }
 
 // The analytics endpoint, set at build time. Crash reports use it too.
@@ -190,7 +119,15 @@ const desktopHost: Host = {
     if (onClick) notification.on('click', onClick)
     notification.show()
   },
-  openDashboard,
+  openExternal: (url) => {
+    // The cloud names this URL. Only a web page may open: never file:, smb:, or an app scheme.
+    try {
+      const target = new URL(url)
+      if (target.protocol === 'http:' || target.protocol === 'https:') void shell.openExternal(target.toString())
+    } catch {
+      // Not a URL: nothing to open.
+    }
+  },
   tokenCipher,
   analytics,
 }
@@ -219,7 +156,7 @@ ipcMain.handle('crash:set', (_, consent: unknown) => {
   return analytics.snapshot()
 })
 ipcMain.handle('crash:report', (event, crash: unknown) => {
-  // Only the Sideglass window reports; the dashboard window has no preload anyway.
+  // Only the Sideglass window reports.
   if (window && !window.isDestroyed() && event.sender === window.webContents) crashReports.reportRenderer(crash)
 })
 ipcMain.handle('crash:forced', () => {

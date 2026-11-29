@@ -82,7 +82,7 @@ export class Slot implements Host {
   private readonly video = new Map<string, VideoCache>()
   private readonly screenMode = new Map<string, unknown>()
   readonly tokenCipher = {
-    // No OS keychain on a server: the watcher token is a file only this user can read.
+    // No OS keychain on a server: the Sideglass Cloud account token is a file only this user can read.
     available: () => false,
     encrypt: (text: string) => text,
     decrypt: (stored: string) => stored,
@@ -226,12 +226,12 @@ export class Slot implements Host {
     throw new Error('Copy runs in the browser')
   }
 
-  openDashboard(url: string): void {
-    // The browser opens the watcher's own page. It carries the watcher token, which lab users may see.
+  openExternal(url: string): void {
     const client = caller.getStore()
-    if (!client) throw new Error('Open the watcher from the browser')
+    if (!client) return
     client.sendRaw({ t: 'event', ch: 'open-url', args: [url] })
   }
+
 
   notify(title: string, body: string): void {
     this.log(`${title}: ${body}`)

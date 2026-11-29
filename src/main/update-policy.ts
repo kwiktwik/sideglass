@@ -5,7 +5,7 @@
  * What an update keeps: everything the user owns lives in Electron's userData folder
  * (macOS ~/Library/Application Support/Sideglass, Windows %APPDATA%\Sideglass, Linux
  * ~/.config/Sideglass), never inside the app bundle:
- *   settings.json, watcher.json, mcp-token, sideglass.log    (Controller / mcp.ts)
+ *   settings.json, account.json, mcp-token, sideglass.log    (Controller / mcp.ts)
  *   data/ca/                    the local CA the phone trusts   (session.ts, certificate.ts)
  *   data/history.sqlite         saved sessions, written as requests arrive (history.ts)
  *   data/apks, data/code, data/jadx, data/frida, data/magisk, data/scrcpy, data/emulator.json

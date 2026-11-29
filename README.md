@@ -8,6 +8,16 @@ left; the phone is on the right, and you click and drag on it to use it.
 
 > Use it on apps you build, or apps you are allowed to test.
 
+![Sideglass: taps on the phone on the right, the API calls they cause on the left](docs/images/sideglass.gif)
+
+| Requests | Timeline |
+| --- | --- |
+| [![Requests: every call with method, status, app, host and path; the selected one's JSON response below](docs/images/requests.png)](docs/images/requests.png) | [![Timeline: each tap, swipe and typed text with a thumbnail of the phone, opened to the requests that followed](docs/images/timeline.png)](docs/images/timeline.png) |
+| **Code** | **Phone** |
+| [![Code: the app decompiled with jadx, searched for an API path, the Retrofit interface open at the match](docs/images/code.png)](docs/images/code.png) | [![Phone: the live screen with Launch, Hooks, Record and Add app above it](docs/images/phone.png)](docs/images/phone.png) |
+
+<sub>The Wikipedia app (F-Droid) browsing public articles. To make these again, see `scripts/readme-shots.mts`.</sub>
+
 ## What works (v0.1)
 
 - **Choose your phone** on first run. Switch any time from the device menu in the top bar (or ⚙):
@@ -58,13 +68,14 @@ left; the phone is on the right, and you click and drag on it to use it.
   It applies immediately and the phone keeps running. SSH needs OpenSSH on `PATH` and key-based
   login (`BatchMode`). A `~/.ssh/config` Host works, including a Cloudflare Tunnel `ProxyCommand`.
   Sideglass keeps a remote `cat` running on that session so the tunnel closes if Sideglass exits.
-- **Watch an API:** **Watch…** on a request hands it to an API Watcher service (a small Cloudflare
-  Worker you deploy) with an interval, every N seconds, minutes, hours or days. It re-sends the request
-  with its captured headers and keeps a diff each time the response changes, also while Sideglass is
-  closed. Ignore volatile JSON keys such as `timestamp`. **Watchers** opens its dashboard in a window,
-  and each change shows a desktop notification while Sideglass is open. Right-click **Watchers** to set
-  its URL and token. The token is encrypted with the OS keychain; where none is available (some
-  Linux setups) it is saved as plain text readable only by your user, and the setup panel says so.
+- **Watch an API:** **Watch…** on a request hands it to Sideglass Cloud (sign in from Settings) with
+  an interval, every N seconds, minutes, hours or days. The cloud re-sends the request with its
+  captured headers and keeps a diff each time the response changes, also while Sideglass is closed.
+  Ignore volatile JSON keys such as `timestamp`. Your plan sets the fastest interval and how many
+  watches you can have. **Watchers** opens the Cloud watches page in your browser, already signed
+  in as the desktop account: each watch, its last check, and the response changes it found. Add an
+  email, Slack, or webhook alert channel on that page to be told about changes; with no channel,
+  changes only show there.
 - **Saved sessions:** captures are kept in a local SQLite file. Search them, open one, or open
   a HAR file.
 - **Code:** decompile an installed app with [jadx](https://github.com/skylot/jadx) (Apache-2.0, downloaded on
@@ -208,7 +219,7 @@ An agent can then drive the phone and read what it sent:
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
-| API Watcher | `watcher_status`, `watcher_configure`, `watch_request` |
+| Watch | `watch_request` (needs a signed-in Sideglass Cloud account) |
 
 Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the
 lab server, upload each file first and pass the id it returns, or a path under a folder listed in
@@ -333,6 +344,12 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
 
 1. Harden the hook agent: Flutter pinning, per-app script choices
 2. A full Windows 11 run (`pnpm smoke`) and the first signed release
+
+## Website
+
+The public site (downloads, docs, Sideglass Cloud waitlist) is in [`website/`](website): static
+files and two Cloudflare Pages Functions. How to run and deploy it is in
+[`website/README.md`](website/README.md). The docs pages there follow this README; change both together.
 
 ## Contributing
 

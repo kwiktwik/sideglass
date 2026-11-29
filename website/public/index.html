@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sideglass: see every API call an Android app makes</title>
+  <meta name="description" content="Sideglass is a free desktop app that shows every API call an Android app makes, next to the live phone. Rooted Play Store emulator set up for you, or your own phone over USB.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script type="module" src="/assets/download.mjs"></script>
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/assets/favicon.svg" alt="" width="22" height="22"> Sideglass</a>
+    <nav>
+      <a href="#download">Download</a>
+      <a href="/docs/">Docs</a>
+      <a href="#cloud">Cloud</a>
+      <a href="https://github.com/kwiktwik/sideglass">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero wrap" id="download">
+    <h1>See every API call an Android app makes,<br>next to the live phone.</h1>
+    <p class="lead">Open Sideglass and it sets up a private, rooted Android phone for you, trusts its own certificate and captures the traffic. Requests on the left, the phone on the right. Free and open source.</p>
+
+    <div class="download" data-download>
+      <a class="btn primary" href="https://github.com/kwiktwik/sideglass/releases">Download from GitHub Releases</a>
+      <div class="others">macOS (Apple Silicon, Intel) · Windows · Linux (AppImage, .deb)</div>
+    </div>
+
+    <div class="notice">
+      <strong>Builds are unsigned for now.</strong> We do not have signing certificates yet, so your computer warns the first time:
+      <ul>
+        <li><b>macOS:</b> drag Sideglass to Applications, then run <code>xattr -cr /Applications/Sideglass.app</code> in Terminal once before opening it.</li>
+        <li><b>Windows:</b> SmartScreen says “Windows protected your PC”. Click <b>More info</b>, then <b>Run anyway</b>.</li>
+        <li><b>Linux:</b> <code>chmod +x Sideglass-*.AppImage</code>, or install the .deb with <code>sudo apt install ./Sideglass-*.deb</code>.</li>
+      </ul>
+      Step by step: <a href="/docs/#install">Install and first capture</a>.
+    </div>
+
+    <div class="video" id="demo">
+      <!-- Demo video slot. When the recording exists, replace this div's contents with
+           <video controls preload="metadata" poster="/media/demo.jpg" src="/media/demo.mp4"></video>
+           Self-hosted on purpose: no YouTube or Vimeo embeds (they set cookies). Script: website/VIDEO.md -->
+      <div>
+        <p><b>Two-minute demo coming soon.</b></p>
+        <p class="small">From download to the first captured request, then the Timeline, Refused TLS and Code tabs.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band wrap">
+    <h2>What you get</h2>
+    <div class="grid">
+      <div class="card"><h3>One-click phone</h3><p>A Play Store emulator rooted with Magisk, booted without a window and trusting the Sideglass certificate. Or your own phone over USB, no root.</p></div>
+      <div class="card"><h3>Requests</h3><p>Method, status, app, host and timing, bodies pretty-printed, protobuf and gRPC as a field tree. Replay, edit, block or mock.</p></div>
+      <div class="card"><h3>Timeline</h3><p>Every tap, swipe and key you make on the phone, opened to the requests that followed.</p></div>
+      <div class="card"><h3>Refused TLS and unpinning</h3><p>See which hosts reject the certificate, then relaunch the app with Frida unpinning and read those calls too.</p></div>
+      <div class="card"><h3>Code and Storage</h3><p>Decompile the app with jadx, jump from a request to the code that makes it, and read its databases and preferences.</p></div>
+      <div class="card"><h3>Agents (MCP)</h3><p>An MCP server on your computer lets Claude and other agents drive the phone and read what it sent.</p></div>
+    </div>
+    <p class="muted small">Use it on apps you build, or apps you are allowed to test.</p>
+  </section>
+
+  <section class="band wrap" id="cloud">
+    <h2>Sideglass Cloud</h2>
+    <p>Phones in the cloud, shared captures for your team, and agents that test your app while you sleep. Not built yet: tell us you want it and we will email you when it opens.</p>
+    <form class="waitlist" method="post" action="/api/waitlist" data-waitlist>
+      <label class="hp" aria-hidden="true">Leave this empty <input name="website" tabindex="-1" autocomplete="off"></label>
+      <input type="email" name="email" required maxlength="254" placeholder="you@company.com" aria-label="Email address" autocomplete="email">
+      <select name="use" aria-label="What would you use it for?">
+        <option value="">What for? (optional)</option>
+        <option value="qa">Testing my own app</option>
+        <option value="security">Security testing</option>
+        <option value="reverse">Understanding an app's API</option>
+        <option value="agents">AI agents driving phones</option>
+        <option value="other">Something else</option>
+      </select>
+      <button class="btn primary" type="submit">Join the waitlist</button>
+    </form>
+    <p class="muted small" data-waitlist-status aria-live="polite">We keep only your email, the option you picked and the date, in our own database. No newsletter, no sharing. <a href="/docs/privacy#waitlist">More</a>.</p>
+  </section>
+</main>
+
+<footer class="site">
+  <div class="wrap">
+    <span>Sideglass · Apache-2.0</span>
+    <a href="/docs/">Docs</a>
+    <a href="/docs/privacy">Privacy</a>
+    <a href="https://github.com/kwiktwik/sideglass">GitHub</a>
+    <a href="https://github.com/kwiktwik/sideglass/blob/main/SECURITY.md">Security</a>
+  </div>
+</footer>
+<script type="module" src="/assets/waitlist.mjs"></script>
+</body>
+</html>

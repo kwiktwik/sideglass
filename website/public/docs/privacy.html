@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy and analytics · Sideglass docs</title>
+  <meta name="description" content="What Sideglass sends, what it never sends, and what this website keeps.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/assets/favicon.svg" alt="" width="22" height="22"> Sideglass</a>
+    <nav>
+      <a href="/#download">Download</a>
+      <a href="/docs/" aria-current="page">Docs</a>
+      <a href="/#cloud">Cloud</a>
+      <a href="https://github.com/kwiktwik/sideglass">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap docs">
+  <aside>
+    <nav>
+      <a href="/docs/">Install and first capture</a>
+      <a href="/docs/tabs">The tabs</a>
+      <a class="sub" href="/docs/tabs#requests">Requests</a>
+      <a class="sub" href="/docs/tabs#timeline">Timeline</a>
+      <a class="sub" href="/docs/tabs#logs">Logs</a>
+      <a class="sub" href="/docs/tabs#refused">Refused TLS</a>
+      <a class="sub" href="/docs/tabs#storage">Storage</a>
+      <a class="sub" href="/docs/tabs#code">Code</a>
+      <a href="/docs/mcp">Agents (MCP)</a>
+      <a href="/docs/network-exit">Network exit</a>
+      <a href="/docs/privacy" aria-current="page">Privacy and analytics</a>
+    </nav>
+  </aside>
+  <article>
+<h1>Privacy and analytics</h1>
+<p>Your captures stay on your computer. Sideglass has no account and no server of its own that sees your traffic.</p>
+
+<h2 id="app">The desktop app</h2>
+<p>Sideglass can send anonymous usage counts, <b>only if you say yes</b>. The first time you open it, it asks; Settings → Usage analytics changes the answer at any time.</p>
+<ul>
+  <li><b>Not asked yet:</b> nothing is sent.</li>
+  <li><b>Off:</b> no analytics network calls at all, and the random install id is forgotten.</li>
+  <li><b>On:</b> events are sent in batches a few seconds later.</li>
+</ul>
+<p><b>Never sent:</b> no URL, host, header, body, app package name, file path, error message or anything else from your captures. Every property is a fixed choice, a yes/no, or a bounded number, and a test in the repository fails if a free-text field is ever added.</p>
+<p><b>Sent with every event:</b> a random install id made on your computer (not tied to you), the Sideglass version, the OS (<code>darwin</code>, <code>win32</code>, <code>linux</code>) and the CPU architecture. No person profile and no IP-to-location lookup; the analytics server still sees the IP the request comes from, as any web server does.</p>
+<table>
+  <tr><th>Event</th><th>When</th></tr>
+  <tr><td><code>app_opened</code></td><td>The app starts</td></tr>
+  <tr><td><code>setup_step_reached</code>, <code>setup_step_failed</code></td><td>A setup step starts or fails (with the step, the phone mode, and a fixed error kind such as <code>java_missing</code>)</td></tr>
+  <tr><td><code>first_request_captured</code></td><td>The first request of a session, and how many seconds after setup</td></tr>
+  <tr><td><code>feature_first_used</code></td><td>The first time a feature or tab is used on this install, e.g. <code>tab_code</code> or <code>replay</code></td></tr>
+  <tr><td><code>error</code></td><td>Launching, installing, decompiling, cloning, recording or setting the network exit fails (area and error kind only)</td></tr>
+</table>
+<p>The full list of events and values is in <a href="https://github.com/kwiktwik/sideglass/blob/main/docs/analytics.md"><code>docs/analytics.md</code></a>, and the schema in <a href="https://github.com/kwiktwik/sideglass/blob/main/src/main/analytics-schema.ts"><code>src/main/analytics-schema.ts</code></a>. Builds you make yourself without analytics keys have no analytics at all.</p>
+
+<h3 id="downloads">Downloads it makes</h3>
+<p>Only when needed, and from the official sources: Google's Android SDK and system image, Magisk's GitHub release, Frida, scrcpy, jadx and apktool. Updates come from GitHub Releases.</p>
+
+<h2 id="website">This website</h2>
+<p>No cookies, no analytics, no third-party scripts, fonts or embeds. Download buttons read the latest release through our own server, so your browser does not call the GitHub API; the installers themselves download from GitHub. Cloudflare, which hosts the site, keeps standard request logs.</p>
+
+<h2 id="waitlist">The Sideglass Cloud waitlist</h2>
+<p>When you join, we store your email address, the option you picked (if any) and the date, in a database we run on Cloudflare D1. No IP address, no browser details. We use it only to email you when Sideglass Cloud opens, and never share or sell it. To be removed, email <a href="mailto:hello.kwiktwik@gmail.com">hello.kwiktwik@gmail.com</a>.</p>
+  </article>
+</main>
+<footer class="site">
+  <div class="wrap">
+    <span>Sideglass · Apache-2.0</span>
+    <a href="https://github.com/kwiktwik/sideglass/edit/main/website/public/docs/privacy">Edit this page</a>
+    <a href="https://github.com/kwiktwik/sideglass/issues">Report a problem</a>
+  </div>
+</footer>
+</body>
+</html>
