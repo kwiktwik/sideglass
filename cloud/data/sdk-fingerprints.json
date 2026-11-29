@@ -1,0 +1,15 @@
+[
+  { "name": "Firebase", "packages": ["com.google.firebase.", "com/google/firebase/"], "hosts": ["firebaseio.com", "firebaseinstallations.googleapis.com", "firebaseremoteconfig.googleapis.com", "fcm.googleapis.com"] },
+  { "name": "Google Analytics", "packages": ["com.google.android.gms.measurement."], "hosts": ["app-measurement.com", "google-analytics.com"] },
+  { "name": "Sentry", "packages": ["io.sentry.", "io/sentry/"], "hosts": ["sentry.io"] },
+  { "name": "Amplitude", "packages": ["com.amplitude."], "hosts": ["api2.amplitude.com"] },
+  { "name": "Mixpanel", "packages": ["com.mixpanel."], "hosts": ["api.mixpanel.com"] },
+  { "name": "Adjust", "packages": ["com.adjust.sdk."], "hosts": ["app.adjust.com"] },
+  { "name": "AppsFlyer", "packages": ["com.appsflyer."], "hosts": ["appsflyer.com"] },
+  { "name": "Branch", "packages": ["io.branch."], "hosts": ["api2.branch.io"] },
+  { "name": "OneSignal", "packages": ["com.onesignal."], "hosts": ["onesignal.com"] },
+  { "name": "Stripe", "packages": ["com.stripe."], "hosts": ["api.stripe.com"] },
+  { "name": "Razorpay", "packages": ["com.razorpay."], "hosts": ["api.razorpay.com"] },
+  { "name": "Facebook", "packages": ["com.facebook."], "hosts": ["graph.facebook.com"] },
+  { "name": "Crashlytics", "packages": ["com.google.firebase.crashlytics.", "com.crashlytics."], "hosts": ["firebase-settings.crashlytics.com"] }
+]

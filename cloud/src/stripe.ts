@@ -1,0 +1,132 @@
+import { hmacHex } from './billing'
+import { CloudError } from './errors'
+import type { BillingNotice, BillingType } from './model'
+import { isPlan, type PlanId } from './plans'
+
+/**
+ * Stripe Checkout and the Customer Portal are the hosted pages: plan change, cancel,
+ * invoices, and the payment method all live there. We only map the webhook into a notice.
+ */
+
+export interface StripeConfig {
+  secretKey: string
+  webhookSecret: string
+  prices: Partial<Record<PlanId, string>>
+  origin: string
+}
+
+export async function stripeCheckout(
+  config: StripeConfig,
+  input: { workspaceId: string; plan: PlanId; customerId: string | null; email: string },
+  fetcher: typeof fetch = fetch,
+): Promise<{ url: string }> {
+  const price = config.prices[input.plan]
+  if (!config.secretKey || !price) throw new CloudError(503, 'billing', 'Billing is not configured for that plan.')
+  const body = new URLSearchParams({
+    mode: 'subscription',
+    success_url: `${config.origin}/dashboard?billing=return`,
+    cancel_url: `${config.origin}/dashboard?billing=cancel`,
+    client_reference_id: input.workspaceId,
+    'metadata[workspace_id]': input.workspaceId,
+    'metadata[plan]': input.plan,
+    'line_items[0][price]': price,
+    'line_items[0][quantity]': '1',
+    'subscription_data[metadata][workspace_id]': input.workspaceId,
+    'subscription_data[metadata][plan]': input.plan,
+  })
+  if (input.customerId) body.set('customer', input.customerId)
+  else body.set('customer_email', input.email)
+  const response = await fetcher('https://api.stripe.com/v1/checkout/sessions', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${config.secretKey}`, 'content-type': 'application/x-www-form-urlencoded' },
+    body,
+  })
+  const json = (await response.json()) as { url?: string; error?: { message?: string } }
+  if (!response.ok || !json.url) throw new CloudError(502, 'billing', json.error?.message ?? 'The billing provider did not open a checkout page.')
+  return { url: json.url }
+}
+
+export async function stripePortal(
+  config: StripeConfig,
+  input: { customerId: string },
+  fetcher: typeof fetch = fetch,
+): Promise<{ url: string }> {
+  if (!config.secretKey) throw new CloudError(503, 'billing', 'Billing is not configured.')
+  const body = new URLSearchParams({ customer: input.customerId, return_url: `${config.origin}/dashboard` })
+  const response = await fetcher('https://api.stripe.com/v1/billing_portal/sessions', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${config.secretKey}`, 'content-type': 'application/x-www-form-urlencoded' },
+    body,
+  })
+  const json = (await response.json()) as { url?: string; error?: { message?: string } }
+  if (!response.ok || !json.url) throw new CloudError(502, 'billing', json.error?.message ?? 'The billing provider did not open the customer portal.')
+  return { url: json.url }
+}
+
+/** Stripe-Signature: t=unix,v1=hex of `${t}.${body}`. */
+export async function parseStripeWebhook(body: string, header: string | null, secret: string, prices: Partial<Record<string, PlanId>> = {}): Promise<BillingNotice[]> {
+  if (!header) throw new CloudError(401, 'signature', 'The billing signature did not match.')
+  const parts = Object.fromEntries(header.split(',').map((part) => part.split('=') as [string, string]))
+  const timestamp = parts.t
+  const given = parts.v1
+  if (!timestamp || !given) throw new CloudError(401, 'signature', 'The billing signature did not match.')
+  const expected = await hmacHex(secret, `${timestamp}.${body}`)
+  if (given.length !== expected.length) throw new CloudError(401, 'signature', 'The billing signature did not match.')
+  let diff = 0
+  for (let i = 0; i < given.length; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i)
+  if (diff !== 0) throw new CloudError(401, 'signature', 'The billing signature did not match.')
+  const event = JSON.parse(body) as { id?: string; type?: string; created?: number; data?: { object?: StripeObject } }
+  if (!event.id || !event.type || !event.data?.object) throw new CloudError(400, 'webhook', 'The billing notice is missing an id.')
+  const notice = noticeFromStripe(event.id, event.type, event.created ?? 0, event.data.object, prices)
+  return notice ? [notice] : []
+}
+
+interface StripeObject {
+  id?: string
+  object?: string
+  customer?: string | { id?: string }
+  subscription?: string | null
+  metadata?: Record<string, string>
+  client_reference_id?: string | null
+  current_period_end?: number
+  status?: string
+  items?: { data?: { price?: { id?: string; metadata?: Record<string, string> } }[] }
+}
+
+function noticeFromStripe(eventId: string, type: string, created: number, object: StripeObject, prices: Partial<Record<string, PlanId>>): BillingNotice | null {
+  const customer = typeof object.customer === 'string' ? object.customer : (object.customer?.id ?? null)
+  const workspaceId = object.metadata?.workspace_id ?? object.client_reference_id ?? ''
+  const plan = planOf(object, prices)
+  const periodEnd = object.current_period_end ? object.current_period_end * 1000 : null
+  const occurredAt = created * 1000
+  const mapped = mapType(type)
+  if (!mapped) return null
+  if (!workspaceId) throw new CloudError(400, 'webhook', 'The billing notice has no workspace. Set metadata workspace_id.')
+  return {
+    eventId,
+    occurredAt,
+    workspaceId,
+    customerId: customer,
+    subscriptionId: typeof object.subscription === 'string' ? object.subscription : (object.object === 'subscription' ? (object.id ?? null) : null),
+    type: mapped,
+    plan,
+    periodEnd,
+  }
+}
+
+function mapType(type: string): BillingType | null {
+  if (type === 'checkout.session.completed') return 'checkout.completed'
+  if (type === 'customer.subscription.updated') return 'plan.changed'
+  if (type === 'customer.subscription.deleted') return 'subscription.canceled'
+  if (type === 'invoice.payment_failed') return 'payment.failed'
+  if (type === 'invoice.paid') return 'payment.recovered'
+  return null
+}
+
+function planOf(object: StripeObject, prices: Partial<Record<string, PlanId>>): PlanId | null {
+  if (isPlan(object.metadata?.plan)) return object.metadata.plan
+  const priceId = object.items?.data?.[0]?.price?.id
+  if (priceId && prices[priceId]) return prices[priceId]
+  const fromPrice = object.items?.data?.[0]?.price?.metadata?.plan
+  return isPlan(fromPrice) ? fromPrice : null
+}

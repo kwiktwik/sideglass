@@ -287,6 +287,16 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .watch-done { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .watch-done span { flex: 1; }
 .watch-setup p, .watch-form p { margin: 0; }
+.watch-target { display: flex; gap: 12px; }
+.watch-target label { display: flex; align-items: center; gap: 4px; }
+.upgrade { margin: 0; padding: 6px 8px; background: var(--banner-bg); color: var(--banner-text); border-radius: 6px; }
+.upgrade .link { border: none; background: none; color: inherit; text-decoration: underline; padding: 0; }
+.account { display: flex; flex-direction: column; gap: 8px; }
+.usage { display: grid; grid-template-columns: 140px 1fr; gap: 8px; align-items: center; }
+.usage-track { height: 8px; background: var(--hover); border-radius: 4px; }
+.usage-fill { height: 8px; background: var(--accent); border-radius: 4px; }
+.compare { margin: 0 8px 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+.compare ul { margin: 4px 0 0; padding-left: 16px; }
 .detail-actions button.on { border-color: var(--accent); color: var(--accent); }
 
 /* Network exit (Settings) and its top-bar badge */

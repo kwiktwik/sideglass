@@ -98,6 +98,14 @@ export class History {
     return this.select('session_id = ?', [sessionId]).map(summarize)
   }
 
+  /** Every call in one saved session, oldest first, for an offline compare. Capped so a huge session stays readable. */
+  sessionExchanges(sessionId: string): Exchange[] {
+    const db = this.db
+    if (!db) return []
+    const rows = db.prepare('SELECT json FROM exchanges WHERE session_id = ? ORDER BY started_at ASC LIMIT 5000').all(sessionId) as { json: string }[]
+    return rows.map((row) => fromStored(row.json))
+  }
+
   search(query: string, filter: HistoryFilter = {}): ExchangeSummary[] {
     const needle = like(query)
     let where = `(? = '' OR host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR IFNULL(app, '') LIKE ? ESCAPE '\\')`

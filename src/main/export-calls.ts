@@ -1,9 +1,10 @@
 import { curlStdin, isHeaderName, joinHeader, oneLine, REPLAY_SKIP, toCurl } from './curl'
 import { toHar } from './har'
+import { toOpenApi } from './openapi'
 import type { Exchange } from './proxy'
 
 /** Formats a person can open in another tool without converting the file first. */
-export const SAVE_FORMATS = ['har', 'postman', 'curl', 'http'] as const
+export const SAVE_FORMATS = ['har', 'postman', 'curl', 'http', 'openapi'] as const
 export type SaveFormat = (typeof SAVE_FORMATS)[number]
 /** `one` is a single file. `each` is a folder with one file per request. */
 export type SaveLayout = 'one' | 'each'
@@ -15,15 +16,20 @@ export interface SaveRequest {
 }
 
 export function isSaveFormat(value: unknown): value is SaveFormat {
-  return value === 'har' || value === 'postman' || value === 'curl' || value === 'http'
+  return typeof value === 'string' && (SAVE_FORMATS as readonly string[]).includes(value)
 }
 
 export function saveExtension(format: SaveFormat): string {
-  return { har: 'har', postman: 'json', curl: 'sh', http: 'http' }[format]
+  return { har: 'har', postman: 'json', curl: 'sh', http: 'http', openapi: 'json' }[format]
+}
+
+export function saveDefaultName(format: SaveFormat, count: number): string {
+  if (format === 'openapi') return `sideglass-${count}.openapi.json`
+  return `sideglass-${count}.${saveExtension(format)}`
 }
 
 export function saveFilterName(format: SaveFormat): string {
-  return { har: 'HAR', postman: 'Postman collection', curl: 'cURL script', http: 'HTTP file' }[format]
+  return { har: 'HAR', postman: 'Postman collection', curl: 'cURL script', http: 'HTTP file', openapi: 'OpenAPI 3.1' }[format]
 }
 
 /** Checks the arguments from the window before any file dialog opens. */
@@ -51,6 +57,8 @@ export function renderCalls(exchanges: Exchange[], format: SaveFormat): string {
       return toCurlScript(exchanges)
     case 'http':
       return toHttpFile(exchanges)
+    case 'openapi':
+      return `${JSON.stringify(toOpenApi(exchanges), null, 2)}\n`
   }
 }
 

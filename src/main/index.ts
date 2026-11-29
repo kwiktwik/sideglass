@@ -191,6 +191,7 @@ const desktopHost: Host = {
     notification.show()
   },
   openDashboard,
+  openExternal: (url) => void shell.openExternal(url),
   tokenCipher,
   analytics,
 }

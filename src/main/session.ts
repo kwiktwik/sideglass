@@ -7,6 +7,7 @@ import { installSystemCa, loadOrCreateCa, type CaFiles } from './certificate'
 import { CAPTURE_PIN, LockKeeper } from './lock'
 import { capturePhoneFor, ensureAvd, IMAGE_ABI, ramdiskOf, sdkVersion, startEmulator, stopEmulator, type RunningEmulator } from './emulator'
 import { fromHar } from './har'
+import { compareSessionCalls } from './compare-sessions'
 import { History, type HistoryFilter } from './history'
 import { sendReplay, type ReplayEdit } from './replay'
 import { ProtoSchema } from './schema'
@@ -801,6 +802,21 @@ export class Session extends EventEmitter {
 
   loadSession(id: string): ExchangeSummary[] {
     return this.history?.load(id) ?? []
+  }
+
+  /** Added, removed, and changed calls between two saved sessions. Reads only the local history file. */
+  compareSessions(a: string, b: string) {
+    const left = this.history?.sessionExchanges(a) ?? []
+    const right = this.history?.sessionExchanges(b) ?? []
+    if (!left.length && !right.length) throw new Error('Those saved sessions have no requests.')
+    return compareSessionCalls(left, right)
+  }
+
+  /** The installed app's APK set, for an analysis the user asked to upload. */
+  copyInstalledApks(pkg: string): Promise<string[]> {
+    if (!isPackageName(pkg)) throw new Error(`Invalid package name: ${pkg}`)
+    if (!this.device) throw new Error('The phone is not connected.')
+    return pullApp(this.device, pkg, join(this.dataDir, 'analyse'))
   }
 
   openHarText(text: string): ExchangeSummary[] {
