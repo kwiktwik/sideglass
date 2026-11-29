@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
 import { NetworkExitSettings } from './NetworkExit'
 import { UpdateSettings } from './Update'
+import { AnalyticsSettings } from './Analytics'
 
 /**
  * Whether this computer can run the virtual phone. null while asking. Only offered once the
@@ -155,6 +156,7 @@ export function SettingsDialog({
           />
           <h3>Updates</h3>
           <UpdateSettings />
+          <AnalyticsSettings />
         </div>
       </div>
     </div>
