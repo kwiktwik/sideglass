@@ -3,6 +3,7 @@ import { copyFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { CloneOptions, CodeSearchOptions, ExchangeSummary, KeyEvent, Settings, Upstream } from '../shared'
 import type { ReplayEdit } from './replay'
+import type { CaptureActivity } from './update-policy'
 import type { ProxyRule } from './rules'
 import { fileNames, parseSaveRequest, renderCalls, saveExtension, saveFilterName, unusedName } from './export-calls'
 import { toHar } from './har'
@@ -155,6 +156,18 @@ export class Controller {
     const handler = Object.hasOwn(this.handlers, channel) ? this.handlers[channel] : undefined
     if (!handler) throw new Error(`Unknown call: ${channel}`)
     return handler(...args)
+  }
+
+  /** What the phone is busy with, so an update restart never cuts a capture short (update-policy.ts). */
+  activity(): CaptureActivity {
+    const session = this.session
+    return {
+      starting: this.starting,
+      sessionRunning: session !== null,
+      recording: session?.recordingState()?.recording ?? false,
+      installingApp: session?.installingFromPlay ?? null,
+      capturedRequests: session?.proxy.exchanges.size ?? 0,
+    }
   }
 
   requireSession(): Session {

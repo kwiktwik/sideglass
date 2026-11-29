@@ -437,6 +437,11 @@ export class Session extends EventEmitter {
   private playCancelled = false
   private playRunning: string | null = null
 
+  /** Package being fetched from the Play Store right now, if any. */
+  get installingFromPlay(): string | null {
+    return this.playRunning
+  }
+
   private get downloads(): string {
     return join(this.dataDir, 'apks')
   }

@@ -14,9 +14,11 @@ import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
+import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 
 export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
+export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
 export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
@@ -187,6 +189,20 @@ export interface Api {
   startRecording(): Promise<RecordingState>
   /** Stop, then ask where to save the video. Null when the save dialog is cancelled (the video is dropped). */
   stopRecording(): Promise<{ path: string } | null>
+  /** Auto-update: the running version and whether a newer one is found, downloading or ready. */
+  updateState(): Promise<UpdateState>
+  /** Look for a new version now. */
+  checkForUpdates(): Promise<UpdateState>
+  /**
+   * Restart into the downloaded update. Refused while a capture would be cut short: `force`
+   * confirms stopping a running capture, `whenFree` restarts by itself once a recording, setup
+   * or install is over.
+   */
+  installUpdate(options?: InstallOptions): Promise<InstallResult>
+  /** Drop a pending `whenFree` restart. */
+  cancelUpdateInstall(): Promise<void>
+  /** Open the new version's release page in the browser. */
+  openReleaseNotes(): Promise<void>
   on(channel: 'progress', cb: (p: Progress) => void): () => void
   on(channel: 'setup-log', cb: (line: string) => void): () => void
   on(channel: 'exchanges', cb: (batch: ExchangeSummary[]) => void): () => void
@@ -203,6 +219,7 @@ export interface Api {
   on(channel: 'hooks-state', cb: (snapshot: HooksSnapshot) => void): () => void
   on(channel: 'app-refusal', cb: (refusal: Refusal) => void): () => void
   on(channel: 'code-progress', cb: (progress: CodeProgress) => void): () => void
+  on(channel: 'update-state', cb: (state: UpdateState) => void): () => void
 }
 
 declare global {
