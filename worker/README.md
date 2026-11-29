@@ -4,12 +4,16 @@ The backend behind Sideglass Cloud: accounts, billing, tracked apps, and hosted 
 desktop app does not need it: with no account and no network it behaves as before.
 
 It is a [Hono](https://hono.dev) app on Cloudflare Workers (`sideglass-worker`, account hello.kwiktwik),
-with its records in D1 through Drizzle. It is its own pnpm package, so Hono, Drizzle and wrangler stay
-out of the desktop app. The rest of KWIK-1102 (Durable Object alarms per watch, Queues, R2) is KWIK-1104.
+with its records in D1 through Drizzle. Each watch runs on its own Durable Object alarm, the other
+scheduled jobs on Cron Triggers, account deletion through a Queue, and exports go to R2. It is its own
+pnpm package, so Hono, Drizzle and wrangler stay out of the desktop app.
 
 | Path | What |
 |---|---|
-| `src/index.ts` | Worker entry: `fetch` (the Hono app) and `scheduled` (the cron tick) |
+| `src/index.ts` | Worker entry: `fetch` (the Hono app), `scheduled` (Cron Triggers), `queue` (deletion consumer), and the `WatchAlarm` Durable Object |
+| `src/scheduler.ts` | Watch alarms: the store wrapper that sets or clears an alarm on every watch write, and the Durable Object logic |
+| `src/tick.ts` | The cron schedules and which jobs each runs |
+| `src/net.ts` | The public-address check: DNS-over-HTTPS, refused ranges, redirects checked hop by hop |
 | `src/app.ts` | Routes, cookies, Zod body checks |
 | `src/service.ts` | Everything the routes do |
 | `src/store.ts` | The `Store` interface and its D1 implementation. Tenant queries always filter on the workspace id |
@@ -27,8 +31,9 @@ pnpm worker                                     # wrangler dev on http://localho
 ```
 
 `wrangler dev` keeps a local D1 under `worker/.wrangler`. Point the desktop at it with
-`SIDEGLASS_CLOUD_URL=http://localhost:8787`. `curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"` runs the
-cron once when started with `wrangler dev --test-scheduled`.
+`SIDEGLASS_CLOUD_URL=http://localhost:8787`. With `wrangler dev --test-scheduled`,
+`curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"` runs the minute cron once (`0+*+*+*+*` the hourly one,
+`0+9+*+*+1` the digest). `wrangler dev` runs Durable Object alarms, the Queue and R2 locally too.
 
 Tests: `pnpm test` at the root (or `pnpm --dir worker test`) runs `src/worker.test.ts` against an in-memory
 D1 made from the same migrations.
@@ -38,7 +43,13 @@ D1 made from the same migrations.
 | Binding | What |
 |---|---|
 | `DB` | D1 `sideglass-worker-db` (`a5751a7a-d81e-47e6-8e4f-5a95941f9e40`), every record |
-| Cron `* * * * *` | `scheduled()`: billing grace, deletion, listings, due watches, held alerts, the Monday digest. A suspension stops work within a minute |
+| `WATCH_ALARM` | Durable Object class `WatchAlarm` (SQLite-backed, migration `v1`), one per watch, keyed `workspaceId:watchId`. Its alarm runs the watch at `nextRunAt`, so intervals below a minute work (the fastest is 10 s). Runs and changes still go to D1 (`watch_runs`, `change_events`). Creating, resuming or rescheduling a watch sets the alarm; pausing (auth failures, the block list, a plan downgrade or capacity choice), suspending, deleting it or the account clears it. Per-host caps hold across objects because they are in D1: the per-minute ceiling (a slot is taken in one statement, so simultaneous alarms cannot all pass it), backoff on 429 and 5xx, and the pause after three 401 or 403 answers |
+| `DELETION_QUEUE` | Queue `sideglass-worker-deletion`. The hourly cron sends `{ userId }` for each account past its deletion date; `queue()` in the same Worker deletes the workspaces, the R2 exports and the watch alarms, emails the confirmation, and only then removes the user row. A failed email fails the message, so the queue retries it (5 times) and the retry can still reach the address; a cancelled deletion is skipped |
+| `BUCKET` | R2 `sideglass-worker`. `GET /v1/account/export` writes `exports/<workspaceId>/<id>.json` and returns `{ url, expiresAt }`, a link signed with the master key (HMAC) that works for 15 minutes; the dashboard's export link redirects to it. The hourly cron removes export files after a day |
+| Cron leases | Each schedule takes a D1 lease (`cron:<schedule>`) for its run, so a schedule Cloudflare delivers twice runs once. The three schedules still run side by side. The manual route keeps its own `tick` lease |
+| Cron `* * * * *` | Listing checks, held alerts after quiet hours, the per-host call window, and setting again any watch alarm more than 5 minutes late |
+| Cron `0 * * * *` | Billing grace and cancellation expiry (which pauses watches over the plan), deletion due dates onto the queue, run history, old exports |
+| Cron `0 9 * * 1` | The weekly digest |
 
 ## Schema changes
 
@@ -71,13 +82,13 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 | `SIDEGLASS_CLOUD_ORIGIN` | Public origin in emails and links. When it is `https://`, the session cookie is `Secure` (so is a request with `x-forwarded-proto: https`) |
 | `RESEND_API_KEY`, `SIDEGLASS_CLOUD_MAIL_FROM` | Sends sign-in links, alert emails, the digest, and deletion notices through Resend. Without both, email sign-in and email alerts are refused (503) instead of dropped |
 | `SIDEGLASS_CLOUD_ADMIN_TOKEN` | Admin lookup and suspend |
-| `SIDEGLASS_CLOUD_CRON_SECRET` | `POST /v1/cron/tick` to run the tick by hand. The Cron Trigger runs it every minute anyway |
+| `SIDEGLASS_CLOUD_CRON_SECRET` | `POST /v1/cron/tick` runs every scheduled job at once by hand. Watches stay on their alarms (late ones are set again) |
 | `BILLING_WEBHOOK_SECRET` | HMAC billing notices (`x-sideglass-signature`) |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM` | Stripe Checkout and the customer portal over `fetch`; the webhook signature is checked with Web Crypto HMAC. Plan change, cancel, invoices, and the payment method are the provider's hosted pages. Test keys only until Rajat says otherwise |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Optional. Email magic link works without them once mail is set up |
 | `SIDEGLASS_BILLING` | `on` enforces Free, Pro, and Team limits. Unset or `off` includes every feature. The same switch is `ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts` |
 
-Watches and alert webhooks only call public addresses. The host is resolved (DNS-over-HTTPS) when the watch or webhook is saved and again right before every call; loopback, private, link-local, CGNAT, unique-local, and metadata addresses are refused. Redirects are never followed.
+Watches and alert webhooks only call public addresses. A Worker cannot see the address its socket connects to, so the host is resolved over DNS-over-HTTPS (`cloudflare-dns.com`, A and AAAA) when the watch or webhook is saved and again right before every call, and refused when any answer is loopback, private, link-local, CGNAT, unique-local, multicast, documentation or the metadata address (IPv4 inside IPv6 included). Every request goes out with `redirect: 'manual'`. A watch follows up to five redirects, and each hop gets the same rules as the saved host before it is sent: the address check, the block list, that host's backoff and its per-minute cap. A hop to another origin, or from https to http, goes without the body and without credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, `X-Api-Key`, `X-Auth-Token`, `Api-Key`). An alert webhook never follows a redirect.
 
 Sign-up stores the accepted terms, privacy policy, and acceptable-use version (`/legal/terms`, `/legal/privacy`, `/legal/acceptable-use`). Sign-up is refused without the current versions. When a version is bumped in `src/legal.ts`, existing accounts keep working; the dashboard (or `POST /v1/account/legal` from a browser session) records the new acceptance and keeps the earlier one in `legalHistory`, which the export includes. The texts are drafts until legal review (`LEGAL_REVIEWED`). A new account gets a personal workspace.
 

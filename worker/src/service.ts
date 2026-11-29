@@ -1,12 +1,12 @@
 import { packageFromPlayLink } from '../../src/main/store/package-name'
-import { foldBilling, type BillingProvider, type BillingView } from './billing'
+import { foldBilling, hmacHex, type BillingProvider, type BillingView } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
-import { assertPublicHost, dnsResolve, publicFetch, type Resolver } from './net'
+import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
   AlertChannel,
   AlertRule,
@@ -25,7 +25,9 @@ import type {
 import type { OAuthProvider } from './oauth'
 import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
+import { alarmFor, scheduledStore, type WatchScheduler } from './scheduler'
 import type { Store } from './store'
+import { CRONS } from './tick'
 
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 30 * 86_400
@@ -38,9 +40,15 @@ const WEB_LINK_MS = 2 * 60_000
 const DELETION_MS = 30 * 86_400_000
 /** Longest a tick may hold the lease before another run may start. A Worker cron run has at most 15 minutes. */
 const TICK_LEASE_MS = 15 * 60_000
+/** A signed export link works this long. */
+const EXPORT_LINK_MS = 15 * 60_000
+/** Export files are removed from R2 after this. */
+const EXPORT_KEEP_MS = 86_400_000
+/** An alarm this late is set again by the minute cron, in case setting it failed. */
+const ALARM_SLACK_MS = 5 * 60_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const SENSITIVE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key)$/i
+const SENSITIVE = CREDENTIAL_HEADERS
 
 export interface Clock {
   now(): number
@@ -96,7 +104,7 @@ export interface CloudDeps {
   origin?: string
   /** Play listings. A fixed public host, so plain fetch. */
   fetch?: typeof fetch
-  /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch when that is given (tests), else publicFetch. */
+  /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch. Always wrapped so every hop is checked against resolve. */
   outboundFetch?: typeof fetch
   /** Resolves a watch or webhook host when it is saved, to refuse private addresses early. */
   resolve?: Resolver
@@ -104,7 +112,27 @@ export interface CloudDeps {
   hostRpm?: number
   /** When false, every workspace gets every paid feature. Defaults to the billing flag. */
   enforcePlans?: boolean
+  /** Durable Object alarms for watches. Without one (tests, the cron route) tick runs due watches itself. */
+  scheduler?: WatchScheduler
+  /** Account deletions due: the hourly cron enqueues them and the consumer calls purgeUser. Without one, the cron purges inline. */
+  deletionQueue?: DeletionQueue
+  /** R2: account exports. Without one, an export is returned in the response. */
+  bucket?: ExportBucket
 }
+
+export interface DeletionQueue {
+  send(message: { userId: string }): Promise<void>
+}
+
+/** The slice of an R2 bucket binding the service uses. */
+export interface ExportBucket {
+  put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>
+  get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null>
+  delete(keys: string | string[]): Promise<void>
+  list(options: { prefix: string; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>
+}
+
+type Job = 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest'
 
 export class CloudService {
   readonly store: Store
@@ -117,7 +145,7 @@ export class CloudService {
   readonly cronSecret: string
   readonly origin: string
   fetch: typeof fetch
-  outboundFetch: typeof fetch
+  outboundFetch: PublicFetch
   resolve: Resolver
   digest: DigestWriter | null
   private ticking: Promise<void> | null = null
@@ -125,10 +153,16 @@ export class CloudService {
   private planCache: PlanRecord[] | null = null
   hostRpm: number
   readonly enforcePlans: boolean
+  readonly scheduler: WatchScheduler | null
+  readonly deletionQueue: DeletionQueue | null
+  readonly bucket: ExportBucket | null
 
   constructor(deps: CloudDeps) {
     if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
-    this.store = deps.store
+    this.scheduler = deps.scheduler ?? null
+    this.store = deps.scheduler ? scheduledStore(deps.store, deps.scheduler) : deps.store
+    this.deletionQueue = deps.deletionQueue ?? null
+    this.bucket = deps.bucket ?? null
     this.mailer = deps.mailer ?? null
     this.oauth = deps.oauth ?? {}
     this.billing = deps.billing ?? null
@@ -138,8 +172,8 @@ export class CloudService {
     this.cronSecret = deps.cronSecret ?? ''
     this.origin = (deps.origin ?? 'http://localhost:8787').replace(/\/+$/, '')
     this.fetch = deps.fetch ?? ((input, init) => fetch(input, init))
-    this.outboundFetch = deps.outboundFetch ?? deps.fetch ?? publicFetch
     this.resolve = deps.resolve ?? dnsResolve
+    this.outboundFetch = makePublicFetch(deps.outboundFetch ?? deps.fetch ?? ((input, init) => fetch(input, init)), (host) => this.resolve(host))
     this.digest = deps.digest ?? null
     this.hostRpm = deps.hostRpm ?? 30
     this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits(typeof process === 'undefined' ? {} : process.env)
@@ -577,22 +611,54 @@ export class CloudService {
     return { cancelled: true }
   }
 
+  /** Accounts past their deletion date: onto the queue when there is one, else purged here. */
   async purge(now = this.now()): Promise<number> {
     const due = await this.store.users.dueForDeletion(now)
     for (const user of due) {
-      const workspaces = await this.store.workspaces.byOwner(user.id)
-      await this.mailer
-        ?.send({
-          to: user.email,
-          subject: 'Your Sideglass account has been deleted',
-          text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
-        })
-        .catch((error: Error) => console.error(`deletion mail failed: ${error.message}`))
-      for (const workspace of workspaces) await this.store.eraseWorkspace(workspace.id)
-      await this.store.users.remove(user.id)
-      await this.store.sessions.removeForUser(user.id)
+      if (this.deletionQueue) await this.deletionQueue.send({ userId: user.id })
+      else {
+        // Without a queue, a failed email leaves the user for the next hourly run to finish.
+        await this.purgeUser(user.id, now).catch((error: Error) => console.error(`deletion of ${user.id} failed: ${error.message}`))
+      }
     }
     return due.length
+  }
+
+  /**
+   * The deletion queue consumer: hard-deletes the account's workspaces, its R2 objects and its
+   * watch alarms, sends the confirmation, and only then removes the user row. A failed email
+   * throws, so the queue retries: the retry finds the user (with nothing left to erase) and
+   * sends again. A cancelled deletion, or one already finished, is skipped.
+   */
+  async purgeUser(userId: string, now = this.now()): Promise<boolean> {
+    const user = await this.store.users.byId(userId)
+    if (!user?.deletion || user.deletion.dueAt > now) return false
+    for (const workspace of await this.store.workspaces.byOwner(user.id)) {
+      await this.deleteObjects(`exports/${workspace.id}/`)
+      await this.store.eraseWorkspace(workspace.id)
+    }
+    await this.store.sessions.removeForUser(user.id)
+    await this.mailer?.send({
+      to: user.email,
+      subject: 'Your Sideglass account has been deleted',
+      text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
+    })
+    await this.store.users.remove(user.id)
+    return true
+  }
+
+  private async deleteObjects(prefix: string, olderThan?: number): Promise<number> {
+    if (!this.bucket) return 0
+    let cursor: string | undefined
+    let deleted = 0
+    do {
+      const page = await this.bucket.list({ prefix, cursor })
+      const keys = page.objects.filter((object) => olderThan === undefined || object.uploaded.getTime() < olderThan).map((object) => object.key)
+      if (keys.length) await this.bucket.delete(keys)
+      deleted += keys.length
+      cursor = page.truncated ? page.cursor : undefined
+    } while (cursor)
+    return deleted
   }
 
   async exportAccount(principal: Principal): Promise<Record<string, unknown>> {
@@ -615,6 +681,38 @@ export class CloudService {
       runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
       analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
     }
+  }
+
+  /**
+   * With R2 bound: writes the export to the bucket and returns a link that works for 15
+   * minutes. Without it, null, and the route returns the export itself.
+   */
+  async exportLink(principal: Principal): Promise<{ url: string; expiresAt: number } | null> {
+    if (!this.bucket) return null
+    const data = await this.exportAccount(principal)
+    const key = `exports/${principal.workspace.id}/${randomId('exp')}.json`
+    await this.bucket.put(key, JSON.stringify(data, null, 2), { httpMetadata: { contentType: 'application/json' } })
+    const expiresAt = this.now() + EXPORT_LINK_MS
+    const signature = await this.exportSignature(key, expiresAt)
+    return { url: `${this.origin}/v1/exports/${key.slice('exports/'.length)}?expires=${expiresAt}&sig=${signature}`, expiresAt }
+  }
+
+  /** The signed link: the file while the link is valid. The signature is the only credential. */
+  async readExport(path: string, expires: string, signature: string): Promise<Response> {
+    const key = `exports/${path}`
+    const expiresAt = Number(expires)
+    if (!this.bucket || !/^[\w-]+\/[\w-]+\.json$/.test(path) || !Number.isFinite(expiresAt)) throw new CloudError(404, 'export', 'This export link does not exist.')
+    if (!safeEqual(signature, await this.exportSignature(key, expiresAt))) throw new CloudError(403, 'export', 'This export link is not valid.')
+    if (expiresAt < this.now()) throw new CloudError(410, 'export', 'This export link has expired. Export again from the dashboard.')
+    const object = await this.bucket.get(key)
+    if (!object) throw new CloudError(410, 'export', 'This export has been removed. Export again from the dashboard.')
+    return new Response(object.body, {
+      headers: { 'content-type': 'application/json', 'content-disposition': 'attachment; filename="sideglass-export.json"', 'cache-control': 'private, no-store' },
+    })
+  }
+
+  private exportSignature(key: string, expiresAt: number): Promise<string> {
+    return hmacHex(this.masterKey, `export\n${key}\n${expiresAt}`)
   }
 
   // --- admin ---
@@ -642,6 +740,7 @@ export class CloudService {
     workspace.suspendReason = why
     workspace.phonesStoppedAt = this.now()
     await this.store.workspaces.put(workspace)
+    await this.syncAlarms(workspace)
     return { suspended: true }
   }
 
@@ -653,6 +752,7 @@ export class CloudService {
     workspace.phonesStoppedAt = null
     await this.store.workspaces.put(workspace)
     await this.reconcile(workspace)
+    await this.syncAlarms(workspace)
     return { suspended: false }
   }
 
@@ -943,44 +1043,94 @@ export class CloudService {
       .map((change) => ({ id: change.id, subject: change.subject, subjectId: change.subjectId, at: change.at, type: change.type, summary: change.summary }))
   }
 
+  /** Due watches in one pass: the cron route and tests. The Worker runs each watch on its own alarm. */
   async runDue(now = this.now(), limit = 20): Promise<number> {
     const due = await this.store.watches.due(now, limit)
     let ran = 0
     await this.store.hosts.pruneHits(now - 60_000 + 1)
     for (const watch of due) {
       const workspace = await this.store.workspaces.byId(watch.workspaceId)
-      if (!workspace) continue
-      if (workspace.suspendedAt) continue
-      if (await this.blocked(watch.host)) {
-        watch.paused = true
-        watch.pauseReason = 'host'
-        watch.pauseDetail = `${watch.host} is on the Sideglass block list. This watch cannot run. Remove it, or ask for the host to be allowed.`
-        await this.store.watches.put(watch)
-        continue
-      }
-      const backoff = await this.store.hosts.backoff(watch.host)
-      if (backoff && backoff.until > now) {
-        watch.nextRunAt = backoff.until
-        await this.store.watches.put(watch)
-        continue
-      }
-      const recent = await this.store.hosts.hits(watch.host, now - 60_000 + 1)
-      if (recent >= this.hostRpm) {
-        watch.nextRunAt = now + 60_000
-        await this.store.watches.put(watch)
-        continue
-      }
-      await this.store.hosts.hit(watch.host, now)
-      try {
-        await this.runOne(workspace, watch, now)
-      } catch (error) {
-        await this.finishRun(watch, now, null, 0, (error as Error).message, null)
-        watch.nextRunAt = now + watch.everySeconds * 1000
-      }
-      await this.store.watches.put(watch)
-      ran++
+      if (!workspace || workspace.suspendedAt) continue
+      if (await this.runWatch(workspace, watch, now)) ran++
     }
     return ran
+  }
+
+  /**
+   * A watch's Durable Object alarm fired. Runs the watch when it is due and returns when the
+   * alarm should fire next, or null when it should not (removed, paused, suspended).
+   */
+  async runWatchAlarm(workspaceId: string, watchId: string, now = this.now()): Promise<number | null> {
+    const watch = await this.store.watches.get(workspaceId, watchId)
+    if (!watch || watch.paused) return null
+    const workspace = await this.store.workspaces.byId(workspaceId)
+    if (!workspace || workspace.suspendedAt) return null
+    if (watch.nextRunAt <= now) await this.runWatch(workspace, watch, now)
+    return alarmFor(watch)
+  }
+
+  /** Block list, host backoff and the per-host rpm cap, then one run. False when it did not call the host. */
+  private async runWatch(workspace: Workspace, watch: Watch, now: number): Promise<boolean> {
+    if (await this.blocked(watch.host)) {
+      watch.paused = true
+      watch.pauseReason = 'host'
+      watch.pauseDetail = `${watch.host} is on the Sideglass block list. This watch cannot run. Remove it, or ask for the host to be allowed.`
+      await this.store.watches.put(watch)
+      return false
+    }
+    const backoff = await this.store.hosts.backoff(watch.host)
+    if (backoff && backoff.until > now) {
+      watch.nextRunAt = backoff.until
+      await this.store.watches.put(watch)
+      return false
+    }
+    if (!(await this.store.hosts.take(watch.host, now, now - 60_000 + 1, this.hostRpm))) {
+      watch.nextRunAt = now + 60_000
+      await this.store.watches.put(watch)
+      return false
+    }
+    try {
+      await this.runOne(workspace, watch, now)
+    } catch (error) {
+      await this.finishRun(watch, now, null, 0, (error as Error).message, null)
+      watch.nextRunAt = now + watch.everySeconds * 1000
+    }
+    await this.store.watches.put(watch)
+    return true
+  }
+
+  /**
+   * A watch's redirect leaves its saved host. The new host gets the same rules before it is
+   * called: the block list, its backoff, and its per-minute cap (a slot is taken for it).
+   */
+  private hopGuard(watch: Watch, now: number, last: { host: string }): HopGuard {
+    return async (url) => {
+      const host = url.hostname.toLowerCase()
+      last.host = host
+      if (await this.blocked(host)) throw new TypeError(`${watch.host} redirected to ${host}, which is on the Sideglass block list. The redirect was not followed.`)
+      const backoff = await this.store.hosts.backoff(host)
+      if (backoff && backoff.until > now) throw new TypeError(`${watch.host} redirected to ${host}, which is backing off after errors. The redirect was not followed.`)
+      if (!(await this.store.hosts.take(host, now, now - 60_000 + 1, this.hostRpm))) {
+        throw new TypeError(`${watch.host} redirected to ${host}, which is at its per-minute call limit. The redirect was not followed.`)
+      }
+    }
+  }
+
+  /** Sets or clears every alarm in the workspace, after a suspension changes. */
+  private async syncAlarms(workspace: Workspace): Promise<void> {
+    if (!this.scheduler) return
+    for (const watch of await this.store.watches.list(workspace.id)) await this.scheduler.set(workspace.id, watch.id, alarmFor(watch, Boolean(workspace.suspendedAt)))
+  }
+
+  /** Watches well past their run time: their alarm was lost (a failed set), so set it again. */
+  private async resyncLateAlarms(now: number): Promise<number> {
+    if (!this.scheduler) return 0
+    const late = await this.store.watches.due(now - ALARM_SLACK_MS, 100)
+    for (const watch of late) {
+      const workspace = await this.store.workspaces.byId(watch.workspaceId)
+      await this.scheduler.set(watch.workspaceId, watch.id, alarmFor(watch, !workspace || Boolean(workspace.suspendedAt)))
+    }
+    return late.length
   }
 
   // --- alerts ---
@@ -1131,15 +1281,16 @@ export class CloudService {
     return { title: share.title, createdAt: share.createdAt, calls: share.calls }
   }
 
-  /** Billing fold, grace expiry, deletion, listings, watches, held alerts, digest. */
+  /** Every scheduled job at once: the cron route and tests. Watches only when there is no scheduler. */
   async tick(now = this.now()): Promise<{ skipped: boolean }> {
     // The cron and the cron route can both call tick. A tick that is still running is not doubled.
     if (this.ticking) return { skipped: true }
-    // Every cron delivery and the cron route build their own service, so the single flight is a D1 lease.
-    // It expires after TICK_LEASE_MS, so a run that died does not block the next one.
+    // The manual cron route builds a service per request, so the single flight is a D1 lease (the
+    // Cron Triggers take their own, per schedule, in cron()). It expires after TICK_LEASE_MS, so a
+    // run that died does not block the next one.
     const started = Date.now()
     if (!(await this.store.locks.claim('tick', started, started + TICK_LEASE_MS))) return { skipped: true }
-    this.ticking = this.runTick(now)
+    this.ticking = this.runJobs(['billing', 'purge', 'listings', 'watches', 'hosts', 'held alerts', 'runs', 'exports', 'digest'], now)
     try {
       await this.ticking
     } finally {
@@ -1149,22 +1300,53 @@ export class CloudService {
     return { skipped: false }
   }
 
-  private async runTick(now: number): Promise<void> {
-    const steps: [string, () => unknown][] = [
-      ['billing', async () => { for (const workspace of await this.store.workspaces.all()) await this.reconcile(workspace) }],
-      ['purge', () => this.purge(now)],
-      ['listings', () => this.fetchDueListings(now)],
-      ['watches', () => this.runDue(now)],
-      ['held alerts', () => this.flushHeld(now)],
-      ['runs', () => this.pruneRuns(now)],
-      ['digest', () => (new Date(now).getUTCDay() === 1 ? this.sendDigests(now) : undefined)],
-    ]
-    // Each step runs even when an earlier one failed.
-    for (const [name, step] of steps) {
+  /**
+   * One Cron Trigger (see CRONS in tick.ts). Watches run on their own alarms, not here.
+   * Cloudflare can deliver the same schedule twice, and listings and the digest check then
+   * write, so each schedule holds its own D1 lease: a second delivery is skipped. Different
+   * schedules (minute, hourly, weekly) still run side by side.
+   */
+  async cron(schedule: string, now = this.now()): Promise<{ skipped: boolean }> {
+    const jobs: Job[] | undefined = {
+      [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms'] as Job[],
+      [CRONS.hourly]: ['billing', 'purge', 'runs', 'exports'] as Job[],
+      [CRONS.weekly]: ['digest'] as Job[],
+    }[schedule]
+    if (!jobs) {
+      console.error(`no jobs for cron ${schedule}`)
+      return { skipped: true }
+    }
+    const lock = `cron:${schedule}`
+    const started = Date.now()
+    if (!(await this.store.locks.claim(lock, started, started + TICK_LEASE_MS))) return { skipped: true }
+    try {
+      await this.runJobs(jobs, now)
+    } finally {
+      await this.store.locks.release(lock, started + TICK_LEASE_MS)
+    }
+    return { skipped: false }
+  }
+
+  private async runJobs(names: Job[], now: number): Promise<void> {
+    const jobs: Record<Job, () => unknown> = {
+      // Expires grace and cancellations, which pauses watches over the plan and clears their alarms.
+      billing: async () => { for (const workspace of await this.store.workspaces.all()) await this.reconcile(workspace) },
+      purge: () => this.purge(now),
+      listings: () => this.fetchDueListings(now),
+      watches: () => (this.scheduler ? this.resyncLateAlarms(now) : this.runDue(now)),
+      alarms: () => this.resyncLateAlarms(now),
+      hosts: () => this.store.hosts.pruneHits(now - 60_000 + 1),
+      'held alerts': () => this.flushHeld(now),
+      runs: () => this.pruneRuns(now),
+      exports: () => this.deleteObjects('exports/', now - EXPORT_KEEP_MS),
+      digest: () => (new Date(now).getUTCDay() === 1 ? this.sendDigests(now) : undefined),
+    }
+    // Each job runs even when an earlier one failed.
+    for (const name of names) {
       try {
-        await step()
+        await jobs[name]()
       } catch (error) {
-        console.error(`tick ${name} failed: ${(error as Error).message}`)
+        console.error(`${name} failed: ${(error as Error).message}`)
       }
     }
   }
@@ -1377,8 +1559,10 @@ export class CloudService {
     }
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
+    // The host that sent the final response; hopGuard moves it along each redirect.
+    const answered = { host: watch.host }
     try {
-      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'manual' })
+      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
@@ -1388,8 +1572,9 @@ export class CloudService {
     const bytes = text.length
     if (response.status === 429 || response.status >= 500) {
       const until = now + Math.min(3600_000, 60_000 * 2)
-      const current = await this.store.hosts.backoff(watch.host)
-      await this.store.hosts.putBackoff({ host: watch.host, until: current ? Math.max(current.until, until) : until })
+      // Back off the host that answered, which after a redirect is not the saved one.
+      const current = await this.store.hosts.backoff(answered.host)
+      await this.store.hosts.putBackoff({ host: answered.host, until: current ? Math.max(current.until, until) : until })
       watch.nextRunAt = until
       await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null)
       return

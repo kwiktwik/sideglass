@@ -20,7 +20,17 @@
       "migrations_dir": "migrations"
     }
   ],
-  // The scheduled jobs (billing, deletion, listings, watches, held alerts, digest) every minute.
-  // KWIK-1104 moves watches to Durable Object alarms and splits the rest into their own crons.
-  "triggers": { "crons": ["* * * * *"] }
+  // Account exports, under exports/<workspaceId>/. Removed after a day by the hourly cron.
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "sideglass-worker" }],
+  // Account deletion: the hourly cron enqueues accounts past their date; queue() in src/index.ts deletes them.
+  "queues": {
+    "producers": [{ "binding": "DELETION_QUEUE", "queue": "sideglass-worker-deletion" }],
+    "consumers": [{ "queue": "sideglass-worker-deletion", "max_batch_size": 10, "max_retries": 5 }]
+  },
+  // One WatchAlarm per watch (keyed workspaceId:watchId). Its alarm runs the watch.
+  "durable_objects": { "bindings": [{ "name": "WATCH_ALARM", "class_name": "WatchAlarm" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WatchAlarm"] }],
+  // CRONS in src/tick.ts: every minute (listings, held alerts, late alarms), hourly (billing
+  // expiry, deletion due dates, run history, old exports), Monday 09:00 UTC (weekly digest).
+  "triggers": { "crons": ["* * * * *", "0 * * * *", "0 9 * * 1"] }
 }

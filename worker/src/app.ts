@@ -137,6 +137,8 @@ app.post('/v1/cron/tick', async (c) => {
   await cloud.tick()
   return json({ ok: true })
 })
+// The signed link from exportLink. The signature, not a session, is the credential.
+app.get('/v1/exports/:workspace/:file', async (c) => cloudOf(c).readExport(`${c.req.param('workspace')}/${c.req.param('file')}`, c.req.query('expires') ?? '', c.req.query('sig') ?? ''))
 app.post('/v1/block-requests', async (c) => json(await cloudOf(c).requestBlock(await body(c, bodies.blockRequest))))
 
 app.get('/dashboard/watches', async (c) => {
@@ -275,7 +277,9 @@ app.post('/dashboard/tokens/revoke', async (c) => {
 })
 app.get('/account/export', async (c) => {
   const cloud = cloudOf(c)
-  return json(await cloud.exportAccount(await cloud.principalFromToken(sessionOf(c) || bearer(c) || '')))
+  const principal = await cloud.principalFromToken(sessionOf(c) || bearer(c) || '')
+  const link = await cloud.exportLink(principal)
+  return link ? redirect(link.url) : json(await cloud.exportAccount(principal))
 })
 app.post('/account/delete', async (c) => {
   const result = await cloudOf(c).requestDeletion(await browser(c))
@@ -296,7 +300,10 @@ app.get(`${ws}/capacity`, async (c) => json(await cloudOf(c).capacity(who(c))))
 app.post(`${ws}/capacity`, async (c) => json(await cloudOf(c).setCapacity(who(c), await body(c, bodies.capacity))))
 app.post('/v1/account/deletion', async (c) => json(await cloudOf(c).requestDeletion(who(c))))
 app.delete('/v1/account/deletion', async (c) => json(await cloudOf(c).cancelDeletion(who(c))))
-app.get('/v1/account/export', async (c) => json(await cloudOf(c).exportAccount(who(c))))
+app.get('/v1/account/export', async (c) => {
+  const cloud = cloudOf(c)
+  return json((await cloud.exportLink(who(c))) ?? (await cloud.exportAccount(who(c))))
+})
 app.post('/v1/account/legal', async (c) => json(await cloudOf(c).acceptLegal(who(c), (await body(c, bodies.legal)).legal)))
 app.get(`${ws}/apps`, async (c) => json({ apps: await cloudOf(c).listApps(who(c)) }))
 app.post(`${ws}/apps`, async (c) => json(await cloudOf(c).addApp(who(c), (await body(c, bodies.link)).link), 201))
