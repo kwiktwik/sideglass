@@ -6,7 +6,7 @@ import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret
 import { CloudError } from './errors'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
-import { assertPublicHost, dnsResolve, publicFetch, type Resolver } from './net'
+import { assertPublicHost, dnsResolve, makePublicFetch, type Resolver } from './net'
 import type {
   AlertChannel,
   AlertRule,
@@ -96,7 +96,7 @@ export interface CloudDeps {
   origin?: string
   /** Play listings. A fixed public host, so plain fetch. */
   fetch?: typeof fetch
-  /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch when that is given (tests), else publicFetch. */
+  /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch. Always wrapped so every hop is checked against resolve. */
   outboundFetch?: typeof fetch
   /** Resolves a watch or webhook host when it is saved, to refuse private addresses early. */
   resolve?: Resolver
@@ -138,8 +138,8 @@ export class CloudService {
     this.cronSecret = deps.cronSecret ?? ''
     this.origin = (deps.origin ?? 'http://localhost:8787').replace(/\/+$/, '')
     this.fetch = deps.fetch ?? ((input, init) => fetch(input, init))
-    this.outboundFetch = deps.outboundFetch ?? deps.fetch ?? publicFetch
     this.resolve = deps.resolve ?? dnsResolve
+    this.outboundFetch = makePublicFetch(deps.outboundFetch ?? deps.fetch ?? ((input, init) => fetch(input, init)), (host) => this.resolve(host))
     this.digest = deps.digest ?? null
     this.hostRpm = deps.hostRpm ?? 30
     this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits(typeof process === 'undefined' ? {} : process.env)
@@ -1378,7 +1378,7 @@ export class CloudService {
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
     try {
-      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'manual' })
+      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' })
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000

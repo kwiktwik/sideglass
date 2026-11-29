@@ -15,7 +15,7 @@ import type { Watch } from './model'
 import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
 import { parseStripeWebhook } from './stripe'
-import { assertPublicHost, isPublicAddress, publicFetch, publicFetcher } from './net'
+import { assertPublicHost, dohResolver, isPublicAddress, makePublicFetch, publicFetch, publicFetcher } from './net'
 import { githubProvider, googleProvider } from './oauth'
 import { TICK_MS } from './tick'
 import { DEFAULT_FINGERPRINTS } from './sdk'
@@ -886,6 +886,71 @@ test('watches and webhooks refuse private, loopback, link-local, and metadata ad
   await assert.rejects(() => publicFetch('http://localhost:1/'), /not a public address|private or internal/)
   await assert.rejects(() => publicFetcher(async () => ['127.0.0.1'])('http://rebind.example/'), /private or internal/)
 })
+
+test('DNS-over-HTTPS answers decide whether a host is public, on every redirect hop', async () => {
+  const records: Record<string, { A?: string[]; AAAA?: string[] }> = {
+    'api.example.com': { A: ['93.184.216.34'], AAAA: ['2606:2800:220:1::1'] },
+    'loop.example': { A: ['127.0.0.1'] },
+    'ten.example': { A: ['93.184.216.34', '10.20.30.40'] },
+    'meta.example': { AAAA: ['::ffff:169.254.169.254'] },
+  }
+  const queries: string[] = []
+  const doh: typeof fetch = async (input, init) => {
+    const url = new URL(String(input))
+    assert.equal(url.origin + url.pathname, 'https://cloudflare-dns.com/dns-query')
+    assert.equal(new Headers(init?.headers).get('accept'), 'application/dns-json')
+    const name = url.searchParams.get('name')!
+    const type = url.searchParams.get('type') as 'A' | 'AAAA'
+    queries.push(`${name}/${type}`)
+    const found = records[name]
+    if (!found) return Response.json({ Status: 3 })
+    return Response.json({ Status: 0, Answer: [{ name, type: 5, data: 'alias.example.' }, ...(found[type] ?? []).map((data) => ({ name, type: type === 'A' ? 1 : 28, data }))] })
+  }
+  const resolve = dohResolver(doh)
+  assert.deepEqual(await resolve('api.example.com'), ['93.184.216.34', '2606:2800:220:1::1'])
+  assert.deepEqual(queries, ['api.example.com/A', 'api.example.com/AAAA'])
+  await assertPublicHost('api.example.com', resolve)
+  for (const host of ['loop.example', 'ten.example', 'meta.example']) await assert.rejects(() => assertPublicHost(host, resolve), /private or internal/, host)
+  await assert.rejects(() => assertPublicHost('missing.example', resolve), /does not resolve/)
+
+  // Redirects: each hop is resolved and checked before it is sent, and nothing private is ever called.
+  const sent: string[] = []
+  const origin: typeof fetch = async (input, init) => {
+    const url = String(input)
+    sent.push(url)
+    assert.equal(init?.redirect, 'manual')
+    const next: Record<string, string> = {
+      'https://api.example.com/a': 'http://127.0.0.1/admin',
+      'https://api.example.com/b': 'http://10.0.0.8/',
+      'https://api.example.com/c': 'http://169.254.169.254/latest/meta-data/',
+      'https://api.example.com/d': 'https://loop.example/x',
+      'https://api.example.com/e': '/ok',
+    }
+    if (next[url]) return new Response(null, { status: 302, headers: { location: next[url] } })
+    return new Response('fine')
+  }
+  const safe = makePublicFetch(origin, resolve)
+  for (const path of ['a', 'b', 'c']) await assert.rejects(() => safe(`https://api.example.com/${path}`), /not a public address/, path)
+  await assert.rejects(() => safe('https://api.example.com/d'), /private or internal/)
+  assert.equal(await (await safe('https://api.example.com/e')).text(), 'fine')
+  assert.deepEqual(sent, ['https://api.example.com/a', 'https://api.example.com/b', 'https://api.example.com/c', 'https://api.example.com/d', 'https://api.example.com/e', 'https://api.example.com/ok'])
+  // With redirect: 'manual' (alert webhooks) the 3xx comes back unfollowed.
+  assert.equal((await safe('https://api.example.com/a', { redirect: 'manual' })).status, 302)
+  for (const url of ['http://127.0.0.1/', 'http://10.0.0.1/', 'http://169.254.169.254/']) await assert.rejects(() => safe(url), /not a public address/, url)
+
+  // A watch whose host redirects to the metadata address records a refused run instead of calling it.
+  const { cloud, mailer, clock } = setup(origin, 100, resolve)
+  const session = await signUp(cloud, mailer, 'hops@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const created = await cloud.createWatch(who, { name: 'meta', request: { method: 'GET', url: 'https://api.example.com/c', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await patchWatch(cloud, who.workspace.id, created.id, { nextRunAt: clock.t })
+  sent.length = 0
+  await cloud.runDue(clock.t)
+  assert.deepEqual(sent, ['https://api.example.com/c'])
+  const [run] = await cloud.store.runs.list(who.workspace.id, { watchId: created.id })
+  assert.match(run.error ?? '', /not a public address/)
+})
+
 
 test('a webhook redirect is not followed, and the failure is recorded on the channel', async () => {
   const seen: RequestInit[] = []
