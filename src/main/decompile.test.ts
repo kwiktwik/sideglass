@@ -210,12 +210,18 @@ test('index keeps Flutter counts and tolerates an older meta.json', async () => 
     assert.equal(older?.apiPaths, 0)
     assert.equal(older?.secrets, 0)
     assert.equal(older?.errors, 2)
-    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ key: '1|t', version: '1.0 (1)', decompiledAt: 5, errors: 0, flutter: true, urls: 4, apiPaths: 3, secrets: 1 }))
+    assert.deepEqual(older?.native, [])
+    assert.equal(older?.nativeListed, false, 'an older copy asks to decompile again for native code')
+    const native = [{ path: 'native/lib/arm64-v8a/libapp.so', kind: 'dart', apk: '0-base.apk', entry: 'lib/arm64-v8a/libapp.so', size: 9, abi: 'arm64-v8a' }]
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ key: '1|t', version: '1.0 (1)', decompiledAt: 5, errors: 0, flutter: true, urls: 4, apiPaths: 3, secrets: 1, native }))
     const next = await decompiler.index(pkg, null)
     assert.equal(next?.flutter, true)
     assert.equal(next?.apiPaths, 3)
     assert.equal(next?.urls, 4)
     assert.equal(next?.secrets, 1)
+    assert.deepEqual(next?.native, native)
+    assert.equal(next?.nativeListed, true)
+    await assert.rejects(decompiler.nativeView(pkg, 'native/lib/arm64-v8a/libother.so'), /not a native file/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

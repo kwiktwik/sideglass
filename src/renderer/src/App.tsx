@@ -250,7 +250,7 @@ export function App() {
         {tab === 'profile' && <Profile focusApp={focusApp} />}
         {/* Kept mounted so the open file, tree and search survive a trip to another tab. */}
         <div className={tab === 'code' ? 'code-host' : 'code-host hidden'}>
-          <Code focusApp={focusApp} request={codeRequest} />
+          <Code focusApp={focusApp} request={codeRequest} onTimeline={() => setTab('timeline')} />
         </div>
       </section>
       <Phone

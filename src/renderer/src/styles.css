@@ -261,6 +261,16 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .code-file-bar { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .code-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .code-source { padding: 4px 0; background: var(--panel); }
+.native-panel { flex: none; display: flex; flex-direction: column; min-height: 0; max-height: 45%; border-bottom: 1px solid var(--line); }
+.native-note { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 6px 8px; font-size: 12px; }
+.native-note .link { border: none; background: none; color: var(--accent); padding: 0; }
+.native-badge { padding: 1px 6px; border-radius: 4px; background: var(--mark); font-weight: 600; white-space: nowrap; }
+.native-error { padding: 0 8px; }
+.native-functions { display: flex; flex-direction: column; min-height: 0; }
+.native-functions-bar { display: flex; gap: 8px; align-items: center; padding: 0 8px 6px; font-size: 12px; }
+.native-functions-bar input { flex: 0 1 320px; min-width: 0; }
+.native-function-list { min-height: 0; max-height: 220px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; border-top: 1px solid var(--line); }
+.native-addr { color: var(--muted); }
 .code-line { display: flex; white-space: pre; line-height: 18px; }
 .code-line.on { background: var(--sel); }
 .code .ln { color: var(--muted); min-width: 44px; padding-right: 10px; text-align: right; user-select: none; flex: none; }

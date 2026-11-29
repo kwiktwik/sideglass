@@ -6,8 +6,10 @@ import { cpus, totalmem } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import type { Adb } from './adb'
 import { findJava } from './clone/code'
-import { readEntry } from './clone/zip'
+import { openZipFile, readEntry } from './clone/zip'
 import { extractFlutter, type FlutterSummary } from './flutter'
+import { NativeCode, resetNative, type NativeApp } from './native-code'
+import { findNativeTargets, type NativeTarget, type NativeView, type ReaStatus } from './rea'
 import { isPackageName, pullApp } from './store/apk'
 
 /** jadx (Apache-2.0), downloaded on first use. Checked against the digest GitHub publishes for the release. */
@@ -69,6 +71,10 @@ export interface CodeIndex {
   apiPaths: number
   /** Credential-shaped strings in assets, string resources, and native libraries. */
   secrets: number
+  /** Native libraries, Unity, .NET, Dart and Hermes files REA can read, shown under native/ in the tree. */
+  native: NativeTarget[]
+  /** False for a copy decompiled before native files were listed: decompile again to see them. */
+  nativeListed: boolean
 }
 
 export interface CodeHit {
@@ -106,6 +112,7 @@ interface Meta {
   urls?: number
   apiPaths?: number
   secrets?: number
+  native?: NativeTarget[]
 }
 
 /** "INFO  - progress: 2861 of 14417 (19%)" → 19 */
@@ -183,6 +190,21 @@ export function searchText(text: string, query: string, matchCase: boolean, file
   return hits
 }
 
+/** Native targets of the pulled APKs. Only the ZIP directories are read. */
+async function listNative(apks: string[]): Promise<NativeTarget[]> {
+  const names = []
+  for (const path of apks) {
+    try {
+      const zip = await openZipFile(path)
+      names.push({ file: path.split(/[\\/]/).pop()!, names: zip.names, size: (name: string) => zip.size(name) })
+      await zip.close()
+    } catch {
+      // A split that is not a ZIP still leaves the rest readable.
+    }
+  }
+  return findNativeTargets(names)
+}
+
 async function listFiles(root: string): Promise<string[]> {
   const out: string[] = []
   const walk = async (dir: string) => {
@@ -207,6 +229,7 @@ export class Decompiler {
   private cancelled = new Set<string>()
   private inflight = new Set<Promise<unknown>>()
   private indexes = new Map<string, string[]>()
+  private nativeInstance: NativeCode | null = null
   /** One jadx zip download at a time, so two apps cannot write the same partial jar. */
   private jadxQueue: Promise<void> = Promise.resolve()
 
@@ -214,6 +237,11 @@ export class Decompiler {
     private readonly dataDir: string,
     private readonly progress: (p: CodeProgress) => void,
   ) {}
+
+  private get nativeCode(): NativeCode {
+    this.nativeInstance ??= new NativeCode()
+    return this.nativeInstance
+  }
 
   private assertPackage(pkg: string): void {
     if (!isPackageName(pkg)) throw new Error(`Invalid package name: ${pkg}`)
@@ -278,7 +306,33 @@ export class Decompiler {
       urls: meta.urls ?? 0,
       apiPaths: meta.apiPaths ?? 0,
       secrets: meta.secrets ?? 0,
+      native: meta.native ?? [],
+      nativeListed: meta.native !== undefined,
     }
+  }
+
+  private nativeApp(pkg: string): NativeApp {
+    const meta = this.readMeta(pkg)
+    if (!meta) throw new Error(`${pkg} has not been decompiled yet`)
+    return { pkg, version: meta.version, dir: this.appDir(pkg), targets: meta.native ?? [] }
+  }
+
+  /** Whether REA is installed, and which native engines it can drive. */
+  reaStatus(): Promise<ReaStatus> {
+    return this.nativeCode.status()
+  }
+
+  /** A native file of a decompiled app, read by REA: its functions, or IL2CPP/.NET/Dart names as text. */
+  nativeView(pkg: string, path: string): Promise<NativeView> {
+    this.assertPackage(pkg)
+    return this.nativeCode.view(this.nativeApp(pkg), path)
+  }
+
+  /** Pseudocode of one function of a native library, by name or address. */
+  nativePseudocode(pkg: string, path: string, fn: string): Promise<string> {
+    this.assertPackage(pkg)
+    if (!fn.trim()) throw new Error('Name a function')
+    return this.nativeCode.pseudocode(this.nativeApp(pkg), path, fn.trim())
   }
 
   cancel(pkg: string): void {
@@ -293,6 +347,7 @@ export class Decompiler {
   async dispose(): Promise<void> {
     for (const pkg of [...this.running.keys()]) this.cancel(pkg)
     await Promise.allSettled([...this.inflight])
+    await this.nativeInstance?.dispose()
   }
 
   /** Pull [pkg] from the phone and decompile it. Reuses the last result unless the app changed or [force] is set. */
@@ -342,11 +397,16 @@ export class Decompiler {
       this.progress({ pkg, message: 'Checking for Flutter code…' })
       const flutter = await extractFlutter(apks, work, signal)
       this.checkCancelled(pkg)
+      const native = await listNative(apks)
+      this.checkCancelled(pkg)
 
       const out = this.outDir(pkg)
       rmSync(out, { recursive: true, force: true })
       renameSync(work, out)
       published = true
+      // The APKs stay, so REA can read native files from them later. What it read of the old copy goes.
+      resetNative(dir)
+      renameSync(join(dir, 'apk', pkg), join(dir, 'apks'))
       rmSync(join(dir, 'apk'), { recursive: true, force: true })
       writeFileSync(join(dir, 'meta.json'), JSON.stringify({
         key: version.key,
@@ -357,6 +417,7 @@ export class Decompiler {
         urls: flutter.urls,
         apiPaths: flutter.apiPaths,
         secrets: flutter.secrets,
+        native,
       } satisfies Meta))
       this.indexes.delete(pkg)
       this.progress({ pkg, message: doneMessage(errors, flutter), percent: 100, done: true })
