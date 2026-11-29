@@ -11,6 +11,7 @@ import {
   freeBytes,
   javaMissingError,
   sdkManagerFailure,
+  SDK_REPOSITORY_URL,
   SetupError,
   SYSTEM_IMAGE_BYTES,
   virtualizationError,
@@ -62,7 +63,16 @@ test('no disk space says how much is needed, on which disk, and how much is free
   }
   assert.match(diskFullError('win32', 'C:\\sdk', 8e9).fix[1], /Settings → System → Storage/)
   // A write that ran out of space mid-way is explained too.
-  assertExplained(Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' }), 'disk_full')
+  // A write that filled the disk names the folder it was writing, not a guessed one or a guessed amount.
+  const write = assertExplained(
+    Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC', path: '/tmp/commandlinetools.zip' }),
+    'disk_full',
+  )
+  assert.equal(write.message, 'Not enough disk space: the disk that holds /tmp is full.')
+  assert.match(write.fix[0], /the disk that holds \/tmp/)
+  assert.ok(!/free now/.test(write.message))
+  const unknown = explainSetupFailure(new Error('ENOSPC: no space left on device'), 'linux')
+  assert.match(unknown.fix[0], /the folder Sideglass was writing to/)
 })
 
 test('free space is checked before a download, on the nearest folder that exists', async () => {
@@ -96,7 +106,7 @@ test('a java on PATH counts, except the macOS /usr/bin stub', () => {
   const has = (path: string) => path === '/usr/bin/java' || path === 'C:\\jdk\\bin\\java.exe'
   assert.equal(javaOnPath({ PATH: '/bin:/usr/bin' }, has, 'linux'), true)
   assert.equal(javaOnPath({ PATH: '/bin:/usr/bin' }, has, 'darwin'), false)
-  assert.equal(javaOnPath({ Path: 'C:\\Windows;C:\\jdk\\bin' }, (p) => has(p.replace(/\//g, '\\')), 'win32'), true)
+  assert.equal(javaOnPath({ Path: 'C:\\Windows;C:\\jdk\\bin' }, has, 'win32'), true)
   assert.equal(javaOnPath({ PATH: '' }, has, 'linux'), false)
 })
 
@@ -120,7 +130,11 @@ test('sdkmanager output is read for the cause instead of showing its stack trace
 
   const full = sdkManagerFailure(1, 'java.io.IOException: No space left on device\n\tat java.io.FileOutputStream.write', URL, '/sdk', 'darwin')
   assert.equal(classifyError(full), 'disk_full')
-  assert.match(full.message, /\/sdk/)
+  assert.equal(full.message, 'Not enough disk space: the disk that holds /sdk is full.')
+
+  // A blocked system image or platform-tools install points at the package list sdkmanager reads, not the tools zip.
+  const image = sdkManagerFailure(1, 'java.net.UnknownHostException: dl.google.com', SDK_REPOSITORY_URL, '/sdk', 'linux')
+  assert.ok(image instanceof SetupError && image.fix[0].includes('repository2-3.xml'))
 
   const oldJava = sdkManagerFailure(1, 'Exception in thread "main" java.lang.UnsupportedClassVersionError: com/android/sdklib/tool/sdkmanager/SdkManagerCli', URL, '/sdk', 'linux')
   assert.equal(classifyError(oldJava), 'java_missing')

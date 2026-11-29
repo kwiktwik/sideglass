@@ -9,6 +9,8 @@ import { classifyError, type ErrorClass } from './analytics-schema'
 
 /** Where Sideglass downloads the SDK from. A proxy or firewall must let this host through. */
 export const SDK_DOWNLOAD_HOST = 'https://dl.google.com'
+/** The package list sdkmanager reads before any install (platform-tools, emulator, system image). */
+export const SDK_REPOSITORY_URL = `${SDK_DOWNLOAD_HOST}/android/repository/repository2-3.xml`
 
 /** Free space the command-line tools and platform-tools need (zip, unpacked copy, platform-tools). */
 export const SDK_TOOLS_BYTES = 1e9
@@ -63,12 +65,22 @@ export function virtualizationError(platformName: NodeJS.Platform, detail?: stri
   return new SetupError('virtualization_unsupported', message, fix[platformName] ?? fix.linux)
 }
 
-export function diskFullError(platformName: NodeJS.Platform, path: string, needBytes: number, freeBytes?: number): SetupError {
+/**
+ * The disk at `path` is too full. With `needBytes` (a check before a download) it says how much is
+ * needed and, with `freeBytes`, how much is free; without, the disk filled up during a write.
+ */
+export function diskFullError(platformName: NodeJS.Platform, path: string, needBytes?: number, freeBytes?: number): SetupError {
   const have = freeBytes === undefined ? '' : ` (${gb(freeBytes)} free now)`
   const cleaner: Record<string, string> = {
     win32: 'Free space with Settings → System → Storage (empty the Recycle Bin, remove temporary files), then Try again.',
     darwin: 'Free space with Apple menu → System Settings → General → Storage (empty the Trash), then Try again.',
     linux: 'Free space on that disk (df -h shows what is left), then Try again.',
+  }
+  if (needBytes === undefined) {
+    return new SetupError('disk_full', `Not enough disk space: the disk that holds ${path} is full.`, [
+      `Free space on the disk that holds ${path} (the virtual phone needs about ${gb(SYSTEM_IMAGE_BYTES)} in all).`,
+      cleaner[platformName] ?? cleaner.linux,
+    ])
   }
   return new SetupError('disk_full', `Not enough disk space: setup needs ${gb(needBytes)} free on the disk that holds ${path}${have}.`, [
     `Free at least ${gb(needBytes)} on the disk that holds ${path}.`,
@@ -104,6 +116,11 @@ export function downloadBlockedError(url: string, detail?: string): SetupError {
   )
 }
 
+function writtenPath(error: unknown): string | undefined {
+  const path = (error as { path?: unknown } | null)?.path
+  return typeof path === 'string' && path ? dirname(path) : undefined
+}
+
 /** The class, a message, and the fix for any error thrown by a setup step. */
 export function explainSetupFailure(error: unknown, platformName: NodeJS.Platform = process.platform): SetupFailure {
   if (error instanceof SetupError) return { errorClass: error.kind, message: error.message, fix: error.fix }
@@ -111,13 +128,14 @@ export function explainSetupFailure(error: unknown, platformName: NodeJS.Platfor
   const errorClass = classifyError(error)
   // Errors that reach here without a SetupError (an ENOSPC from a write, a qemu message) still get the fix.
   const known: Partial<Record<ErrorClass, () => SetupError>> = {
-    virtualization_unsupported: () => virtualizationError(platformName),
-    disk_full: () => diskFullError(platformName, 'your home folder', SYSTEM_IMAGE_BYTES),
-    java_missing: () => javaMissingError(platformName),
-    download_failed: () => downloadBlockedError(SDK_DOWNLOAD_HOST),
+    virtualization_unsupported: () => virtualizationError(platformName, message),
+    // Node puts the file it could not write on an ENOSPC error; that names the disk.
+    disk_full: () => diskFullError(platformName, writtenPath(error) ?? 'the folder Sideglass was writing to'),
+    java_missing: () => javaMissingError(platformName, message),
+    download_failed: () => new SetupError('download_failed', message, downloadBlockedError(SDK_DOWNLOAD_HOST).fix),
   }
   const explained = known[errorClass]?.()
-  return { errorClass, message, fix: explained?.fix ?? [] }
+  return { errorClass, message: explained?.message ?? message, fix: explained?.fix ?? [] }
 }
 
 /** Free bytes for this user on the disk holding `path` (or its nearest existing parent); null if unknown. */
@@ -159,7 +177,7 @@ export function sdkManagerFailure(
   tool = 'sdkmanager',
 ): Error {
   if (/No space left|not enough (disk )?space|ENOSPC|insufficient (disk )?space/i.test(output)) {
-    return diskFullError(platformName, path, SYSTEM_IMAGE_BYTES)
+    return diskFullError(platformName, path)
   }
   if (/UnsupportedClassVersionError|JAVA_HOME|java: (command )?not found|no java|Unable to locate a Java Runtime/i.test(output)) {
     return javaMissingError(

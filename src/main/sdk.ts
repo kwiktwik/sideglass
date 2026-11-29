@@ -2,8 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStd
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { arch, homedir, platform, tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
-import { downloadBlockedError, ensureFreeSpace, javaMissingError, sdkManagerFailure, SDK_TOOLS_BYTES } from './setup-errors'
+import { delimiter, join, posix, win32 } from 'node:path'
+import { downloadBlockedError, ensureFreeSpace, javaMissingError, sdkManagerFailure, SDK_REPOSITORY_URL, SDK_TOOLS_BYTES } from './setup-errors'
 
 /** Paths to the Android SDK tools this app drives. */
 export interface Sdk {
@@ -182,7 +182,7 @@ export function findSdk(): Sdk | null {
 export function javaOnPath(env: NodeJS.ProcessEnv = process.env, exists: (path: string) => boolean = existsSync, platformName = platform()): boolean {
   const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH'
   return (env[pathKey] ?? '').split(platformName === 'win32' ? ';' : ':')
-    .some((dir) => dir && !(platformName === 'darwin' && dir === '/usr/bin') && exists(join(dir, exe('java', platformName))))
+    .some((dir) => dir && !(platformName === 'darwin' && dir === '/usr/bin') && exists((platformName === 'win32' ? win32 : posix).join(dir, exe('java', platformName))))
 }
 
 /** The SDK tools need Java. Throws a java_missing SetupError with the fix when there is none. */
@@ -212,7 +212,7 @@ export function runSdkManager(sdk: Sdk, args: string[], onLine?: (line: string) 
     child.stdin.write('y\n'.repeat(40))
     child.stdin.end()
     child.on('error', reject)
-    child.on('close', (code) => (code === 0 ? resolve() : reject(sdkManagerFailure(code, tail.join('\n'), commandLineToolsUrl(), sdk.root))))
+    child.on('close', (code) => (code === 0 ? resolve() : reject(sdkManagerFailure(code, tail.join('\n'), SDK_REPOSITORY_URL, sdk.root))))
   })
 }
 

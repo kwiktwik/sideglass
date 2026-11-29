@@ -6,8 +6,8 @@ import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Adb } from './adb'
-import { commandLineToolsUrl, requireJava, runSdkManager, sdkEnv, spawnTool, type Sdk } from './sdk'
-import { ensureFreeSpace, sdkManagerFailure, SYSTEM_IMAGE_BYTES, virtualizationError } from './setup-errors'
+import { requireJava, runSdkManager, sdkEnv, spawnTool, type Sdk } from './sdk'
+import { ensureFreeSpace, sdkManagerFailure, SDK_REPOSITORY_URL, SYSTEM_IMAGE_BYTES, virtualizationError } from './setup-errors'
 
 const run = promisify(execFile)
 
@@ -299,7 +299,7 @@ export async function ensureAvd(sdk: Sdk, spec: PhoneSpec, log: Log): Promise<vo
     let err = ''
     child.stderr.on('data', (d: Buffer) => (err += d.toString()))
     child.on('error', reject)
-    child.on('close', (code) => (code === 0 ? resolve() : reject(sdkManagerFailure(code, err, commandLineToolsUrl(), sdk.root, process.platform, 'avdmanager'))))
+    child.on('close', (code) => (code === 0 ? resolve() : reject(sdkManagerFailure(code, err, SDK_REPOSITORY_URL, sdk.root, process.platform, 'avdmanager'))))
   })
   enablePlayStore(spec)
 }
