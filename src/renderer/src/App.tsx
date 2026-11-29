@@ -49,6 +49,7 @@ export function App() {
     setRefused([])
     setLogs([])
     setInputs([])
+    setNotes([])
     setAppPid(null)
     setFocusApp(null)
     setActiveDevice('capture')
