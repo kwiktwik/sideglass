@@ -1,5 +1,6 @@
 import type { LogLine } from './main/logcat'
 import type { PhoneInput } from './main/timeline'
+import type { NotificationEntry } from './main/notifications'
 import type { ExchangeSummary, Exchange, TlsFailure } from './main/proxy'
 import type { ProxyRule } from './main/rules'
 import type { ReplayEdit } from './main/replay'
@@ -15,17 +16,17 @@ import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { AccountSnapshot, DeviceSignIn } from './main/account'
 import type { SessionCompare } from './main/compare-sessions'
 import type { UpgradePromptId } from './main/prompts'
-import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
+import type { IntervalUnit, WatchCreated, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
 export type { AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
-export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
+export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
-export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
+export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, NotificationEntry, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
 export interface SaveResult {
   path: string
@@ -214,14 +215,10 @@ export interface Api {
    * `each` asks for a folder and writes one file per request. Cancelled dialogs return null.
    */
   saveCalls(ids: string[], format: SaveFormat, layout: SaveLayout): Promise<SaveResult | null>
-  /** The API Watcher's URL, and whether a token is saved. The token itself stays in the main process. */
-  watcherStatus(): Promise<WatcherStatus>
-  /** Check the URL and token against the watcher, then save them. An empty token keeps the saved one. */
-  configureWatcher(url: string, token: string): Promise<WatcherStatus>
-  /** Hand a captured request to the watcher, to re-send on an interval and diff the responses. */
+  /** Hand a captured request to Sideglass Cloud, to re-send on an interval and diff the responses. Needs sign-in. */
   watch(id: string, options: WatchOptions): Promise<WatchCreated>
-  /** Open the watcher dashboard in its own window, at one watch if given. */
-  openWatcher(watchId?: string): Promise<void>
+  /** Open the Sideglass Cloud dashboard in the browser. Returns its URL. */
+  openWatcher(): Promise<string>
   /** Sideglass Cloud account. Signed out, this does not use the network. Offline, it is the last entitlements and when they were fetched. */
   accountStatus(): Promise<AccountSnapshot>
   /** Start a device-code sign-in and open the browser. */
@@ -273,6 +270,7 @@ export interface Api {
   on(channel: 'play-stage', cb: (stage: { stage: 'needs-user' | 'installing' | 'copying' | 'done'; message: string }) => void): () => void
   on(channel: 'logcat', cb: (lines: LogLine[]) => void): () => void
   on(channel: 'input', cb: (input: PhoneInput) => void): () => void
+  on(channel: 'notification', cb: (n: NotificationEntry) => void): () => void
   on(channel: 'hooks-log', cb: (line: string) => void): () => void
   on(channel: 'hooks-state', cb: (snapshot: HooksSnapshot) => void): () => void
   on(channel: 'app-refusal', cb: (refusal: Refusal) => void): () => void

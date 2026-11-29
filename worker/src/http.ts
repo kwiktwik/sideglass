@@ -1,7 +1,7 @@
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
-import { appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, signInPage } from './pages'
-import type { CloudService } from './service'
+import { appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, signInPage, watchesPage } from './pages'
+import type { CloudService, Principal } from './service'
 
 /** HTTP API and the small dashboard. JSON under /v1. HTML everywhere else. */
 export async function handle(request: Request, cloud: CloudService): Promise<Response> {
@@ -25,7 +25,7 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   if (request.method === 'GET' && path === '/legal/privacy') return html(policyPage(policies()[1]))
   if (request.method === 'GET' && path === '/legal/acceptable-use') return html(policyPage(policies()[2]))
 
-  if (request.method === 'GET' && (path === '/' || path === '/login')) return html(signInPage())
+  if (request.method === 'GET' && (path === '/' || path === '/login')) return html(signInPage('', url.searchParams.get('next') ?? ''))
   if (request.method === 'POST' && path === '/login') {
     const form = await formOf(request)
     const legal = form.accept === 'yes' ? { terms: form.terms || LEGAL.terms, privacy: form.privacy || LEGAL.privacy, aup: form.aup || LEGAL.aup } : undefined
@@ -100,6 +100,13 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   }
   if (path === '/v1/block-requests' && request.method === 'POST') return json(await cloud.requestBlock((await jsonBody(request)) as { host?: unknown; email?: unknown; note?: unknown }))
 
+  if (path === '/dashboard/watches' && request.method === 'GET') {
+    // No cookie, or one that expired: send the browser to sign in rather than to an error page.
+    const who = cookie ? await cloud.principalFromToken(cookie).catch(() => null) : null
+    if (!who) return redirect(`/login?next=${encodeURIComponent('/dashboard/watches')}`)
+    return html(watchesBoard(cloud, who, { notice: NOTICES[url.searchParams.get('done') ?? ''] }))
+  }
+
   const principal = path.startsWith('/v1/') || path.startsWith('/dashboard') || path.startsWith('/account') ? await cloud.principalFromAuthorization(request.headers.get('authorization'), cookie).catch((error: unknown) => {
     if (path.startsWith('/v1/admin') || path.startsWith('/admin')) return null
     throw error
@@ -129,6 +136,35 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
     const who = await cloud.principalFromToken(cookie || '')
     cloud.acceptLegal(who, form.accept === 'yes' ? { terms: form.terms, privacy: form.privacy, aup: form.aup } : undefined)
     return redirect('/dashboard')
+  }
+
+  if (path === '/dashboard/channels' && request.method === 'POST') {
+    const form = await formOf(request)
+    const who = await cloud.principalFromToken(cookie || '')
+    try {
+      await cloud.addChannel(who, { kind: form.kind, target: form.target })
+    } catch (error) {
+      if (!isCloudError(error)) throw error
+      return html(watchesBoard(cloud, who, { error: error.message }), error.status)
+    }
+    return redirect('/dashboard/watches?done=added')
+  }
+  if (path === '/dashboard/channels/test' && request.method === 'POST') {
+    const form = await formOf(request)
+    const who = await cloud.principalFromToken(cookie || '')
+    try {
+      await cloud.testChannel(who, form.id ?? '')
+    } catch (error) {
+      if (!isCloudError(error)) throw error
+      return html(watchesBoard(cloud, who, { error: error.message }), error.status)
+    }
+    return redirect('/dashboard/watches?done=tested')
+  }
+  if (path === '/dashboard/channels/remove' && request.method === 'POST') {
+    const form = await formOf(request)
+    const who = await cloud.principalFromToken(cookie || '')
+    cloud.removeChannel(who, form.id ?? '')
+    return redirect('/dashboard/watches')
   }
 
   const appPath = /^\/dashboard\/apps\/([^/]+)$/.exec(path)
@@ -184,6 +220,10 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   }
 
   const who = principal
+  if (path === '/v1/auth/web-link' && request.method === 'POST') {
+    const body = (await jsonBody(request)) as { next?: unknown }
+    return json(await cloud.webLink(who, body.next))
+  }
   if (path === '/v1/workspaces/current/entitlements' && request.method === 'GET') return json(await cloud.entitlements(who))
   if (path === '/v1/workspaces/current/tokens' && request.method === 'GET') return json({ tokens: cloud.listTokens(who) })
   if (path === '/v1/workspaces/current/tokens' && request.method === 'POST') {
@@ -223,6 +263,8 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   if (runs && request.method === 'GET') return json({ runs: cloud.listRuns(who, decodeURIComponent(runs[1])) })
   if (path === '/v1/workspaces/current/changes' && request.method === 'GET') return json({ changes: cloud.listChanges(who, Number(url.searchParams.get('since') ?? 0)) })
   if (path === '/v1/workspaces/current/channels' && request.method === 'GET') return json({ channels: cloud.listChannels(who) })
+  const oneChannel = /^\/v1\/workspaces\/current\/channels\/([^/]+)$/.exec(path)
+  if (oneChannel && request.method === 'DELETE') return json(cloud.removeChannel(who, decodeURIComponent(oneChannel[1])))
   if (path === '/v1/workspaces/current/channels' && request.method === 'POST') return json(await cloud.addChannel(who, (await jsonBody(request)) as { kind?: unknown; target?: unknown }), 201)
   const testChannel = /^\/v1\/workspaces\/current\/channels\/([^/]+)\/test$/.exec(path)
   if (testChannel && request.method === 'POST') return json(await cloud.testChannel(who, decodeURIComponent(testChannel[1])))
@@ -231,6 +273,13 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   if (path === '/v1/workspaces/current/shares' && request.method === 'POST') return json(await cloud.createShare(who, (await jsonBody(request)) as { title?: unknown; calls?: unknown }), 201)
   if (path.startsWith('/v1/admin')) return admin(request, path, cloud)
   throw new CloudError(404, 'route', 'No such page.')
+}
+
+/** Fixed messages, so a crafted link cannot put its own text on the page. */
+const NOTICES: Record<string, string> = { added: 'Channel added. Send a test to check it.', tested: 'Test sent.' }
+
+function watchesBoard(cloud: CloudService, who: Principal, extra: { notice?: string; error?: string }): string {
+  return watchesPage({ watches: cloud.watchBoard(who), channels: cloud.listChannels(who), emailAvailable: Boolean(cloud.mailer), ...extra })
 }
 
 async function admin(request: Request, path: string, cloud: CloudService): Promise<Response> {
@@ -246,6 +295,8 @@ async function admin(request: Request, path: string, cloud: CloudService): Promi
   }
   const unsuspend = /^\/v1\/admin\/workspaces\/([^/]+)\/unsuspend$/.exec(path)
   if (unsuspend && request.method === 'POST') return json(cloud.unsuspend(token, decodeURIComponent(unsuspend[1])))
+  if (path === '/v1/admin/plans' && request.method === 'GET') return json(cloud.listPlans(token))
+  if (path === '/v1/admin/plans' && request.method === 'PUT') return json(cloud.setPlans(token, await jsonBody(request)))
   if (path === '/v1/admin/sdk-fingerprints' && request.method === 'PUT') return json(cloud.setFingerprints(token, await jsonBody(request)))
   if (path === '/v1/admin/block-hosts' && request.method === 'POST') {
     const body = (await jsonBody(request)) as { host?: unknown; note?: unknown }
