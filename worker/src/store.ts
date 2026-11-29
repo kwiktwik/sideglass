@@ -91,7 +91,8 @@ export interface Store {
   locks: {
     /** True when the lease was free or expired and is now held until `until`. */
     claim(name: string, now: number, until: number): Promise<boolean>
-    release(name: string): Promise<void>
+    /** Frees the lease only if it is still the one this caller wrote (same `until`), never a newer holder's. */
+    release(name: string, until: number): Promise<void>
   }
   tokens: {
     /** The token itself is the credential. */
@@ -357,8 +358,8 @@ export function d1Store(binding: D1Database): Store {
           .returning({ name: t.locks.name })
         return held.length > 0
       },
-      release: async (name) => {
-        await db.delete(t.locks).where(eq(t.locks.name, name))
+      release: async (name, until) => {
+        await db.delete(t.locks).where(and(eq(t.locks.name, name), eq(t.locks.until, until)))
       },
     },
 

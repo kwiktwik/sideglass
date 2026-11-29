@@ -301,13 +301,15 @@ export class CloudService {
     const code = userCode.trim().toUpperCase()
     const grant = await this.store.devices.pendingByCode(code)
     if (!grant || grant.expiresAt <= this.now()) throw new CloudError(404, 'device', 'That code is not waiting for approval.')
-    const token = await this.issueSession(principal.user, principal.workspace)
+    const token = newSessionToken()
     grant.status = 'approved'
     grant.userId = principal.user.id
     grant.workspaceId = principal.workspace.id
     // Held only until the device polls. Sealed, so the database never holds a live session.
     grant.sessionToken = await encryptText(this.masterKey, principal.workspace.wrappedKey, token)
     if (!(await this.store.devices.approve(grant))) throw new CloudError(404, 'device', 'That code is not waiting for approval.')
+    // The session exists only once this approval won, so an overlapping approval that lost leaves none behind.
+    await this.issueSession(principal.user, principal.workspace, token)
     return { approved: true }
   }
 
@@ -1142,7 +1144,7 @@ export class CloudService {
       await this.ticking
     } finally {
       this.ticking = null
-      await this.store.locks.release('tick')
+      await this.store.locks.release('tick', started + TICK_LEASE_MS)
     }
     return { skipped: false }
   }
@@ -1196,8 +1198,7 @@ export class CloudService {
     return workspace
   }
 
-  private async issueSession(user: User, workspace: Workspace): Promise<string> {
-    const token = `sg_sess_${randomToken(32)}`
+  private async issueSession(user: User, workspace: Workspace, token = newSessionToken()): Promise<string> {
     await this.store.sessions.put({
       id: randomId('se'),
       userId: user.id,
@@ -1610,6 +1611,10 @@ function minuteOf(input: unknown): number | null {
   const [hour, minute] = input.split(':').map(Number)
   if (hour > 23 || minute > 59) return null
   return hour * 60 + minute
+}
+
+function newSessionToken(): string {
+  return `sg_sess_${randomToken(32)}`
 }
 
 /** Paused for a reason the plan picker does not decide: failing auth, the block list, or the user. */

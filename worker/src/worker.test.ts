@@ -1121,11 +1121,14 @@ test('two overlapping polls of an approved device code hand the session to one o
 })
 
 test('two overlapping approvals of one device code approve it once', async () => {
-  const { cloud, mailer } = slowSetup()
+  const { cloud, mailer, d1 } = slowSetup()
   const owner = await signUp(cloud, mailer, 'race@example.com')
   const device = await cloud.startDevice()
+  const sessionsBefore = d1.rows('sessions').length
   const results = await Promise.allSettled([cloud.approveDevice(owner.token, device.userCode), cloud.approveDevice(owner.token, device.userCode)])
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
+  // Only the winning approval stores a session; the loser leaves none behind.
+  assert.equal(d1.rows('sessions').length, sessionsBefore + 1)
   assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'approved')
 })
 
@@ -1150,4 +1153,16 @@ test('a tick on one service blocks a tick on another service over the same datab
   assert.equal(await store.locks.claim('tick', Date.now(), Date.now() + 60_000), true)
   assert.deepEqual(await first.tick(), { skipped: true })
   assert.equal(await store.locks.claim('tick', Date.now() + 61_000, Date.now() + 120_000), true)
+})
+
+test('releasing an expired lease does not free the run that reclaimed it', async () => {
+  const { store } = testStore()
+  assert.equal(await store.locks.claim('tick', 1_000, 61_000), true)
+  assert.equal(await store.locks.claim('tick', 2_000, 62_000), false)
+  // The first run outlived its lease; a second run took it over.
+  assert.equal(await store.locks.claim('tick', 61_000, 200_000), true)
+  await store.locks.release('tick', 61_000)
+  assert.equal(await store.locks.claim('tick', 61_000, 300_000), false)
+  await store.locks.release('tick', 200_000)
+  assert.equal(await store.locks.claim('tick', 61_000, 300_000), true)
 })
