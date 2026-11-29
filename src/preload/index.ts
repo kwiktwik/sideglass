@@ -69,8 +69,6 @@ contextBridge.exposeInMainWorld('api', {
   sendSms: invoke('sms:send'),
   exportHar: invoke('har:export'),
   saveCalls: invoke('calls:save'),
-  watcherStatus: invoke('watcher:status'),
-  configureWatcher: invoke('watcher:configure'),
   watch: invoke('watcher:watch'),
   openWatcher: invoke('watcher:open'),
   accountStatus: invoke('account:status'),

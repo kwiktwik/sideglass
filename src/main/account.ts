@@ -1,15 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { TokenCipher } from './watcher'
 import { enforcePlanLimits } from '../../cloud/src/billing-flag'
 import { promptToShow, type PromptLimits, type UpgradePromptId } from './prompts'
-import type { WatchOptions } from './watcher'
-import { watchRequestOf } from './watcher'
+import { watchRequestOf, type TokenCipher, type WatchOptions } from './watcher'
 import type { Exchange } from './proxy'
 
 /**
- * The desktop's Sideglass Cloud session. The token is stored the same way as the
- * watcher token: the OS keychain when it exists, otherwise a file only this user can read.
+ * The desktop's Sideglass Cloud session. The token is stored in the OS keychain when it
+ * exists, otherwise in a file only this user can read.
  * With no account file, nothing here contacts the network.
  */
 
@@ -99,6 +97,11 @@ export function loadAccount(file: string, cipher: TokenCipher): { token: string;
   } catch {
     return null
   }
+}
+
+/** The cloud dashboard (watches, tracked apps, changes) for the signed-in account's cloud, or the default one. */
+export function cloudDashboardUrl(file: string, cipher: TokenCipher): string {
+  return `${loadAccount(file, cipher)?.stored.origin || cloudOrigin()}/dashboard`
 }
 
 export function saveAccount(file: string, cipher: TokenCipher, stored: StoredAccount & { token: string }): void {

@@ -205,7 +205,7 @@ test('get_request decodes protobuf bodies by type after load_proto, or by field 
   assert.match(typed.requestBody, /not kept as bytes/)
 })
 
-test('watch_request passes the interval in the form the watcher checks', async () => {
+test('watch_request passes the interval in the form the cloud checks', async () => {
   const calls: unknown[][] = []
   const controller = withSession({}, { invoke: async (channel: string, args: unknown[]) => (calls.push([channel, ...args]), { id: 'w1', name: 'feed' }) })
   const { call } = await connect(controller)

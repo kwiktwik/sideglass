@@ -7,7 +7,7 @@ import { HmacBilling } from '../../cloud/src/billing'
 import { handle } from '../../cloud/src/http'
 import { LEGAL } from '../../cloud/src/legal'
 import { CloudService, type Mail } from '../../cloud/src/service'
-import { beginDeviceSignIn, clearAccount, dismissPrompt, loadAccount, pollDeviceSignIn, readAccount, signOutAccount, visiblePrompts } from './account'
+import { beginDeviceSignIn, clearAccount, cloudDashboardUrl, cloudOrigin, dismissPrompt, loadAccount, saveAccount, pollDeviceSignIn, readAccount, signOutAccount, visiblePrompts } from './account'
 import { promptToShow } from './prompts'
 import type { TokenCipher as Cipher } from './watcher'
 
@@ -71,6 +71,18 @@ test('an upgrade prompt can be dismissed for good, and it stays hidden when the 
     assert.equal(visiblePrompts(file, null, true).some((prompt) => prompt.id === 'share'), false)
     assert.equal(visiblePrompts(file, null, true).some((prompt) => prompt.id === 'watch'), true)
     assert.equal(visiblePrompts(file, null, false).length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the Watchers dashboard is on the signed-in cloud, or the default cloud when signed out', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-dashboard-'))
+  const file = join(dir, 'account.json')
+  try {
+    assert.equal(cloudDashboardUrl(file, cipher), `${cloudOrigin()}/dashboard`)
+    saveAccount(file, cipher, { origin: 'http://127.0.0.1:8787', email: 'a@example.com', token: 'sgt_x' })
+    assert.equal(cloudDashboardUrl(file, cipher), 'http://127.0.0.1:8787/dashboard')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

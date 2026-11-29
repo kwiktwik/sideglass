@@ -42,6 +42,14 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 - Add app → APK file has its own drop area and a **Choose APK files** button, and shows the result
   in the dialog. `docs/manual-tests.md` lists the hand-tested paths and their results.
 
+### Removed
+
+- The self-hosted API Watcher (the `thecurio-watcher` Cloudflare Worker). Watches now run only in
+  Sideglass Cloud: **Watch…** needs a signed-in account, **Watchers** opens the Cloud dashboard in
+  the browser, and the MCP tools `watcher_status` and `watcher_configure` are gone. The saved
+  watcher URL and token (`watcher.json`) are deleted on start. Desktop notifications for watch
+  changes went with it; use the Cloud's email or webhook alerts.
+
 ### Fixed
 
 - Add app → Play Store link showed a blank phone, so you could not sign in to Google Play from
