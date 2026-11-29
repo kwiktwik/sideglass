@@ -7,6 +7,7 @@ import { extractApkFiles, type ApkFacts } from './apk-facts'
 import { compareSessionCalls, screenAt } from './compare-sessions'
 import { Controller, parseVersionDiffRequest, type Host } from './controller'
 import { screenFromLog } from './logcat'
+import { appsUnderTest } from './session'
 import { createMcpServer } from './mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -75,7 +76,8 @@ test('two releases: endpoints, permissions, SDKs, screens and components added o
     assert.deepEqual(s.libraries, { added: [], removed: [], kept: 1 })
     assert.deepEqual(s.screens, { added: ['com.example.notes.paywall.Paywall'], removed: ['com.example.notes.Settings'], kept: 1 })
     assert.deepEqual(s.components.added, ['activity com.example.notes.paywall.Paywall', 'receiver com.example.notes.Boot'])
-    assert.deepEqual(s.exported.added, ['.Boot'])
+    assert.deepEqual(s.exported.added, ['com.example.notes.Boot'])
+    assert.deepEqual(s.exported.removed, [])
     assert.ok(s.strings.added.includes('Go premium today'))
     assert.ok(!s.strings.removed.includes('Save this note'))
 
@@ -139,6 +141,12 @@ test('session compare reports screens and the screen a new call was made on', ()
   assert.deepEqual(diff.screens, { added: ['com.example.notes.paywall.Paywall'], removed: ['com.example.notes.Settings'] })
   assert.equal(compareSessionCalls([call('/a', 1)], [call('/a', 1)]).screens, undefined)
   assert.equal(screenAt([{ at: 5, screen: 'A' }], 4), undefined)
+})
+
+test('screens are kept only for apps launched from Sideglass or seen in captured requests', () => {
+  const apps = appsUnderTest(['com.example.notes'], [{ app: 'com.example.shop' }, {}])
+  assert.deepEqual([...apps].sort(), ['com.example.notes', 'com.example.shop'])
+  assert.equal(apps.has('com.google.android.apps.nexuslauncher'), false)
 })
 
 test('logcat lines that start or show an activity name the screen', () => {

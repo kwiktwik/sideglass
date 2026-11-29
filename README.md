@@ -8,6 +8,16 @@ left; the phone is on the right, and you click and drag on it to use it.
 
 > Use it on apps you build, or apps you are allowed to test.
 
+![Sideglass: taps on the phone on the right, the API calls they cause on the left](docs/images/sideglass.gif)
+
+| Requests | Timeline |
+| --- | --- |
+| [![Requests: every call with method, status, app, host and path; the selected one's JSON response below](docs/images/requests.png)](docs/images/requests.png) | [![Timeline: each tap, swipe and typed text with a thumbnail of the phone, opened to the requests that followed](docs/images/timeline.png)](docs/images/timeline.png) |
+| **Code** | **Phone** |
+| [![Code: the app decompiled with jadx, searched for an API path, the Retrofit interface open at the match](docs/images/code.png)](docs/images/code.png) | [![Phone: the live screen with Launch, Hooks, Record and Add app above it](docs/images/phone.png)](docs/images/phone.png) |
+
+<sub>The Wikipedia app (F-Droid) browsing public articles. To make these again, see `scripts/readme-shots.mts`.</sub>
+
 ## What works (v0.1)
 
 - **Choose your phone** on first run. Switch any time from the device menu in the top bar (or ⚙):
@@ -31,9 +41,18 @@ left; the phone is on the right, and you click and drag on it to use it.
   "hide Google system traffic" switch.
 - **Timeline:** each tap, swipe, key and typed text, opened to the requests that followed within
   two seconds. Export HAR keeps that timeline in `_sideglass`.
+- **Notifications:** every notification the phone shows, push or scheduled, with app, channel, title and text, in
+  its own tab and in the Timeline. Each is linked to the latest request from that app in the 30 seconds before it. Read
+  from the phone's notification list once a second; what is showing at start is skipped.
 - **Refused TLS:** hosts that rejected our certificate, which usually means certificate
   pinning. On the rooted virtual phone, **Unpin** (or **Retry with unpinning**) restarts
   that app under Frida so those calls can be read.
+- **HTTP/3 (QUIC):** the proxy only carries TCP, so on a rooted phone Sideglass rejects UDP 443
+  (iptables, removed again on stop for a USB phone) and apps fall back to HTTP/2, which shows
+  up. The Phone bar says **QUIC off**, **QUIC off (IPv4 only)** when ip6tables did not take, or **QUIC not blocked** when the phone kernel has no
+  iptables filter table (the Redroid image on the lab box is one). `block_quic` turns it on or off.
+  Chrome also gets `--disable-quic` in its command-line file, which stays on the phone after Sideglass quits. Capturing real UDP/QUIC would take a MASQUE or SOCKS5 UDP
+  relay plus a QUIC terminator that trusts our CA; not built.
 - **Phone:** live H.264 video; press, drag, long-press, scroll, and type with the keyboard.
   If the video stream cannot start, it falls back to screenshots (click = tap, drag = swipe).
 - **Record:** **● Record** in the phone toolbar records the screen to a video; **■ Stop** asks where to
@@ -124,7 +143,8 @@ left; the phone is on the right, and you click and drag on it to use it.
 | [pnpm](https://pnpm.io) **11** (`corepack enable && corepack prepare pnpm@11 --activate`, or `npm i -g pnpm@11`) | `pnpm-workspace.yaml` approves the Electron, Frida and esbuild install scripts; older pnpm versions skip them |
 | Git | To clone |
 | macOS (Apple Silicon or Intel), Linux x86_64 with KVM, or Windows (untested) with hardware virtualisation on | Only for the **virtual phone**. A USB phone works anywhere adb does |
-| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. A `java` on `PATH` alone is not picked up |
+| Java 17+ via **Android Studio** (its bundled runtime is found automatically) or `JAVA_HOME` | Only when Sideglass has to download the Android SDK itself, and for **Clone app** and **Code**. A `java` on `PATH` also works |
+| About 9 GB free disk space | 1 GB for the SDK tools and 8 GB for the system image, emulator and the phone's data, on the disk that holds the SDK. Checked before each download |
 
 The Android SDK does not need to be installed beforehand. Setup uses `ANDROID_HOME` or Android
 Studio's SDK if it finds one; otherwise it downloads Google's command-line tools into
@@ -142,6 +162,10 @@ pnpm dev           # opens the app with hot reload
 The window opens on **Choose your phone**. Pick one and press **Continue** to reach the setup
 screen, which lists each step (SDK, certificate, proxy, phone, boot, root, trust) as it runs.
 If `pnpm dev` says Electron failed to install, run `node node_modules/electron/install.js` once.
+
+When a step fails because virtualisation is off, the disk is full, Java is missing or a proxy or
+firewall blocks the SDK download from `dl.google.com`, the setup screen names the cause and lists
+the fix for your OS under it; fix it and press **Try again**.
 
 ### Other commands
 
@@ -208,10 +232,11 @@ An agent can then drive the phone and read what it sent:
 
 | Group | Tools |
 |---|---|
-| Phone | `status`, `start_phone`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
+| Phone | `status`, `start_phone`, `block_quic`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
 | Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
-| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `rules` (block or mock), `timeline`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `ws_frames` (WebSocket messages), `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
+| Screens | `screen_map` (the screens visited, the taps between them, and per screen its screenshot, UI tree and calls; `capture` looks now, `export` writes JSON). The Screens tab draws the graph and exports PNG or JSON. Same activity and layout, text ignored, is the same screen. Screens are read after each tap, swipe or key, so a screen reached with no input shows up at the next input or on `capture` |
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
@@ -226,6 +251,9 @@ lab server, upload each file first and pass the id it returns, or a path under a
 curl -H "Authorization: Bearer $TOKEN" --data-binary @base.apk "https://lab.example.com/d/1/upload?name=base.apk"
 # {"id":"3f2c…"}
 ```
+
+WebSocket connections appear in the request list marked `ws`; select one for its **Messages** tab, or call
+`ws_frames` with its id. Only the newest 500 frames per connection are kept, and only for the live session.
 
 `get_request` with `decode: "proto"` shows a protobuf, gRPC or binary body as field numbers, or by
 type with `message_type` after `load_proto`. Binary bodies of other content types are kept for this

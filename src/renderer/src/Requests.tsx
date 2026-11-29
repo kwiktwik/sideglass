@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Exchange, ExchangeSummary, ProxyRule, SavedSession, SaveFormat, SaveLayout, SessionCompare } from '../../shared'
+import type { Exchange, ExchangeSummary, ProxyRule, SavedSession, SaveFormat, SaveLayout, SessionCompare, WsFrameView } from '../../shared'
 import { toCurl } from '../../main/curl'
 import { UpgradeNote } from './Account'
 import { codeQueryFor } from './codequery'
@@ -113,7 +113,8 @@ export function Requests({
   const [picked, setPicked] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [detail, setDetail] = useState<Exchange | null>(null)
-  const [pane, setPane] = useState<'response' | 'request' | 'headers'>('response')
+  const [pane, setPane] = useState<'response' | 'request' | 'headers' | 'messages'>('response')
+  const [frames, setFrames] = useState<WsFrameView[]>([])
   const [sessions, setSessions] = useState<SavedSession[]>([])
   const [sessionId, setSessionId] = useState('')
   const [rules, setRules] = useState<ProxyRule[]>([])
@@ -244,6 +245,14 @@ export function Requests({
     if (!selected) return setDetail(null)
     void window.api.getExchange(selected).then(setDetail)
   }, [selected, current?.state])
+  useEffect(() => {
+    if (!selected || !current?.websocket) return setFrames([])
+    void window.api.wsFrames(selected, schemaType || undefined).then(setFrames, () => setFrames([]))
+  }, [selected, current?.websocket, current?.frameCount, schemaType])
+  useEffect(() => {
+    if (current?.websocket) setPane('messages')
+    else setPane((p) => (p === 'messages' ? 'response' : p))
+  }, [current?.websocket, selected])
 
   return (
     <div className="requests">
@@ -607,7 +616,7 @@ export function Requests({
             </div>
           )}
           <nav className="subtabs">
-            {(['response', 'request', 'headers'] as const).map((p) => (
+            {((detail.websocket ? ['messages', 'headers'] : ['response', 'request', 'headers']) as readonly ('response' | 'request' | 'headers' | 'messages')[]).map((p) => (
               <button key={p} className={pane === p ? 'on' : ''} onClick={() => setPane(p)}>
                 {p[0].toUpperCase() + p.slice(1)}
               </button>
@@ -619,6 +628,22 @@ export function Requests({
               <Headers headers={detail.requestHeaders} />
               <h4>Response headers {detail.status && `(${detail.status} ${detail.statusMessage ?? ''})`}</h4>
               <Headers headers={detail.responseHeaders} />
+            </div>
+          )}
+          {pane === 'messages' && (
+            <div className="scroll">
+              {frames.length === 0 && <div className="empty">No messages yet{detail.frameCount ? ' kept' : ''}.</div>}
+              {frames.map((f) => (
+                <div key={f.n} className={`ws-frame ws-${f.direction}`}>
+                  <div className="ws-head">
+                    #{f.n} {f.direction === 'out' ? '↑ sent' : '↓ received'} · {new Date(f.at).toISOString().slice(11, 23)} · {f.size} B
+                    {f.binary ? ' · binary' : ''}
+                  </div>
+                  <pre className="body">{f.body || '(empty)'}</pre>
+                </div>
+              ))}
+              {(detail.frameCount ?? 0) > frames.length && frames.length > 0 && <div className="empty">Older messages beyond the last 500 were dropped.</div>}
+              {detail.closeCode !== undefined && <div className="empty">Closed {detail.closeCode} {detail.closeReason ?? ''}</div>}
             </div>
           )}
           {pane === 'request' && <pre className="scroll body">{decoded || pretty(detail.requestBody) || '(no body)'}</pre>}

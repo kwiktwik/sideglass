@@ -1,5 +1,8 @@
 import type { LogLine } from './main/logcat'
 import type { PhoneInput } from './main/timeline'
+import type { WsFrame } from './main/ws-frames'
+import type { ScreenMapData, ScreenNode } from './main/screen-map'
+import type { NotificationEntry } from './main/notifications'
 import type { ExchangeSummary, Exchange, TlsFailure } from './main/proxy'
 import type { ProxyRule } from './main/rules'
 import type { ReplayEdit } from './main/replay'
@@ -12,7 +15,7 @@ import type { StoreApp } from './main/store/fdroid'
 import type { UsbPhone } from './main/store/usb'
 import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
-import type { AccountSnapshot, DeviceSignIn } from './main/account'
+import type { AccountCapacity, AccountSnapshot, DeviceSignIn } from './main/account'
 import type { SessionCompare } from './main/compare-sessions'
 import type { VersionDiff } from './main/version-diff'
 import type { SavedVersion } from './main/versions'
@@ -22,7 +25,7 @@ import type { RecordingState } from './main/recorder'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
-export type { AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
+export type { AccountCapacity, AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
 export type { SavedVersion, VersionDiff }
 
 /** Two saved versions to diff, by id, and optionally the same flow captured on each (two saved session ids). */
@@ -36,7 +39,9 @@ export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
-export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
+export type WsFrameView = Omit<WsFrame, 'bytes'>
+export type { ScreenMapData, ScreenNode }
+export type { CloneOptions, CloneResult, LogLine, ExchangeSummary, Exchange, TlsFailure, Progress, StoreApp, UsbPhone, PhoneInput, NotificationEntry, ProxyRule, ReplayEdit, StorageEntry, Refusal, RefusalKind, HooksSnapshot, SaveFormat, SaveLayout }
 /** Where a save wrote, and how many requests made it into the file or folder. */
 export interface SaveResult {
   path: string
@@ -204,6 +209,7 @@ export interface Api {
   removeRule(id: string): Promise<ProxyRule[]>
   loadProto(): Promise<string[]>
   decodeSchema(id: string, side: 'request' | 'response', typeName: string): Promise<string>
+  wsFrames(id: string, messageType?: string): Promise<WsFrameView[]>
   sessions(): Promise<SavedSession[]>
   searchSessions(query: string): Promise<ExchangeSummary[]>
   loadSession(id: string): Promise<ExchangeSummary[]>
@@ -220,6 +226,17 @@ export interface Api {
   exportCode(pkg: string): Promise<{ path: string; count: number } | null>
   sendSms(device: Device, from: string, text: string): Promise<void>
   exportHar(): Promise<string | null>
+  /** The screens this session visited (or a saved session's), and the taps between them. */
+  screenMap(sessionId?: string): Promise<ScreenMapData>
+  /** One screen: its screenshot (base64 PNG), the elements it had and the calls it made. */
+  screenMapNode(id: string, sessionId?: string): Promise<{ node: ScreenNode; shot: string | null; requests: ExchangeSummary[] } | null>
+  /** Sessions with a saved screen map, newest first. */
+  screenMapSessions(): Promise<string[]>
+  /** Look at the phone now and add the screen to the map. */
+  captureScreenMap(): Promise<{ changed: boolean; node: string | null }>
+  exportScreenMapJson(sessionId?: string): Promise<string | null>
+  /** Save a PNG the window drew of the map. */
+  saveScreenMapPng(png: Uint8Array): Promise<string | null>
   /**
    * Write the given requests to a file the user picks.
    * `each` asks for a folder and writes one file per request. Cancelled dialogs return null.
@@ -239,6 +256,10 @@ export interface Api {
   accountSignOut(): Promise<{ revoked: boolean }>
   /** Open the billing provider's page for plan, cancel, invoices, and payment method. */
   accountPortal(): Promise<string>
+  /** Every cloud watch and tracked app, paused or not, and how many the plan keeps active. */
+  accountCapacity(): Promise<AccountCapacity>
+  /** Keep these watches and apps active and pause the rest. Refused over the plan's limits; nothing is deleted. */
+  accountChooseActive(choice: { watchIds: string[]; appIds: string[] }): Promise<AccountCapacity>
   /** Upgrade prompts still showing. Each sentence is the paid benefit. */
   accountPrompts(): Promise<{ id: UpgradePromptId; sentence: string }[]>
   /** Hide one upgrade prompt on this computer. */
@@ -291,6 +312,8 @@ export interface Api {
   on(channel: 'play-stage', cb: (stage: { stage: 'needs-user' | 'installing' | 'copying' | 'done'; message: string }) => void): () => void
   on(channel: 'logcat', cb: (lines: LogLine[]) => void): () => void
   on(channel: 'input', cb: (input: PhoneInput) => void): () => void
+  on(channel: 'screen-map', cb: (map: ScreenMapData) => void): () => void
+  on(channel: 'notification', cb: (n: NotificationEntry) => void): () => void
   on(channel: 'hooks-log', cb: (line: string) => void): () => void
   on(channel: 'hooks-state', cb: (snapshot: HooksSnapshot) => void): () => void
   on(channel: 'app-refusal', cb: (refusal: Refusal) => void): () => void

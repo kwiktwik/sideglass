@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { AccountSnapshot, UpgradePromptId } from '../../shared'
+import type { AccountCapacity, AccountSnapshot, UpgradePromptId } from '../../shared'
 
 function when(at: number | null): string {
   if (!at) return ''
@@ -20,12 +20,90 @@ function Bar({ label, used, limit }: { label: string; used: number; limit: numbe
   )
 }
 
+/** Watches paused for a reason other than the plan stay paused whatever is picked here. */
+function pickable(watch: AccountCapacity['watches'][number]): boolean {
+  return !watch.pauseReason || watch.pauseReason === 'plan'
+}
+
+/** After a downgrade: tick the watches and tracked apps that stay active. The rest are paused, not deleted. */
+function ChooseActive({ onSaved, onError }: { onSaved: () => void; onError: (message: string) => void }) {
+  const [capacity, setCapacity] = useState<AccountCapacity | null>(null)
+  const [watchIds, setWatchIds] = useState<string[]>([])
+  const [appIds, setAppIds] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    void window.api.accountCapacity().then((loaded) => {
+      setCapacity(loaded)
+      setWatchIds(loaded.watches.filter((watch) => !watch.paused).map((watch) => watch.id))
+      setAppIds(loaded.apps.filter((app) => !app.paused).map((app) => app.id))
+    }, (reason: Error) => onError(reason.message))
+  }, [])
+
+  if (!capacity) return <p className="muted">Loading…</p>
+  const toggle = (list: string[], id: string, on: boolean) => (on ? [...list, id] : list.filter((item) => item !== id))
+  const over = watchIds.length > capacity.limits.watches || appIds.length > capacity.limits.trackedApps
+  const save = async () => {
+    setSaving(true)
+    try {
+      await window.api.accountChooseActive({ watchIds, appIds })
+      onSaved()
+    } catch (reason) {
+      onError((reason as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <div className="choose-active">
+      {capacity.watches.length > 0 && (
+        <fieldset>
+          <legend>
+            Watches {watchIds.length} / {capacity.limits.watches} active
+          </legend>
+          {capacity.watches.map((watch) => (
+            <label key={watch.id} title={pickable(watch) ? undefined : watch.pauseDetail}>
+              <input
+                type="checkbox"
+                disabled={!pickable(watch)}
+                checked={watchIds.includes(watch.id)}
+                onChange={(e) => setWatchIds(toggle(watchIds, watch.id, e.target.checked))}
+              />{' '}
+              {watch.name}
+              {!pickable(watch) && <span className="muted"> (paused: {watch.pauseDetail})</span>}
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {capacity.apps.length > 0 && (
+        <fieldset>
+          <legend>
+            Tracked apps {appIds.length} / {capacity.limits.trackedApps} active
+          </legend>
+          {capacity.apps.map((app) => (
+            <label key={app.id}>
+              <input type="checkbox" checked={appIds.includes(app.id)} onChange={(e) => setAppIds(toggle(appIds, app.id, e.target.checked))} /> {app.packageName}
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {over && <p className="save-error">Your plan keeps fewer active. Untick some, or upgrade with Manage plan.</p>}
+      <div className="save-actions">
+        <button type="button" className="primary" disabled={over || saving} onClick={() => void save()}>
+          {saving ? 'Saving…' : 'Keep these active'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 /** Settings: who is signed in, the plan, and usage. Offline shows the last fetch. */
 export function AccountSettings() {
   const [account, setAccount] = useState<AccountSnapshot | null>(null)
   const [device, setDevice] = useState<{ userCode: string; deviceCode: string; interval: number } | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [choosing, setChoosing] = useState(false)
 
   const refresh = () => {
     void window.api.accountStatus().then(setAccount, (reason: Error) => setError(reason.message))
@@ -100,6 +178,25 @@ export function AccountSettings() {
                 </li>
               ))}
             </ul>
+          )}
+          {(account.pausedWatches.length > 0 || account.pausedApps.length > 0) && !account.offline && (
+            <>
+              <p className="muted">Nothing was deleted. Paused items keep their history and start again when you pick them or upgrade.</p>
+              {choosing ? (
+                <ChooseActive
+                  onSaved={() => {
+                    setChoosing(false)
+                    setError('')
+                    refresh()
+                  }}
+                  onError={setError}
+                />
+              ) : (
+                <button type="button" onClick={() => setChoosing(true)}>
+                  Choose which stay active
+                </button>
+              )}
+            </>
           )}
           <div className="save-actions">
             <button type="button" onClick={() => void window.api.accountPortal().catch((reason: Error) => setError(reason.message))}>

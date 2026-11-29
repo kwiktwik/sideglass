@@ -110,7 +110,8 @@ export async function extractApkFiles(paths: string[]): Promise<ApkFacts> {
   facts.urls = [...cleanUrls].sort()
   facts.paths = [...pathsFound].sort()
   facts.permissions = [...permissions].sort()
-  facts.exported = [...exported].sort()
+  // Qualified like components, so `.Boot` and `com.example.Boot` in two releases are the same export.
+  facts.exported = [...new Set([...exported].map((name) => qualifyName(name, facts.packageName ?? '')))].sort()
   facts.features = [...new Set(facts.features)].sort()
   facts.components = [...components].map((entry) => qualifyComponent(entry, facts.packageName ?? '')).sort()
   facts.screens = [...new Set(facts.components.filter((entry) => entry.startsWith('activity')).map((entry) => entry.slice(entry.indexOf(' ') + 1)))].sort()
@@ -122,15 +123,18 @@ export async function extractApkFiles(paths: string[]): Promise<ApkFacts> {
   return facts
 }
 
+/** `.Main` (or `Main`) in package com.example becomes `com.example.Main`. Unchanged without a package. */
+function qualifyName(name: string, pkg: string): string {
+  if (!pkg) return name
+  if (name.startsWith('.')) return `${pkg}${name}`
+  if (!name.includes('.')) return `${pkg}.${name}`
+  return name
+}
+
 /** `activity .Main` in package com.example becomes `activity com.example.Main`. */
 function qualifyComponent(entry: string, pkg: string): string {
   const space = entry.indexOf(' ')
-  const kind = entry.slice(0, space)
-  const name = entry.slice(space + 1)
-  if (!pkg) return entry
-  if (name.startsWith('.')) return `${kind} ${pkg}${name}`
-  if (!name.includes('.')) return `${kind} ${pkg}.${name}`
-  return entry
+  return `${entry.slice(0, space)} ${qualifyName(entry.slice(space + 1), pkg)}`
 }
 
 function keepString(value: string): boolean {

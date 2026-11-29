@@ -1,4 +1,4 @@
-import { LEGAL, POLICIES, type Policy } from './legal'
+import { LEGAL, LEGAL_REVIEWED, POLICIES, type Policy, type PolicyId } from './legal'
 import type { AlertChannel, ChangeEvent, JsonChange, Listing, Snapshot, TrackedApp } from './model'
 import { everyLabel } from './plans'
 
@@ -62,7 +62,8 @@ export function checkEmailPage(): string {
 }
 
 export function policyPage(policy: Policy): string {
-  return page(policy.title, `<h1>${escapeHtml(policy.title)}</h1><p class="muted">Version ${escapeHtml(policy.version)}</p>${policy.paragraphs.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join('')}`)
+  const draft = LEGAL_REVIEWED ? '' : '<p class="muted">Draft. This text has not had legal review yet.</p>'
+  return page(policy.title, `<h1>${escapeHtml(policy.title)}</h1><p class="muted">Version ${escapeHtml(policy.version)}</p>${draft}${policy.paragraphs.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join('')}`)
 }
 
 export function policies(): Policy[] {
@@ -80,6 +81,7 @@ export function dashboardPage(input: {
   tokens: { id: string; name: string; prefix: string; revokedAt: number | null }[]
   portalUrl: string
   billingEnabled?: boolean
+  legalOutdated?: PolicyId[]
 }): string {
   const bars = [
     bar('Watches', input.usage.watches, input.limits.watches),
@@ -88,7 +90,8 @@ export function dashboardPage(input: {
   const paused = [...input.pausedWatches.map((watch) => `<li>${escapeHtml(watch.name)} — ${escapeHtml(watch.reason)}</li>`), ...input.pausedApps.map((app) => `<li>${escapeHtml(app.packageName)} — ${escapeHtml(app.reason ?? 'Paused')}</li>`)].join('')
   return page(
     'Dashboard',
-    `<h1>${escapeHtml(input.email)}</h1>
+    `${input.legalOutdated?.length ? legalUpdateForm(input.legalOutdated) : ''}
+    <h1>${escapeHtml(input.email)}</h1>
     <p>Plan: <b>${escapeHtml(input.planName)}</b> <span class="muted">${escapeHtml(input.status)}</span></p>
     ${input.billingEnabled === false ? '<p class="muted">Every feature is included for now.</p>' : ''}
     ${bars}
@@ -103,6 +106,16 @@ export function dashboardPage(input: {
     <form method="post" action="/account/delete"><button>Delete account</button></form>
     <form method="post" action="/logout"><button>Sign out</button></form>`,
   )
+}
+
+function legalUpdateForm(outdated: PolicyId[]): string {
+  const links = POLICIES.filter((policy) => outdated.includes(policy.id)).map((policy) => `<a href="${policy.path}">${escapeHtml(policy.title.toLowerCase())}</a>`).join(', ')
+  return `<form method="post" action="/dashboard/legal">
+      <p>We updated the ${links}. Your account keeps working; accept the new version to keep it up to date.</p>
+      <label class="row"><input type="checkbox" name="accept" value="yes" required> I accept the current terms, privacy policy, and acceptable use policy.</label>
+      <input type="hidden" name="terms" value="${LEGAL.terms}"><input type="hidden" name="privacy" value="${LEGAL.privacy}"><input type="hidden" name="aup" value="${LEGAL.aup}">
+      <button type="submit">Accept</button>
+    </form>`
 }
 
 function bar(label: string, used: number, limit: number): string {

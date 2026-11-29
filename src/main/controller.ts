@@ -21,6 +21,7 @@ import { SessionAnalytics, type Analytics } from './analytics'
 import { parseWatchOptions, type TokenCipher } from './watcher'
 import {
   beginDeviceSignIn,
+  chooseActive,
   openWatchesUrl,
   cloudOrigin,
   createCloudWatch,
@@ -31,13 +32,14 @@ import {
   pushAnalysis,
   loadAccount,
   readAccount,
+  readCapacity,
   signOutAccount,
   visiblePrompts,
 } from './account'
 import { extractApkFiles } from './apk-facts'
 import { diffVersions, versionDiffJson, versionDiffMarkdown, versionDiffName, type VersionDiff, type VersionInput } from './version-diff'
 import { VersionStore } from './versions'
-import { enforcePlanLimits } from '../../cloud/src/billing-flag'
+import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { templatePath } from './url-template'
 
 export interface OpenFileOptions {
@@ -243,9 +245,11 @@ export class Controller {
     current.on('store-log', (l) => send('store-log', l))
     current.on('play-stage', (st) => send('play-stage', st))
     current.on('logcat', (lines) => send('logcat', lines))
+    current.on('notification', (n) => send('notification', n))
     current.on('hooks-log', (l) => send('hooks-log', l))
     current.on('hooks-state', (s) => send('hooks-state', s))
     current.on('app-refusal', (r) => send('app-refusal', r))
+    current.on('screen-map', (map) => send('screen-map', map))
     current.on('code-progress', (p) => send('code-progress', p))
     this.exchangeBatch?.discard()
     const batch = new Batcher<ExchangeSummary>((items) => send('exchanges', items))
@@ -281,6 +285,7 @@ export class Controller {
     if (!this.session) return null
     const input = this.session.timeline.add({ device, kind, label })
     this.host.send('input', input)
+    if (device === 'capture') this.session.screenMapSoon()
     return input.id
   }
 
@@ -363,6 +368,7 @@ export class Controller {
         this.exchangeBatch?.discard()
         current.proxy.clear()
         current.timeline.clear()
+        current.notifications?.clear()
       },
       'screen:tap': (device: Device, x: number, y: number) => {
         const id = this.note(device, 'tap', `Tap at ${this.point(device, x, y)}`)
@@ -459,6 +465,7 @@ export class Controller {
         return file ? req().loadProto(file) : []
       },
       'proto:decode': (id: string, side: 'request' | 'response', typeName: string) => req().decodeSchema(id, side, typeName),
+      'ws:frames': (id: string, messageType?: string) => req().wsFrames(id, messageType),
       'history:list': () => req().sessions(),
       'history:search': (query: string) => req().searchSessions(query),
       'history:load': (id: string) => req().loadSession(id),
@@ -491,6 +498,23 @@ export class Controller {
       'record:stop': () => this.saveRecording(),
       'sms:send': (device: Device, from: string, text: string) => req().sendSms(device, from, text),
       'har:export': () => this.exportHar(),
+      'screenmap:get': (sessionId?: string) => req().screenMapData(sessionId),
+      'screenmap:node': (id: string, sessionId?: string) => req().screenMapNode(String(id), sessionId),
+      'screenmap:sessions': () => req().screenMapSessions(),
+      'screenmap:capture': () => req().captureScreen(),
+      'screenmap:export-json': (sessionId?: string) => {
+        const doc = JSON.stringify(req().exportScreenMap(sessionId), null, 2)
+        return host.saveFile({ title: 'Export screen map', defaultName: `screen-map-${Date.now()}.json`, filterName: 'JSON', extensions: ['json'] }, (path) =>
+          writeFileSync(path, doc),
+        )
+      },
+      // The window draws the graph, so it sends the PNG bytes and the main process writes them where the user picks.
+      'screenmap:save-png': (png: Uint8Array) => {
+        if (!(png instanceof Uint8Array) || png.length < 8 || png.length > 50_000_000) throw new Error('That is not a PNG')
+        return host.saveFile({ title: 'Export screen map', defaultName: `screen-map-${Date.now()}.png`, filterName: 'PNG', extensions: ['png'] }, (path) =>
+          writeFileSync(path, png),
+        )
+      },
       'calls:save': async (ids: unknown, format: unknown, layout: unknown) => {
         const request = parseSaveRequest(ids, format, layout)
         const current = req()
@@ -556,6 +580,12 @@ export class Controller {
         const url = await openPortal(this.accountFile, host.tokenCipher)
         host.openExternal?.(url)
         return url
+      },
+      'account:capacity': () => readCapacity(this.accountFile, host.tokenCipher),
+      'account:choose-active': (choice: unknown) => {
+        const input = choice && typeof choice === 'object' ? (choice as { watchIds?: unknown; appIds?: unknown }) : {}
+        const ids = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])
+        return chooseActive(this.accountFile, host.tokenCipher, { watchIds: ids(input.watchIds), appIds: ids(input.appIds) })
       },
       'account:prompts': async () => {
         const account = await readAccount(this.accountFile, host.tokenCipher, fetch, { refresh: false })

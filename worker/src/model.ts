@@ -5,7 +5,10 @@ export interface User {
   email: string
   name: string | null
   createdAt: number
+  /** The policy versions this person accepted last. */
   legal: { terms: string; privacy: string; aup: string; acceptedAt: number }
+  /** Earlier acceptances, oldest first. Absent on accounts that never accepted a newer version. */
+  legalHistory?: User['legal'][]
   deletion: { requestedAt: number; dueAt: number } | null
 }
 

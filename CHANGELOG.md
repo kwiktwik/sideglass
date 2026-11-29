@@ -11,8 +11,13 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 ### Added
 
 - Version diff (**Versions** tab, MCP `diff_versions` and `list_versions`): save releases of an app from the phone or an APK file and see the endpoints, hosts, permissions, hardware features, SDKs, libraries, screens, components, flags, masked secrets and strings each one added or removed, plus a compare of the same flow captured on both versions (calls and screens). Exports JSON and Markdown. Saved sessions now record the screens shown. APK facts read the dex string table and string resources instead of raw bytes, so strings and paths carry no binary noise or class names; the cloud app diff uses the same module.
+- HTTP/3 handling: on a rooted phone, UDP 443 is rejected so QUIC apps fall back to TCP and show in the capture. The Phone bar shows **QUIC off** (or **QUIC not blocked**), `status` reports it, and a new `block_quic` MCP tool turns it on or off.
+- WebSocket frame capture (T-4): each connection now shows as a request, and its **Messages** tab lists every frame with direction, time, size and decoded body (JSON pretty-printed, binary as protobuf field numbers or by type with a loaded `.proto`). Handles masking, fragmentation, ping/pong, close and permessage-deflate; the newest 500 frames per connection are kept for the live session. New MCP tool `ws_frames`.
+- Settings → Sideglass Cloud: after a downgrade, "Choose which stay active" lists every cloud watch and tracked app with a checkbox. The plan's limit is shown and enforced by the server; unticked items are paused, not deleted.
+- Screen-flow map (T-2): a Screens tab and `screen_map` MCP tool. Each screen the app shows becomes one node (same activity and layout, text ignored) with its screenshot, UI tree and the calls it made; the taps between screens are the edges, in order. Saved with the session, exports as PNG and JSON.
+- Notifications tab and Timeline events: every notification the test phone shows (app, channel, title, text, time), found by polling `dumpsys notification` each second, with updates to the same notification merged and each linked to the request just before it and the input before that. MCP tool `notifications`.
 - Sideglass Cloud watches page (`/dashboard/watches`): every watch with its last check and the JSON fields or text lines each change touched, plus alert channels (email, Slack, webhook) you can add, test, and remove. **Watchers** in the desktop app opens it signed in, through a one-time link (`POST /v1/auth/web-link`, two minutes, session tokens only) minted from the saved account token.
-- Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `cloud/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
+- Plan limits are off by default (`ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts`, or `SIDEGLASS_BILLING=on` to enforce them). Every cloud feature is included until that switch is turned on.
 - Sideglass Cloud accounts: email magic link, Google and GitHub, a personal workspace, device-code sign-in from the desktop (token in the OS keychain, sign-out revokes it), workspace API tokens, entitlements, hosted checkout and billing portal, webhooks with a seven-day grace period, downgrade that pauses rather than deletes, versioned terms, deletion with an email, and an admin suspend that stops watches and cloud phones. The desktop app still runs with no account and no network, and Settings shows the last known plan when offline.
 - Tracked Play apps with listing snapshots and one change event per changed field, APK fact extraction and version diffs (obfuscated renames dropped, secrets masked), multi-tenant cloud watches with plan limits, host safety caps, encrypted credentials, alert channels, and a weekly digest that cites each change.
 - Desktop: Sideglass Cloud as a Watch… target, upgrade prompts at Watch, the device menu, and Share link, compare two saved sessions, and OpenAPI 3.1 export beside HAR, Postman, cURL and HTTP.
@@ -33,6 +38,12 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
   file and line only; never the message, function names, paths or anything captured. Native
   crash dumps stay on the computer. Release builds upload source maps for readable stacks.
 - CI runs on Windows too.
+- Setup failures name the cause and the fix: no virtualisation (BIOS VT-x/AMD-V, Windows
+  Hypervisor Platform, KVM), not enough disk space (how much, on which disk; checked before the
+  SDK and system image downloads), no Java (install a JDK 17+, set `JAVA_HOME`) and a blocked
+  SDK download (the `dl.google.com` URL to allow). The analytics `error_class` matches the message.
+- README: a GIF and screenshots of Requests, Timeline, Code and the phone, and
+  `scripts/readme-shots.mts` to make them again without a phone or a display.
 - Website in `website/` (Cloudflare Pages): download buttons that pick the installer for the
   visitor's OS from the latest GitHub Release, docs for setup, each tab, MCP, network exit and
   privacy, a slot for the demo video, and a Sideglass Cloud waitlist stored in our own D1 database.
