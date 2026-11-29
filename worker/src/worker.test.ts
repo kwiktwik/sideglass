@@ -1459,3 +1459,125 @@ test('an export is written to R2 and served by a signed link for 15 minutes', as
   await cloud.cron(CRONS.hourly, clock.t)
   assert.equal(bucket.objects.size, 0)
 })
+
+// --- review round 1: redirects keep credentials and host rules, deletion mail, rpm burst ---
+
+test('a redirect to another origin or down to http drops credentials and the body; same-origin keeps them', async () => {
+  const sent: { url: string; method: string; auth: string | null; cookie: string | null; key: string | null; accept: string | null; body: string | null }[] = []
+  const hops: Record<string, [number, string]> = {
+    'https://api.example.com/post': [302, 'https://other.example.net/landing'],
+    'https://api.example.com/keep': [307, 'https://api.example.com/kept'],
+    'https://api.example.com/307': [307, 'https://other.example.net/307'],
+    'https://api.example.com/down': [301, 'http://api.example.com/plain'],
+  }
+  const { cloud, mailer, clock } = scheduledSetup(async (input, init) => {
+    const url = String(input)
+    const headers = new Headers(init?.headers)
+    sent.push({ url, method: init?.method ?? 'GET', auth: headers.get('authorization'), cookie: headers.get('cookie'), key: headers.get('x-api-key'), accept: headers.get('accept'), body: typeof init?.body === 'string' ? init.body : null })
+    const hop = hops[url]
+    return hop ? new Response(null, { status: hop[0], headers: { location: hop[1] } }) : Response.json({ ok: true })
+  })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'creds@example.com')).token)
+  const headers = { authorization: 'Bearer secret-token', cookie: 'sid=abc', 'x-api-key': 'k-123', accept: 'application/json' }
+  const run = async (path: string, method = 'POST') => {
+    const { id } = await cloud.createWatch(who, { name: path, request: { method, url: `https://api.example.com/${path}`, headers, body: '{"q":1}' }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+    sent.length = 0
+    await patchWatch(cloud, who.workspace.id, id, { nextRunAt: clock.t })
+    await cloud.runDue(clock.t)
+    return sent.slice()
+  }
+
+  // 302 to another host: GET, no body, no credentials; other headers stay.
+  const [first, cross] = await run('post')
+  assert.deepEqual([first.auth, first.cookie, first.key, first.body], ['Bearer secret-token', 'sid=abc', 'k-123', '{"q":1}'])
+  assert.deepEqual(cross, { url: 'https://other.example.net/landing', method: 'GET', auth: null, cookie: null, key: null, accept: 'application/json', body: null })
+  // 307 on the same origin keeps the method, body and credentials.
+  const [, same] = await run('keep')
+  assert.deepEqual([same.url, same.method, same.auth, same.body], ['https://api.example.com/kept', 'POST', 'Bearer secret-token', '{"q":1}'])
+  // 307 to another origin: the body and credentials stay behind.
+  const [, cross307] = await run('307')
+  assert.deepEqual([cross307.url, cross307.auth, cross307.cookie, cross307.key, cross307.body], ['https://other.example.net/307', null, null, null, null])
+  // https to http on the same host is a downgrade: nothing secret goes in the clear.
+  const [, down] = await run('down', 'GET')
+  assert.deepEqual([down.url, down.auth, down.cookie, down.key], ['http://api.example.com/plain', null, null, null])
+})
+
+test('a redirect hop gets the block list, backoff and per-minute cap of its own host', async () => {
+  const requested: string[] = []
+  const { cloud, mailer, clock } = scheduledSetup(async (input) => {
+    const url = String(input)
+    requested.push(new URL(url).hostname)
+    if (url === 'https://api.example.com/to-blocked') return new Response(null, { status: 302, headers: { location: 'https://blocked.example.org/x' } })
+    if (url === 'https://api.example.com/to-busy') return new Response(null, { status: 302, headers: { location: 'https://busy.example.org/x' } })
+    if (url === 'https://api.example.com/to-backoff') return new Response(null, { status: 302, headers: { location: 'https://slow.example.org/x' } })
+    return Response.json({ ok: true })
+  })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'hops2@example.com')).token)
+  const ws = who.workspace.id
+  const runOnce = async (path: string) => {
+    const { id } = await cloud.createWatch(who, { name: path, request: { method: 'GET', url: `https://api.example.com/${path}`, headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+    requested.length = 0
+    await patchWatch(cloud, ws, id, { nextRunAt: clock.t })
+    await cloud.runDue(clock.t)
+    const [run] = await cloud.store.runs.list(ws, { watchId: id })
+    return { hosts: requested.slice(), error: run.error ?? '' }
+  }
+
+  await cloud.addBlock('admin-secret', 'blocked.example.org', 'abuse')
+  const blocked = await runOnce('to-blocked')
+  assert.deepEqual(blocked.hosts, ['api.example.com'])
+  assert.match(blocked.error, /block list/)
+
+  // The host already used its 100 calls this minute.
+  for (let i = 0; i < 100; i++) assert.equal(await cloud.store.hosts.take('busy.example.org', clock.t, clock.t - 59_999, 100), true)
+  const busy = await runOnce('to-busy')
+  assert.deepEqual(busy.hosts, ['api.example.com'])
+  assert.match(busy.error, /per-minute call limit/)
+
+  await cloud.store.hosts.putBackoff({ host: 'slow.example.org', until: clock.t + 60_000 })
+  const slow = await runOnce('to-backoff')
+  assert.deepEqual(slow.hosts, ['api.example.com'])
+  assert.match(slow.error, /backing off/)
+})
+
+test('the per-host cap holds when several watch alarms take a slot at the same moment', async () => {
+  // A D1 that waits on every statement, so the takes interleave as separate Durable Objects would.
+  const { store } = testStore(undefined, 10)
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  const taken = await Promise.all(Array.from({ length: 8 }, () => store.hosts.take('api.example.com', now, now - 59_999, 3)))
+  assert.equal(taken.filter(Boolean).length, 3)
+  // A minute later the window is clear again.
+  assert.equal(await store.hosts.take('api.example.com', now + 60_000, now + 1, 3), true)
+})
+
+test('a failed deletion email is retried by the queue, and the retry still has the address', async () => {
+  const { cloud, mailer, clock, queue } = scheduledSetup()
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'retry@example.com')).token)
+  const { dueAt } = await cloud.requestDeletion(who)
+  clock.t = dueAt + 1
+  await cloud.cron(CRONS.hourly, clock.t)
+  const send = mailer.send.bind(mailer)
+  mailer.send = async () => {
+    throw new Error('provider down')
+  }
+  // The consumer throws, so index.ts retries the message instead of acking it.
+  await assert.rejects(() => cloud.purgeUser(queue[0].userId), /provider down/)
+  assert.equal(await cloud.store.workspaces.byId(who.workspace.id), null)
+  assert.ok(await cloud.store.users.byId(who.user.id), 'the user row waits for the email')
+  mailer.send = send
+  assert.equal(await cloud.purgeUser(queue[0].userId), true)
+  assert.equal(mailer.sent.at(-1)?.to, 'retry@example.com')
+  assert.equal(await cloud.store.users.byId(who.user.id), null)
+})
+
+test('the cron route runs every job, old exports and the host window included', async () => {
+  const { cloud, mailer, clock, bucket } = scheduledSetup()
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'tick@example.com')).token)
+  await cloud.exportLink(who)
+  assert.equal(await cloud.store.hosts.take('api.example.com', clock.t, clock.t - 59_999, 1), true)
+  clock.t += 2 * 86_400_000
+  assert.equal(rows(cloud, 'host_hits').length, 1)
+  await cloud.tick(clock.t)
+  assert.equal(bucket.objects.size, 0)
+  assert.equal(rows(cloud, 'host_hits').length, 0)
+})

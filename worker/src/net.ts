@@ -204,29 +204,54 @@ function urlOf(input: RequestInfo | URL): URL {
   return new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
 }
 
+/** Request headers that carry credentials. They never follow a redirect to another origin or down to http. */
+export const CREDENTIAL_HEADERS = /^(authorization|proxy-authorization|cookie|cookie2|set-cookie|x-api-key|x-auth-token|api-key)$/i
+
+/**
+ * Called before each redirect hop is sent (not the first request, which the caller has
+ * already cleared). Throwing stops the follow, and the hop is never requested.
+ */
+export type HopGuard = (url: URL) => Promise<void>
+
+/** fetch, plus an optional guard for redirect hops. Still usable where a plain fetch is expected. */
+export type PublicFetch = (input: RequestInfo | URL, init?: RequestInit, beforeHop?: HopGuard) => Promise<Response>
+
 /**
  * Sends to a workspace-named address, one checked hop at a time. Every request goes out
  * with redirect: 'manual'. With init.redirect 'manual' or 'error' a 3xx comes back as it is
  * (alert webhooks); otherwise up to five redirects are followed, each target checked first.
+ * A hop to another origin, or from https to http, goes without the body and without
+ * credential headers, and stays that way for the hops after it.
  */
-export async function fetchPublic(send: typeof fetch, resolve: Resolver, input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+export async function fetchPublic(send: typeof fetch, resolve: Resolver, input: RequestInfo | URL, init: RequestInit = {}, beforeHop?: HopGuard): Promise<Response> {
   const follow = init.redirect !== 'manual' && init.redirect !== 'error'
   let url = urlOf(input)
   let method = init.method ?? 'GET'
   let body = init.body
+  let headers = new Headers(init.headers)
   for (let hop = 0; ; hop++) {
     await checkHop(url, resolve)
-    const response = await send(url.href, { ...init, method, body, redirect: 'manual' })
+    if (hop > 0 && beforeHop) await beforeHop(url)
+    const response = await send(url.href, { ...init, method, headers, body, redirect: 'manual' })
     const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null
     if (!follow || !location) return response
     if (hop >= MAX_HOPS) throw new TypeError('Too many redirects.')
     await response.body?.cancel()
-    url = new URL(location, url)
+    const next = new URL(location, url)
     // 303, and 301/302 after a POST, turn into a GET without a body, as browsers do.
     if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
       method = 'GET'
       body = undefined
     }
+    if (next.origin !== url.origin || (url.protocol === 'https:' && next.protocol === 'http:')) {
+      const kept = new Headers()
+      headers.forEach((value, name) => {
+        if (!CREDENTIAL_HEADERS.test(name)) kept.set(name, value)
+      })
+      headers = kept
+      body = undefined
+    }
+    url = next
   }
 }
 
@@ -257,11 +282,11 @@ async function capped(response: Response): Promise<Response> {
 }
 
 /** fetch for addresses a workspace controls: DoH-checked hops, a timeout and a size cap. */
-export function makePublicFetch(send: typeof fetch = (...args) => fetch(...args), resolve: Resolver = dnsResolve): typeof fetch {
-  return async (input, init = {}) => {
+export function makePublicFetch(send: typeof fetch = (...args) => fetch(...args), resolve: Resolver = dnsResolve): PublicFetch {
+  return async (input, init = {}, beforeHop) => {
     const timeout = AbortSignal.timeout(TIMEOUT_MS)
     const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout
-    return capped(await fetchPublic(send, resolve, input, { ...init, signal }))
+    return capped(await fetchPublic(send, resolve, input, { ...init, signal }, beforeHop))
   }
 }
 

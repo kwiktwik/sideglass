@@ -155,9 +155,11 @@ export interface Store {
   hosts: {
     backoff(host: string): Promise<HostBackoff | null>
     putBackoff(backoff: HostBackoff): Promise<void>
-    /** Calls to the host at or after `since`. */
-    hits(host: string, since: number): Promise<number>
-    hit(host: string, at: number): Promise<void>
+    /**
+     * Records a call at `at` only while the host has fewer than `cap` calls at or after `since`,
+     * in one statement, so watches on separate Durable Objects cannot all pass the check together.
+     */
+    take(host: string, at: number, since: number, cap: number): Promise<boolean>
     pruneHits(before: number): Promise<void>
   }
   channels: {
@@ -472,12 +474,11 @@ export function d1Store(binding: D1Database): Store {
     hosts: {
       backoff: async (host) => first(await db.select().from(t.hostBackoffs).where(eq(t.hostBackoffs.host, host))),
       putBackoff: (backoff) => upsert(t.hostBackoffs, backoff, t.hostBackoffs.host),
-      hits: async (host, since) => {
-        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.hostHits).where(and(eq(t.hostHits.host, host), gte(t.hostHits.at, since)))
-        return Number(row?.n ?? 0)
-      },
-      hit: async (host, at) => {
-        await db.insert(t.hostHits).values({ host, at })
+      take: async (host, at, since, cap) => {
+        const rows = await db.all(
+          sql`INSERT INTO host_hits (host, at) SELECT ${host}, ${at} WHERE (SELECT count(*) FROM host_hits WHERE host = ${host} AND at >= ${since}) < ${cap} RETURNING id`,
+        )
+        return rows.length > 0
       },
       pruneHits: async (before) => {
         await db.delete(t.hostHits).where(lt(t.hostHits.at, before))

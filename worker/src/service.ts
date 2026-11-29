@@ -6,7 +6,7 @@ import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret
 import { CloudError } from './errors'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
-import { assertPublicHost, dnsResolve, makePublicFetch, type Resolver } from './net'
+import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
   AlertChannel,
   AlertRule,
@@ -48,7 +48,7 @@ const EXPORT_KEEP_MS = 86_400_000
 const ALARM_SLACK_MS = 5 * 60_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const SENSITIVE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key)$/i
+const SENSITIVE = CREDENTIAL_HEADERS
 
 export interface Clock {
   now(): number
@@ -145,7 +145,7 @@ export class CloudService {
   readonly cronSecret: string
   readonly origin: string
   fetch: typeof fetch
-  outboundFetch: typeof fetch
+  outboundFetch: PublicFetch
   resolve: Resolver
   digest: DigestWriter | null
   private ticking: Promise<void> | null = null
@@ -616,14 +616,19 @@ export class CloudService {
     const due = await this.store.users.dueForDeletion(now)
     for (const user of due) {
       if (this.deletionQueue) await this.deletionQueue.send({ userId: user.id })
-      else await this.purgeUser(user.id, now)
+      else {
+        // Without a queue, a failed email leaves the user for the next hourly run to finish.
+        await this.purgeUser(user.id, now).catch((error: Error) => console.error(`deletion of ${user.id} failed: ${error.message}`))
+      }
     }
     return due.length
   }
 
   /**
-   * The deletion queue consumer: hard-deletes the account's rows, its R2 objects and its watch
-   * alarms, then sends the confirmation. Safe to run twice; a cancelled deletion is skipped.
+   * The deletion queue consumer: hard-deletes the account's workspaces, its R2 objects and its
+   * watch alarms, sends the confirmation, and only then removes the user row. A failed email
+   * throws, so the queue retries: the retry finds the user (with nothing left to erase) and
+   * sends again. A cancelled deletion, or one already finished, is skipped.
    */
   async purgeUser(userId: string, now = this.now()): Promise<boolean> {
     const user = await this.store.users.byId(userId)
@@ -633,14 +638,12 @@ export class CloudService {
       await this.store.eraseWorkspace(workspace.id)
     }
     await this.store.sessions.removeForUser(user.id)
+    await this.mailer?.send({
+      to: user.email,
+      subject: 'Your Sideglass account has been deleted',
+      text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
+    })
     await this.store.users.remove(user.id)
-    await this.mailer
-      ?.send({
-        to: user.email,
-        subject: 'Your Sideglass account has been deleted',
-        text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
-      })
-      .catch((error: Error) => console.error(`deletion mail failed: ${error.message}`))
     return true
   }
 
@@ -1081,13 +1084,11 @@ export class CloudService {
       await this.store.watches.put(watch)
       return false
     }
-    const recent = await this.store.hosts.hits(watch.host, now - 60_000 + 1)
-    if (recent >= this.hostRpm) {
+    if (!(await this.store.hosts.take(watch.host, now, now - 60_000 + 1, this.hostRpm))) {
       watch.nextRunAt = now + 60_000
       await this.store.watches.put(watch)
       return false
     }
-    await this.store.hosts.hit(watch.host, now)
     try {
       await this.runOne(workspace, watch, now)
     } catch (error) {
@@ -1096,6 +1097,22 @@ export class CloudService {
     }
     await this.store.watches.put(watch)
     return true
+  }
+
+  /**
+   * A watch's redirect leaves its saved host. The new host gets the same rules before it is
+   * called: the block list, its backoff, and its per-minute cap (a slot is taken for it).
+   */
+  private hopGuard(watch: Watch, now: number): HopGuard {
+    return async (url) => {
+      const host = url.hostname.toLowerCase()
+      if (await this.blocked(host)) throw new TypeError(`${watch.host} redirected to ${host}, which is on the Sideglass block list. The redirect was not followed.`)
+      const backoff = await this.store.hosts.backoff(host)
+      if (backoff && backoff.until > now) throw new TypeError(`${watch.host} redirected to ${host}, which is backing off after errors. The redirect was not followed.`)
+      if (!(await this.store.hosts.take(host, now, now - 60_000 + 1, this.hostRpm))) {
+        throw new TypeError(`${watch.host} redirected to ${host}, which is at its per-minute call limit. The redirect was not followed.`)
+      }
+    }
   }
 
   /** Sets or clears every alarm in the workspace, after a suspension changes. */
@@ -1522,7 +1539,7 @@ export class CloudService {
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
     try {
-      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' })
+      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now))
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
