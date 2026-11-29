@@ -12,6 +12,7 @@ export function loadSettings(file: string): Settings {
       usbSerial: typeof parsed.usbSerial === 'string' && parsed.usbSerial ? parsed.usbSerial : undefined,
       upstream: readUpstream(parsed.upstream),
       analytics: parsed.analytics === 'on' || parsed.analytics === 'off' ? parsed.analytics : undefined,
+      crashReports: parsed.crashReports === 'on' || parsed.crashReports === 'off' ? parsed.crashReports : undefined,
     }
   } catch {
     return {}

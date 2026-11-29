@@ -1,9 +1,10 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, Notification, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, nativeTheme, Notification, safeStorage, shell } from 'electron'
 import { Controller, unusedFolderIn, type Host } from './controller'
 import { Analytics, buildConfig, errorAreaForChannel, featureForChannel, featuresForMcpTool } from './analytics'
 import { classifyError, FEATURES } from './analytics-schema'
+import { CrashReports } from './crash-reports'
 import { startMcpHttp } from './mcp'
 import { appendLog, installQuietLog } from './quiet'
 import { Updater } from './updater'
@@ -27,6 +28,7 @@ function createWindow(): void {
     backgroundColor: windowColor(),
     webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: false, contextIsolation: true },
   })
+  window.webContents.on('render-process-gone', (_event, details) => crashReports.reportGone('renderer', details.reason))
   if (process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else void window.loadFile(join(__dirname, '../renderer/index.html'))
 }
@@ -37,85 +39,39 @@ const tokenCipher: TokenCipher = {
   decrypt: (stored) => safeStorage.decryptString(Buffer.from(stored, 'base64')),
 }
 
-let dashboard: BrowserWindow | null = null
-let dashboardOrigin = ''
-
-/** The dashboard is the worker's own web page, in its own window, with no access to Sideglass. */
-function openDashboard(target: string, origin: string): void {
-  // The navigation guard holds the origin it was made for. A new watcher URL gets a new window.
-  if (dashboard && !dashboard.isDestroyed() && dashboardOrigin !== origin) {
-    dashboard.destroy()
-    dashboard = null
-  }
-  if (dashboard && !dashboard.isDestroyed()) {
-    // A failed load would log the URL, and the URL carries the token in its fragment.
-    dashboard.loadURL(target).catch(() => undefined)
-    dashboard.show()
-    dashboard.focus()
-    return
-  }
-  const opened = new BrowserWindow({
-    width: 1200,
-    height: 820,
-    minWidth: 640,
-    minHeight: 480,
-    title: 'API Watcher',
-    backgroundColor: windowColor(),
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-  })
-  dashboard = opened
-  dashboardOrigin = origin
-  // The page holds the token, so it may only ever show the watcher's own origin: every
-  // navigation, redirect and frame navigation is checked, and a bad URL counts as foreign.
-  const sameOrigin = (url: string) => {
-    try {
-      return new URL(url).origin === origin
-    } catch {
-      return false
-    }
-  }
-  const guard = (event: { preventDefault(): void }, url: string) => {
-    if (!sameOrigin(url)) event.preventDefault()
-  }
-  opened.webContents.on('will-navigate', (event, url) => guard(event, url))
-  opened.webContents.on('will-redirect', (event, url) => guard(event, url))
-  opened.webContents.on('will-frame-navigate', (event) => guard(event, event.url))
-  // loadURL fires none of the above; if anything still lands elsewhere, close the window.
-  const leftOrigin = () => {
-    if (!opened.isDestroyed() && !sameOrigin(opened.webContents.getURL())) opened.destroy()
-  }
-  opened.webContents.on('did-navigate', leftOrigin)
-  opened.webContents.on('did-redirect-navigation', (_event, url) => {
-    if (!sameOrigin(url)) opened.destroy()
-  })
-  opened.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const external = new URL(url)
-      if (external.protocol === 'http:' || external.protocol === 'https:') {
-        // Never hand the token on: drop a fragment that carries it.
-        if (external.hash.includes('token')) external.hash = ''
-        void shell.openExternal(external.toString())
-      }
-    } catch {
-      // Not a URL: nothing to open.
-    }
-    return { action: 'deny' }
-  })
-  opened.on('closed', () => {
-    if (dashboard === opened) dashboard = null
-  })
-  opened.loadURL(target).catch(() => undefined)
-}
-
+// The analytics endpoint, set at build time. Crash reports use it too.
+const analyticsConfig = buildConfig(
+  typeof __SIDEGLASS_ANALYTICS_HOST__ === 'string' ? __SIDEGLASS_ANALYTICS_HOST__ : undefined,
+  typeof __SIDEGLASS_ANALYTICS_KEY__ === 'string' ? __SIDEGLASS_ANALYTICS_KEY__ : undefined,
+)
 // Opt-in analytics. No host or key at build time: `available` is false and nothing is ever sent.
 const analytics = new Analytics({
-  config: buildConfig(
-    typeof __SIDEGLASS_ANALYTICS_HOST__ === 'string' ? __SIDEGLASS_ANALYTICS_HOST__ : undefined,
-    typeof __SIDEGLASS_ANALYTICS_KEY__ === 'string' ? __SIDEGLASS_ANALYTICS_KEY__ : undefined,
-  ),
+  config: analyticsConfig,
   dataDir: app.getPath('userData'),
   appVersion: app.getVersion(),
   log: (line) => controller.log(line),
+})
+
+// Opt-in crash reports: same endpoint and build switch as analytics, its own answer (crash-reports.ts).
+const crashReports = new CrashReports({
+  config: analyticsConfig,
+  dataDir: app.getPath('userData'),
+  appRoots: [app.getAppPath(), `${app.getAppPath()}.unpacked`],
+  appVersion: app.getVersion(),
+  log: (line) => controller.log(line),
+})
+// Native crashes write a minidump on this computer only; it is never uploaded. Not started when
+// the user said no (or the build has no endpoint), so no dumps are made for nothing.
+if (crashReports.consent() !== 'off') crashReporter.start({ uploadToServer: false })
+// Monitor, not a handler: Electron's own "A JavaScript error occurred" behaviour stays as it was.
+process.on('uncaughtExceptionMonitor', (error) => crashReports.reportMain(error, 'uncaught_exception'))
+process.on('unhandledRejection', (reason) => {
+  crashReports.reportMain(reason, 'unhandled_rejection')
+  console.error('Unhandled rejection in the main process:', reason)
+})
+app.on('child-process-gone', (_event, details) => {
+  const kind = details.type === 'GPU' ? 'gpu' : details.type === 'Utility' ? 'utility' : 'other'
+  crashReports.reportGone(kind, details.reason)
 })
 
 const desktopHost: Host = {
@@ -163,7 +119,15 @@ const desktopHost: Host = {
     if (onClick) notification.on('click', onClick)
     notification.show()
   },
-  openDashboard,
+  openExternal: (url) => {
+    // The cloud names this URL. Only a web page may open: never file:, smb:, or an app scheme.
+    try {
+      const target = new URL(url)
+      if (target.protocol === 'http:' || target.protocol === 'https:') void shell.openExternal(target.toString())
+    } catch {
+      // Not a URL: nothing to open.
+    }
+  },
   tokenCipher,
   analytics,
 }
@@ -187,6 +151,18 @@ ipcMain.handle('analytics:state', () => analytics.snapshot())
 ipcMain.handle('analytics:set', (_, consent: unknown) =>
   analytics.setConsent(consent === 'on' ? 'on' : consent === 'off' ? 'off' : 'undecided'),
 )
+ipcMain.handle('crash:set', (_, consent: unknown) => {
+  crashReports.setConsent(consent === 'on' ? 'on' : consent === 'off' ? 'off' : 'undecided')
+  return analytics.snapshot()
+})
+ipcMain.handle('crash:report', (event, crash: unknown) => {
+  // Only the Sideglass window reports.
+  if (window && !window.isDestroyed() && event.sender === window.webContents) crashReports.reportRenderer(crash)
+})
+ipcMain.handle('crash:forced', () => {
+  const kind = process.env.SIDEGLASS_FORCE_CRASH
+  return kind === 'renderer' || kind === 'renderer-rejection' ? kind : null
+})
 ipcMain.handle('analytics:feature', (_, feature: unknown) => {
   // Only the fixed list; anything else from the window is ignored.
   if ((FEATURES as readonly unknown[]).includes(feature)) analytics.featureUsed(feature as (typeof FEATURES)[number])
@@ -213,7 +189,9 @@ app.whenReady().then(() => {
   appendLog(logFile, `Sideglass ${new Date().toISOString()}`)
   controller.init()
   analytics.track({ event: 'app_opened' })
+  crashReports.checkLastRun(app.getPath('crashDumps'))
   createWindow()
+  forceCrashForTesting()
   updater.start()
   // MCP for agents (Claude Code, Cursor...), on this computer only. SIDEGLASS_MCP=0 turns it off.
   if (process.env.SIDEGLASS_MCP !== '0') {
@@ -239,6 +217,26 @@ app.whenReady().then(() => {
     }, 3000)
   }
 })
+/**
+ * Hidden acceptance check for crash reports: SIDEGLASS_FORCE_CRASH=main | main-rejection |
+ * main-native | renderer | renderer-rejection | renderer-native crashes that process 5 s after start.
+ * (renderer and renderer-rejection are thrown by the window itself; see renderer/src/crash.ts.)
+ */
+class ForcedCrashError extends Error {
+  override name = 'ForcedCrashError'
+}
+function forceCrashForTesting(): void {
+  const kind = process.env.SIDEGLASS_FORCE_CRASH
+  if (!kind) return
+  controller.log(`SIDEGLASS_FORCE_CRASH=${kind}: crashing on purpose in 5 s`)
+  setTimeout(() => {
+    if (kind === 'main') throw new ForcedCrashError('Forced crash in the main process')
+    if (kind === 'main-rejection') void Promise.reject(new ForcedCrashError('Forced rejection in the main process'))
+    if (kind === 'main-native') process.crash()
+    if (kind === 'renderer-native' && window && !window.isDestroyed()) window.webContents.forcefullyCrashRenderer()
+  }, 5_000)
+}
+
 // Stop the session (hook host, frida-server, proxy routing) before the process exits, however
 // the app is quit. Cmd+Q and app.quit() skip 'window-all-closed', so 'before-quit' holds the
 // quit until the session is down, then lets it through.
@@ -250,7 +248,8 @@ function stopSessionThenQuit(): Promise<void> {
     // host and the proxy route before that clock starts.
     await controller.stop(8_000)
     // Send what is queued, if analytics is on. Never holds the quit for long.
-    await Promise.race([analytics.flush(), new Promise((r) => setTimeout(r, 2_000))])
+    await Promise.race([Promise.all([analytics.flush(), crashReports.flush()]), new Promise((r) => setTimeout(r, 2_000))])
+    crashReports.endedCleanly()
     stopped = true
     app.quit()
   })()
@@ -263,6 +262,7 @@ function stopSessionThenQuit(): Promise<void> {
 async function stopSessionForUpdate(): Promise<void> {
   updater.stop()
   await controller.stop(8_000)
+  crashReports.endedCleanly()
   stopped = true
 }
 app.on('window-all-closed', () => {

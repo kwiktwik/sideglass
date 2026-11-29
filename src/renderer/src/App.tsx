@@ -12,7 +12,7 @@ import { Timeline } from './Timeline'
 import { WatchersButton } from './Watch'
 import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
-import { AnalyticsPrompt, useAnalyticsState } from './Analytics'
+import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
 type Tab = 'requests' | 'timeline' | 'logs' | 'refused' | 'storage' | 'code'
 
@@ -99,8 +99,8 @@ export function App() {
     if (ready) void window.api.analyticsFeature(`tab_${tab}`).catch(() => undefined)
   }, [ready, tab])
 
-  const prompt = analytics?.available && analytics.consent === 'undecided' && (
-    <AnalyticsPrompt onAnswer={(consent) => void setAnalytics(consent)} />
+  const prompt = analytics && needsAnswer(analytics) && (
+    <AnalyticsPrompt state={analytics} onAnswer={(answers) => void setAnalytics(answers)} />
   )
 
   if (!settings) return null

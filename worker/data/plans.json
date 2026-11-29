@@ -1,0 +1,41 @@
+[
+  {
+    "id": "free",
+    "name": "Free",
+    "priceUsdMonthPerUser": 0,
+    "watches": 3,
+    "minIntervalSeconds": 3600,
+    "trackedApps": 2,
+    "listing": "weekly",
+    "historyDays": 7,
+    "alertsPerHour": 5,
+    "phones": 0,
+    "shareLinks": false
+  },
+  {
+    "id": "pro",
+    "name": "Pro",
+    "priceUsdMonthPerUser": 19,
+    "watches": 40,
+    "minIntervalSeconds": 60,
+    "trackedApps": 25,
+    "listing": "daily",
+    "historyDays": 90,
+    "alertsPerHour": 30,
+    "phones": 0,
+    "shareLinks": true
+  },
+  {
+    "id": "team",
+    "name": "Team",
+    "priceUsdMonthPerUser": 49,
+    "watches": 200,
+    "minIntervalSeconds": 10,
+    "trackedApps": 100,
+    "listing": "daily",
+    "historyDays": 365,
+    "alertsPerHour": 120,
+    "phones": 5,
+    "shareLinks": true
+  }
+]

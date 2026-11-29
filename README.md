@@ -68,13 +68,14 @@ left; the phone is on the right, and you click and drag on it to use it.
   It applies immediately and the phone keeps running. SSH needs OpenSSH on `PATH` and key-based
   login (`BatchMode`). A `~/.ssh/config` Host works, including a Cloudflare Tunnel `ProxyCommand`.
   Sideglass keeps a remote `cat` running on that session so the tunnel closes if Sideglass exits.
-- **Watch an API:** **Watch…** on a request hands it to an API Watcher service (a small Cloudflare
-  Worker you deploy) with an interval, every N seconds, minutes, hours or days. It re-sends the request
-  with its captured headers and keeps a diff each time the response changes, also while Sideglass is
-  closed. Ignore volatile JSON keys such as `timestamp`. **Watchers** opens its dashboard in a window,
-  and each change shows a desktop notification while Sideglass is open. Right-click **Watchers** to set
-  its URL and token. The token is encrypted with the OS keychain; where none is available (some
-  Linux setups) it is saved as plain text readable only by your user, and the setup panel says so.
+- **Watch an API:** **Watch…** on a request hands it to Sideglass Cloud (sign in from Settings) with
+  an interval, every N seconds, minutes, hours or days. The cloud re-sends the request with its
+  captured headers and keeps a diff each time the response changes, also while Sideglass is closed.
+  Ignore volatile JSON keys such as `timestamp`. Your plan sets the fastest interval and how many
+  watches you can have. **Watchers** opens the Cloud watches page in your browser, already signed
+  in as the desktop account: each watch, its last check, and the response changes it found. Add an
+  email, Slack, or webhook alert channel on that page to be told about changes; with no channel,
+  changes only show there.
 - **Saved sessions:** captures are kept in a local SQLite file. Search them, open one, or open
   a HAR file.
 - **Code:** decompile an installed app with [jadx](https://github.com/skylot/jadx) (Apache-2.0, downloaded on
@@ -213,7 +214,7 @@ An agent can then drive the phone and read what it sent:
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
-| API Watcher | `watcher_status`, `watcher_configure`, `watch_request` |
+| Watch | `watch_request` (needs a signed-in Sideglass Cloud account) |
 
 Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the
 lab server, upload each file first and pass the id it returns, or a path under a folder listed in
@@ -308,6 +309,11 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
 
 - Apps Google Play does not offer on the emulator's device profile cannot be installed from a link.
   Use an APK file or **From my phone** for those.
+- Sideglass taps the Play Store's button only when it reads **Install** or **Update** in English.
+  On a phone set to another language, the banner asks you to tap it yourself.
+- Not yet run on a device: a real Google sign-in on the virtual phone, a real USB phone, and
+  copying an app from an arm64 phone to the x86_64 virtual phone. Steps and results are in
+  [`docs/manual-tests.md`](docs/manual-tests.md).
 - Play Integrity verdicts that an app's server checks with Google cannot be changed, and a
   determined root, Frida or pinning check can still win. The phone panel names the refusal.
 - USB phones have no root: no hooks, no unpinning, no per-app tagging, HTTPS bodies only for
@@ -326,11 +332,19 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
   without them the installers are unsigned (macOS then needs `xattr -cr /Applications/Sideglass.app`,
   and Windows SmartScreen warns). The app updates itself from GitHub Releases and asks before
   restarting. Windows setup has fixes but has not yet been run end to end on Windows 11.
+- Usage analytics and crash reports are opt-in, asked on first run and changeable in Settings;
+  off means no such network calls at all. What is and is never sent: [docs/analytics.md](docs/analytics.md).
 
 ## Roadmap
 
 1. Harden the hook agent: Flutter pinning, per-app script choices
 2. A full Windows 11 run (`pnpm smoke`) and the first signed release
+
+## Website
+
+The public site (downloads, docs, Sideglass Cloud waitlist) is in [`website/`](website): static
+files and two Cloudflare Pages Functions. How to run and deploy it is in
+[`website/README.md`](website/README.md). The docs pages there follow this README; change both together.
 
 ## Contributing
 

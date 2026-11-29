@@ -12,12 +12,16 @@ import type { StoreApp } from './main/store/fdroid'
 import type { UsbPhone } from './main/store/usb'
 import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
-import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
+import type { AccountSnapshot, DeviceSignIn } from './main/account'
+import type { SessionCompare } from './main/compare-sessions'
+import type { UpgradePromptId } from './main/prompts'
+import type { IntervalUnit, WatchCreated, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
-export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
+export type { AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
+export type { IntervalUnit, WatchCreated, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
 export type { CodeHit, CodeIndex, CodeProgress, CodeSearch, CodeSearchOptions }
@@ -44,6 +48,8 @@ export interface Settings {
   upstream?: Upstream
   /** Opt-in analytics. Missing means the user has not been asked yet: nothing is sent. */
   analytics?: 'on' | 'off'
+  /** Opt-in crash reports, asked beside analytics. Missing means not asked yet: nothing is sent. */
+  crashReports?: 'on' | 'off'
 }
 export type { Feature }
 export type AnalyticsConsent = 'undecided' | 'on' | 'off'
@@ -51,6 +57,17 @@ export interface AnalyticsState {
   /** False when this build has no analytics endpoint (or in a lab browser): never ask. */
   available: boolean
   consent: AnalyticsConsent
+  /** The crash report answer (docs/analytics.md, "Crash reports"). Same endpoint, its own switch. */
+  crashReports: AnalyticsConsent
+}
+/** An uncaught error or unhandled rejection in the window. Main scrubs it; the message never leaves. */
+export interface RendererCrash {
+  kind: 'error' | 'rejection'
+  name?: string
+  message?: string
+  stack?: string
+  /** The window's `_posthogChunkIds` (stack → chunk id), for symbolication. */
+  chunkIds?: Record<string, string>
 }
 /**
  * Network exit for captured traffic. `ssh` keeps a SOCKS tunnel open to another machine
@@ -127,6 +144,12 @@ export interface Api {
   setAnalytics(consent: AnalyticsConsent): Promise<AnalyticsState>
   /** Note that a tab was opened, for feature_first_used. Sent once per feature, only when analytics is on. */
   analyticsFeature(feature: Feature): Promise<void>
+  /** Save the user's crash report answer. */
+  setCrashReports(consent: AnalyticsConsent): Promise<AnalyticsState>
+  /** Report an uncaught error in the window. Sent only when crash reports are on. */
+  reportCrash(crash: RendererCrash): Promise<void>
+  /** Which forced crash the window should cause (SIDEGLASS_FORCE_CRASH), for the acceptance check. Null normally. */
+  forcedCrash(): Promise<'renderer' | 'renderer-rejection' | null>
   /** Saves and applies the network exit at once, without restarting the session. */
   setUpstream(upstream: Upstream): Promise<UpstreamSetResult>
   upstreamState(): Promise<UpstreamState>
@@ -191,14 +214,30 @@ export interface Api {
    * `each` asks for a folder and writes one file per request. Cancelled dialogs return null.
    */
   saveCalls(ids: string[], format: SaveFormat, layout: SaveLayout): Promise<SaveResult | null>
-  /** The API Watcher's URL, and whether a token is saved. The token itself stays in the main process. */
-  watcherStatus(): Promise<WatcherStatus>
-  /** Check the URL and token against the watcher, then save them. An empty token keeps the saved one. */
-  configureWatcher(url: string, token: string): Promise<WatcherStatus>
-  /** Hand a captured request to the watcher, to re-send on an interval and diff the responses. */
+  /** Hand a captured request to Sideglass Cloud, to re-send on an interval and diff the responses. Needs sign-in. */
   watch(id: string, options: WatchOptions): Promise<WatchCreated>
-  /** Open the watcher dashboard in its own window, at one watch if given. */
-  openWatcher(watchId?: string): Promise<void>
+  /** Open the Sideglass Cloud dashboard in the browser. Returns its URL. */
+  openWatcher(): Promise<string>
+  /** Sideglass Cloud account. Signed out, this does not use the network. Offline, it is the last entitlements and when they were fetched. */
+  accountStatus(): Promise<AccountSnapshot>
+  /** Start a device-code sign-in and open the browser. */
+  accountStart(): Promise<DeviceSignIn>
+  /** One poll of a device-code sign-in. Pending until the browser approves it. */
+  accountPoll(deviceCode: string): Promise<AccountSnapshot | { pending: true }>
+  /** Delete the local token and revoke it on the server. Offline still deletes the local token. */
+  accountSignOut(): Promise<{ revoked: boolean }>
+  /** Open the billing provider's page for plan, cancel, invoices, and payment method. */
+  accountPortal(): Promise<string>
+  /** Upgrade prompts still showing. Each sentence is the paid benefit. */
+  accountPrompts(): Promise<{ id: UpgradePromptId; sentence: string }[]>
+  /** Hide one upgrade prompt on this computer. */
+  accountDismiss(id: UpgradePromptId): Promise<{ id: UpgradePromptId; sentence: string }[]>
+  /** Added, removed, and changed calls between two saved sessions. Local history only. */
+  compareSessions(a: string, b: string): Promise<SessionCompare>
+  /** A cloud share link for these calls. The server refuses it when the plan does not include one. */
+  shareCalls(title: string, calls: { method: string; host: string; path: string }[]): Promise<{ url: string }>
+  /** Extract an installed app and send the facts to Sideglass Cloud. confirmed must be true. */
+  analyseApp(pkg: string, confirmed: boolean): Promise<{ id: string }>
   /** Whether the phone's screen is being recorded. Null before the phone is up. */
   recordingState(): Promise<RecordingState | null>
   startRecording(): Promise<RecordingState>

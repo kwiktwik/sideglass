@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import type { Exchange, IntervalUnit, WatchCreated, WatcherStatus } from '../../shared'
+import type { AccountSnapshot, Exchange, IntervalUnit, WatchCreated } from '../../shared'
+import { UpgradeNote } from './Account'
 
 const UNITS: { id: IntervalUnit; label: string }[] = [
   { id: 'sec', label: 'seconds' },
@@ -13,64 +14,10 @@ function defaultName(detail: Exchange): string {
   return `${detail.method} ${detail.host}${path}`
 }
 
-/** URL and token of the watcher worker. The saved token is never shown again; leave it empty to keep it. */
-export function WatcherSetup({ status, onSaved }: { status: WatcherStatus; onSaved: (status: WatcherStatus) => void }) {
-  const [url, setUrl] = useState(status.url)
-  const [token, setToken] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const save = async () => {
-    setBusy(true)
-    setError('')
-    try {
-      onSaved(await window.api.configureWatcher(url, token))
-      setToken('')
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <div className="watch-setup">
-      <p className="muted small">
-        The API Watcher is a separate service (the <code>thecurio-watcher</code> Cloudflare Worker). It re-sends a request on a schedule and
-        keeps a diff each time the response changes, even while Sideglass is closed.
-      </p>
-      <label>
-        <span>Watcher URL</span>
-        <input value={url} placeholder="https://thecurio-watcher.….workers.dev" spellCheck={false} onChange={(e) => setUrl(e.target.value)} />
-      </label>
-      <label>
-        <span>Token</span>
-        <input
-          type="password"
-          value={token}
-          placeholder={status.hasToken ? 'Saved for the saved URL. Leave empty to keep it.' : 'WATCHER_TOKEN'}
-          autoComplete="off"
-          onChange={(e) => setToken(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && void save()}
-        />
-      </label>
-      {!status.encrypted && (
-        <p className="muted small">
-          This system has no keychain available, so the token is saved as plain text in Sideglass's data folder, readable only by your user.
-        </p>
-      )}
-      {error && <p className="save-error">{error}</p>}
-      <div className="save-actions">
-        <button type="button" className="primary" disabled={busy || !url.trim()} onClick={() => void save()}>
-          {busy ? 'Checking…' : 'Save'}
-        </button>
-      </div>
-    </div>
-  )
-}
-
-/** Hand the selected request to the watcher: how often, and which JSON keys to ignore. */
+/** Hand the selected request to Sideglass Cloud: how often, and which JSON keys to ignore. */
 export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () => void }) {
-  const [status, setStatus] = useState<WatcherStatus | null>(null)
-  const [setup, setSetup] = useState(false)
+  const [account, setAccount] = useState<AccountSnapshot | null>(null)
+  const [prompt, setPrompt] = useState<string | null>(null)
   const [name, setName] = useState(defaultName(detail))
   const [value, setValue] = useState('5')
   const [unit, setUnit] = useState<IntervalUnit>('min')
@@ -80,7 +27,8 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
   const [created, setCreated] = useState<WatchCreated | null>(null)
 
   useEffect(() => {
-    void window.api.watcherStatus().then(setStatus)
+    void window.api.accountStatus().then(setAccount)
+    void window.api.accountPrompts().then((prompts) => setPrompt(prompts.find((item) => item.id === 'watch')?.sentence ?? null))
   }, [])
   useEffect(() => {
     setName(defaultName(detail))
@@ -104,44 +52,42 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
     }
   }
 
-  if (!status) return null
-  const configured = Boolean(status.url && status.hasToken)
+  if (!account) return null
+  const ready = account.signedIn
   return (
     <div className="watch-panel">
       <div className="watch-head">
         <b>Watch this request</b>
-        {configured && (
-          <button type="button" className="link" onClick={() => setSetup((open) => !open)}>
-            Watcher settings
-          </button>
-        )}
         <button type="button" className="close" onClick={onClose}>
           ×
         </button>
       </div>
-      {(!configured || setup) && (
-        <WatcherSetup
-          status={status}
-          onSaved={(next) => {
-            setStatus(next)
-            setSetup(false)
+      {prompt && (
+        <UpgradeNote
+          id="watch"
+          sentence={prompt}
+          onDismiss={() => {
+            setPrompt(null)
+            void window.api.accountDismiss('watch')
           }}
         />
       )}
-      {configured && !setup && created && (
+      {!ready && <p className="muted small">Watches run in Sideglass Cloud. Sign in from Settings to watch a request.</p>}
+      {ready && created && (
         <div className="watch-done">
           <span>
-            Watching <b>{created.name}</b>. The first response is the baseline.
+            Watching <b>{created.name}</b>. The first response is the baseline. Add an email, Slack, or webhook alert on the watches page to hear
+            about changes.
           </span>
-          <button type="button" className="primary" onClick={() => void window.api.openWatcher(created.id)}>
-            Open dashboard
+          <button type="button" className="primary" onClick={() => void window.api.openWatcher()}>
+            Open watches and alerts
           </button>
           <button type="button" onClick={() => setCreated(null)}>
             Watch again
           </button>
         </div>
       )}
-      {configured && !setup && !created && (
+      {ready && !created && (
         <div className="watch-form">
           <label>
             <span>Name</span>
@@ -165,8 +111,8 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
             <input value={ignore} placeholder="timestamp, requestId" spellCheck={false} onChange={(e) => setIgnore(e.target.value)} />
           </label>
           <p className="muted small">
-            The watcher sends this request with its captured headers, including any login token or cookie, and stores them on the watcher.
-            Shortest interval is 10 seconds.
+            Sideglass Cloud sends this request on the schedule with its captured headers, including any login token or cookie. Your plan sets the
+            fastest check and how many watches you can have.
           </p>
           {error && <p className="save-error">{error}</p>}
           <div className="save-actions">
@@ -183,44 +129,15 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
   )
 }
 
-/** Top-bar button: opens the dashboard window, or asks for the watcher's URL and token first. */
+/** Top-bar button: opens the Sideglass Cloud watches page (watches, their changes, alert channels) in the browser, signed in. */
 export function WatchersButton() {
-  const [dialog, setDialog] = useState<WatcherStatus | null>(null)
   const [error, setError] = useState('')
-  const open = async () => {
-    const status = await window.api.watcherStatus()
-    if (!status.url || !status.hasToken) return setDialog(status)
-    await window.api.openWatcher().catch((e: Error) => setError(e.message))
-  }
   return (
-    <>
-      <button title={error || 'Open the API Watcher dashboard. Right-click for its settings.'} onClick={() => void open()} onContextMenu={(e) => {
-        e.preventDefault()
-        void window.api.watcherStatus().then(setDialog)
-      }}>
-        Watchers
-      </button>
-      {dialog && (
-        <div className="modal-back" onClick={() => setDialog(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <b>API Watcher</b>
-              <button className="close" onClick={() => setDialog(null)}>
-                ×
-              </button>
-            </div>
-            <div className="modal-body">
-              <WatcherSetup
-                status={dialog}
-                onSaved={() => {
-                  setDialog(null)
-                  void window.api.openWatcher()
-                }}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-    </>
+    <button
+      title={error || 'Open your watches, their changes, and alert channels in Sideglass Cloud'}
+      onClick={() => void window.api.openWatcher().then(() => setError(''), (e: Error) => setError(e.message))}
+    >
+      Watchers
+    </button>
   )
 }

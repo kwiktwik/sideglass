@@ -118,7 +118,8 @@ export class Analytics {
   }
 
   snapshot(): AnalyticsState {
-    return { available: this.available, consent: this.consent() }
+    const crashReports = this.available ? (loadSettings(this.settingsFile).crashReports ?? 'undecided') : 'off'
+    return { available: this.available, consent: this.consent(), crashReports }
   }
 
   /** Save the user's answer. Off drops anything waiting and forgets the install id. */
@@ -206,22 +207,7 @@ export class Analytics {
       if (this.consent() === 'off') this.queue = []
       return
     }
-    const send = this.fetcher ?? globalThis.fetch
-    while (this.queue.length) {
-      const batch = this.queue.splice(0, BATCH_LIMIT)
-      try {
-        const response = await send(`${this.config.host}/batch/`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ api_key: this.config.key, batch }),
-          signal: AbortSignal.timeout(10_000),
-        })
-        if (!response.ok) this.log(`Analytics: the server answered ${response.status}`)
-      } catch {
-        // Offline or blocked: the events are dropped, never retried forever or written to disk.
-        this.log('Analytics: could not send')
-      }
-    }
+    while (this.queue.length) await postBatch(this.config, this.queue.splice(0, BATCH_LIMIT), this.fetcher, this.log, 'Analytics')
   }
 
   private schedule(): void {
@@ -261,6 +247,29 @@ export class Analytics {
     if (!this.state) return
     mkdirSync(dirname(this.stateFile), { recursive: true })
     writeFileSync(this.stateFile, JSON.stringify(this.state, null, 2))
+  }
+}
+
+/** Post events in PostHog's /batch/ format. Failures are logged and dropped, never retried or written to disk. */
+export async function postBatch(
+  config: AnalyticsConfig,
+  batch: unknown[],
+  fetcher: typeof fetch | undefined,
+  log: (line: string) => void,
+  label: string,
+): Promise<void> {
+  const send = fetcher ?? globalThis.fetch
+  try {
+    const response = await send(`${config.host}/batch/`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ api_key: config.key, batch }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!response.ok) log(`${label}: the server answered ${response.status}`)
+  } catch {
+    // Offline or blocked: the events are dropped.
+    log(`${label}: could not send`)
   }
 }
 
@@ -332,7 +341,6 @@ const MCP_TOOL_FEATURES: Record<string, Feature> = {
   search_code: 'code_search',
   export_code: 'code_export',
   watch_request: 'watcher',
-  watcher_configure: 'watcher',
   start_recording: 'recording',
   clone_app: 'clone',
   install_apk: 'apk_install',

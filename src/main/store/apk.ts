@@ -2,6 +2,8 @@ import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Adb } from '../adb'
 
+export { isPackageName } from './package-name'
+
 /** Every APK file of an installed app (base plus splits), as `pm path` lists them. */
 export async function apkPaths(adb: Adb, pkg: string, signal?: AbortSignal): Promise<string[]> {
   let out = ''
@@ -62,5 +64,3 @@ export async function installApks(adb: Adb, paths: string[], installer?: string,
     return `${out.trim().split('\n').pop() ?? ''} (replaced a differently signed copy)`
   }
 }
-
-export const isPackageName = (s: string) => /^[a-zA-Z][\w]*(\.[a-zA-Z_][\w]*)+$/.test(s)

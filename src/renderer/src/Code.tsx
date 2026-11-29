@@ -40,6 +40,8 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
   const [filter, setFilter] = useState('')
   const [exported, setExported] = useState('')
   const [exporting, setExporting] = useState(false)
+  const [analyseRight, setAnalyseRight] = useState(false)
+  const [analysing, setAnalysing] = useState(false)
   const pendingSearch = useRef<string | null>(null)
   const pkgRef = useRef(pkg)
   pkgRef.current = pkg
@@ -238,6 +240,26 @@ export function Code({ focusApp, request }: { focusApp: string | null; request: 
             {exporting ? 'Exporting…' : 'Export…'}
           </button>
         )}
+        <label className="check" title="Required before an APK can be analysed">
+          <input type="checkbox" checked={analyseRight} onChange={(event) => setAnalyseRight(event.target.checked)} /> I have the right to analyse this app
+        </label>
+        <button
+          type="button"
+          disabled={!pkg || !analyseRight || analysing}
+          onClick={() => {
+            setAnalysing(true)
+            setError('')
+            void window.api
+              .analyseApp(pkg, true)
+              .then(
+                () => setExported('Sent to Sideglass Cloud.'),
+                (reason: Error) => setError(reason.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')),
+              )
+              .finally(() => setAnalysing(false))
+          }}
+        >
+          {analysing ? 'Analysing…' : 'Analyse on Cloud'}
+        </button>
         {jobProgress && (
           <span className="code-progress">
             {jobProgress.percent !== undefined && <progress max={100} value={jobProgress.percent} />}

@@ -17,11 +17,14 @@ const NO_INDEX = 0xffffffff
 const TYPE_REFERENCE = 0x01
 const TYPE_STRING = 0x03
 const TYPE_DYNAMIC_REFERENCE = 0x07
+const TYPE_INT_BOOLEAN = 0x12
 
 /** android:* attributes we touch, by resource id (names can be stripped by obfuscators). */
 const ATTR_IDS: Record<number, string> = {
   0x01010001: 'label',
   0x01010003: 'name',
+  0x01010010: 'exported',
+  0x0101021c: 'versionName',
   0x01010004: 'manageSpaceActivity',
   0x01010006: 'permission',
   0x01010007: 'readPermission',
@@ -59,6 +62,8 @@ interface Attr {
   value: string | null
   /** A resource id, when the value is a reference such as @string/provider_authority. */
   ref: number | null
+  /** Set when the typed value is a boolean (android:exported). Null for other types. */
+  bool: boolean | null
 }
 
 interface Element {
@@ -230,7 +235,9 @@ function parse(buf: Buffer): Doc {
         const ref = dataType === TYPE_REFERENCE || dataType === TYPE_DYNAMIC_REFERENCE ? data : null
         const rawText = raw !== NO_INDEX ? str(raw) : null
         const value = ref !== null ? null : rawText !== null ? rawText : dataType === TYPE_STRING ? str(data) : null
-        attrs.push({ offset, name, value, ref })
+        // Android writes true as any non-zero int. False is 0.
+        const bool = dataType === TYPE_INT_BOOLEAN ? data !== 0 : null
+        attrs.push({ offset, name, value, ref, bool })
       }
       elements.push({ name: str(buf.readUInt32LE(ext + 4)) ?? '', parent: stack.at(-1) ?? -1, attrs })
       stack.push(elements.length - 1)
@@ -245,6 +252,31 @@ function parse(buf: Buffer): Doc {
 /** Every element and its attribute values (string values only), for checks and tests. */
 export function manifestValues(axml: Buffer): { element: string; attrs: Record<string, string | null> }[] {
   return parse(axml).elements.map((e) => ({ element: e.name, attrs: Object.fromEntries(e.attrs.map((a) => [a.name, a.value])) }))
+}
+
+export interface ManifestNode {
+  element: string
+  attrs: Record<string, string | null>
+  bools: Record<string, boolean>
+  children: ManifestNode[]
+}
+
+/** The manifest as a tree, including boolean attributes such as android:exported. */
+export function manifestTree(axml: Buffer): ManifestNode[] {
+  const { elements } = parse(axml)
+  const nodes: ManifestNode[] = elements.map((element) => ({
+    element: element.name,
+    attrs: Object.fromEntries(element.attrs.map((attr) => [attr.name, attr.value])),
+    bools: Object.fromEntries(element.attrs.filter((attr) => attr.bool !== null).map((attr) => [attr.name, attr.bool as boolean])),
+    children: [],
+  }))
+  const roots: ManifestNode[] = []
+  elements.forEach((element, index) => {
+    const node = nodes[index]
+    if (element.parent >= 0 && nodes[element.parent]) nodes[element.parent].children.push(node)
+    else roots.push(node)
+  })
+  return roots
 }
 
 /** The package name in a binary manifest. */

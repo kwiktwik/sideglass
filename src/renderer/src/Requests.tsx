@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Exchange, ExchangeSummary, ProxyRule, SavedSession, SaveFormat, SaveLayout } from '../../shared'
+import type { Exchange, ExchangeSummary, ProxyRule, SavedSession, SaveFormat, SaveLayout, SessionCompare } from '../../shared'
 import { toCurl } from '../../main/curl'
+import { UpgradeNote } from './Account'
 import { codeQueryFor } from './codequery'
 import { WatchPanel } from './Watch'
 import { FILTER_KEYS, parseFilter, RESOURCE_TYPES, resourceType, TYPE_LABELS, type ResourceType } from './netfilter'
@@ -49,6 +50,7 @@ const SAVE_FORMATS: { id: SaveFormat; name: string; one: string; each: string }[
   { id: 'postman', name: 'Postman', one: 'One collection you can import.', each: 'One collection file per request.' },
   { id: 'curl', name: 'cURL', one: 'One shell script you can run.', each: 'One script per request.' },
   { id: 'http', name: 'HTTP', one: 'One file for VS Code and IntelliJ.', each: 'One .http file per request.' },
+  { id: 'openapi', name: 'OpenAPI', one: 'One OpenAPI 3.1 document. Paths like /users/123 become /users/{userId}.', each: 'One OpenAPI document per request.' },
 ]
 
 function scopeText(options: {
@@ -131,7 +133,29 @@ export function Requests({
   const [saveError, setSaveError] = useState('')
   const [saveNote, setSaveNote] = useState('')
   const [savePath, setSavePath] = useState('')
+  const [sharePrompt, setSharePrompt] = useState<string | null>(null)
+  const [compareWith, setCompareWith] = useState('')
+  const [compared, setCompared] = useState<SessionCompare | null>(null)
   const apps = useMemo(() => [...new Set(list.map((e) => e.app).filter((name): name is string => !!name))].sort(), [list])
+
+  useEffect(() => {
+    void window.api.accountPrompts().then((prompts) => setSharePrompt(prompts.find((prompt) => prompt.id === 'share')?.sentence ?? null))
+  }, [])
+
+  const share = async () => {
+    setSaving(true)
+    setSaveError('')
+    try {
+      const calls = (saveAll ? list : rows).map((row) => ({ method: row.method, host: row.host, path: row.path }))
+      const result = await window.api.shareCalls('Capture', calls)
+      setSaveNote(`Share link ${result.url}`)
+      setSavePath(result.url)
+    } catch (reason) {
+      setSaveError((reason as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
 
   useEffect(() => {
     if (!focusApp) return
@@ -266,6 +290,24 @@ export function Requests({
             </option>
           ))}
         </select>
+        <select
+          aria-label="Compare with"
+          value={compareWith}
+          onFocus={() => void window.api.sessions().then(setSessions)}
+          onChange={(event) => {
+            const value = event.target.value
+            setCompareWith(value)
+            setCompared(null)
+            if (value && sessionId && value !== sessionId) void window.api.compareSessions(sessionId, value).then(setCompared, (reason: Error) => setSaveError(reason.message))
+          }}
+        >
+          <option value="">Compare with…</option>
+          {sessions.map((session) => (
+            <option key={session.id} value={session.id}>
+              {new Date(session.startedAt).toLocaleString()} ({session.count})
+            </option>
+          ))}
+        </select>
         <button onClick={onLoadProto}>{protoTypes.length ? `${protoTypes.length} proto types` : 'Load .proto'}</button>
         <select
           value={app}
@@ -365,15 +407,48 @@ export function Requests({
               ? 'You pick the file name next.'
               : 'You pick a folder next. Sideglass adds a new folder inside it, with one file per request.'}
           </p>
+          {sharePrompt && (
+            <UpgradeNote
+              id="share"
+              sentence={sharePrompt}
+              onDismiss={() => {
+                setSharePrompt(null)
+                void window.api.accountDismiss('share')
+              }}
+            />
+          )}
           {saveError && <p className="save-error">{saveError}</p>}
           <div className="save-actions">
             <button type="button" className="primary" disabled={saving || saveCount === 0} onClick={() => void save()}>
               {saving ? 'Saving…' : `Save ${saveCount}`}
             </button>
+            <button type="button" disabled={saving || saveCount === 0} onClick={() => void share()}>
+              Share link
+            </button>
             <button type="button" onClick={() => setSaveOpen(false)}>
               Cancel
             </button>
           </div>
+        </div>
+      )}
+      {compared && (
+        <div className="compare">
+          <span>Added {compared.added.length}</span>
+          <span>Removed {compared.removed.length}</span>
+          <span>Changed {compared.changed.length}</span>
+          <ul>
+            {compared.added.slice(0, 8).map((call) => (
+              <li key={`a-${call.method}${call.host}${call.template}`}>+ {call.method} {call.host}{call.template}</li>
+            ))}
+            {compared.removed.slice(0, 8).map((call) => (
+              <li key={`r-${call.method}${call.host}${call.template}`}>− {call.method} {call.host}{call.template}</li>
+            ))}
+            {compared.changed.slice(0, 8).map((call) => (
+              <li key={`c-${call.method}${call.host}${call.template}`}>
+                {call.method} {call.host}{call.template} · {call.changes.join(', ')}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
       <div className="table">

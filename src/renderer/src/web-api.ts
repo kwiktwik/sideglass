@@ -59,10 +59,18 @@ const CHANNELS: Record<string, string> = {
   sendSms: 'sms:send',
   exportHar: 'har:export',
   saveCalls: 'calls:save',
-  watcherStatus: 'watcher:status',
-  configureWatcher: 'watcher:configure',
   watch: 'watcher:watch',
   openWatcher: 'watcher:open',
+  accountStatus: 'account:status',
+  accountStart: 'account:start',
+  accountPoll: 'account:poll',
+  accountSignOut: 'account:sign-out',
+  accountPortal: 'account:portal',
+  accountPrompts: 'account:prompts',
+  accountDismiss: 'account:dismiss',
+  compareSessions: 'history:compare',
+  shareCalls: 'calls:share',
+  analyseApp: 'cloud:analyse',
   recordingState: 'record:state',
   startRecording: 'record:start',
   stopRecording: 'record:stop',
@@ -116,7 +124,7 @@ export function installWebApi(): void {
       } else if (message.t === 'event') {
         if (message.ch === 'download') return download(message.args[0] as { url: string; name: string })
         if (message.ch === 'lab-reload') return location.reload()
-        if (message.ch === 'open-url') return void window.open(message.args[0] as string, '_blank', 'noopener')
+        if (message.ch === 'open-url') return void openWebUrl(message.args[0])
         emit(message.ch, message.args)
       }
     }
@@ -201,9 +209,13 @@ export function installWebApi(): void {
     cancelUpdateInstall: async () => undefined,
     openReleaseNotes: async () => undefined,
     // A lab server sends no analytics, so the browser never asks.
-    analyticsState: async () => ({ available: false, consent: 'off' }),
-    setAnalytics: async () => ({ available: false, consent: 'off' }),
+    analyticsState: async () => ({ available: false, consent: 'off', crashReports: 'off' }),
+    setAnalytics: async () => ({ available: false, consent: 'off', crashReports: 'off' }),
     analyticsFeature: async () => undefined,
+    // Nor crash reports.
+    setCrashReports: async () => ({ available: false, consent: 'off', crashReports: 'off' }),
+    reportCrash: async () => undefined,
+    forcedCrash: async () => null,
     on: (channel: string, cb: (...args: unknown[]) => void) => {
       let set = listeners.get(channel)
       if (!set) listeners.set(channel, (set = new Set()))
@@ -214,4 +226,15 @@ export function installWebApi(): void {
   for (const [name, channel] of Object.entries(CHANNELS)) api[name] ??= (...args: unknown[]) => invoke(channel, ...args)
   ;(window as unknown as { api: unknown }).api = api
   connect()
+}
+
+/** Only http and https open. A javascript: or file: URL from the server is dropped. */
+function openWebUrl(value: unknown): void {
+  if (typeof value !== 'string') return
+  try {
+    const target = new URL(value)
+    if (target.protocol === 'http:' || target.protocol === 'https:') window.open(target.toString(), '_blank', 'noopener')
+  } catch {
+    // Not a URL: nothing to open.
+  }
 }
