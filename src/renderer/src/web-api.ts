@@ -68,6 +68,8 @@ const CHANNELS: Record<string, string> = {
   accountPoll: 'account:poll',
   accountSignOut: 'account:sign-out',
   accountPortal: 'account:portal',
+  accountCapacity: 'account:capacity',
+  accountChooseActive: 'account:choose-active',
   accountPrompts: 'account:prompts',
   accountDismiss: 'account:dismiss',
   compareSessions: 'history:compare',

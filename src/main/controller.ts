@@ -34,6 +34,7 @@ import {
 } from './watcher'
 import {
   beginDeviceSignIn,
+  chooseActive,
   cloudOrigin,
   createCloudWatch,
   createShareLink,
@@ -43,6 +44,7 @@ import {
   pushAnalysis,
   loadAccount,
   readAccount,
+  readCapacity,
   signOutAccount,
   visiblePrompts,
 } from './account'
@@ -615,6 +617,12 @@ export class Controller {
         const url = await openPortal(this.accountFile, host.tokenCipher)
         host.openExternal?.(url)
         return url
+      },
+      'account:capacity': () => readCapacity(this.accountFile, host.tokenCipher),
+      'account:choose-active': (choice: unknown) => {
+        const input = choice && typeof choice === 'object' ? (choice as { watchIds?: unknown; appIds?: unknown }) : {}
+        const ids = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])
+        return chooseActive(this.accountFile, host.tokenCipher, { watchIds: ids(input.watchIds), appIds: ids(input.appIds) })
       },
       'account:prompts': async () => {
         const account = await readAccount(this.accountFile, host.tokenCipher, fetch, { refresh: false })

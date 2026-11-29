@@ -50,6 +50,13 @@ export interface AccountSnapshot {
   encrypted: boolean
 }
 
+/** Every cloud watch and tracked app, and how many of each the plan keeps active. Drives the "choose which stay active" picker. */
+export interface AccountCapacity {
+  limits: { watches: number; trackedApps: number }
+  watches: { id: string; name: string; paused: boolean; pauseReason: string | null; pauseDetail: string }[]
+  apps: { id: string; packageName: string; paused: boolean; pauseReason: string | null }[]
+}
+
 export interface DeviceSignIn {
   deviceCode: string
   userCode: string
@@ -245,6 +252,36 @@ export async function openPortal(file: string, cipher: TokenCipher, fetcher: typ
   const origin = loaded.stored.origin || cloudOrigin()
   const data = await cloudJson<{ url: string }>(origin, '/v1/workspaces/current/billing/portal', loaded.token, { method: 'POST', body: '{}' }, fetcher)
   return data.url
+}
+
+interface CapacityResponse {
+  entitlements: { limits: { watches: number; trackedApps: number } }
+  watches: { id: string; name: string; paused: boolean; pauseReason: string | null; pauseDetail: string }[]
+  apps: { id: string; packageName: string; paused: boolean; pauseReason: string | null }[]
+}
+
+function capacityFrom(data: CapacityResponse): AccountCapacity {
+  return {
+    limits: { watches: data.entitlements.limits.watches, trackedApps: data.entitlements.limits.trackedApps },
+    watches: data.watches.map((watch) => ({ id: watch.id, name: watch.name, paused: watch.paused, pauseReason: watch.pauseReason, pauseDetail: watch.pauseDetail })),
+    apps: data.apps.map((app) => ({ id: app.id, packageName: app.packageName, paused: app.paused, pauseReason: app.pauseReason })),
+  }
+}
+
+export async function readCapacity(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<AccountCapacity> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  return capacityFrom(await cloudJson<CapacityResponse>(origin, '/v1/workspaces/current/capacity', loaded.token, {}, fetcher))
+}
+
+/** Keeps the chosen watches and apps active and pauses the rest. The server refuses a choice over the plan's limits; nothing is deleted. */
+export async function chooseActive(file: string, cipher: TokenCipher, choice: { watchIds: string[]; appIds: string[] }, fetcher: typeof fetch = fetch): Promise<AccountCapacity> {
+  const loaded = loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  const data = await cloudJson<CapacityResponse>(origin, '/v1/workspaces/current/capacity', loaded.token, { method: 'POST', body: JSON.stringify(choice) }, fetcher)
+  return capacityFrom(data)
 }
 
 export async function createCloudWatch(file: string, cipher: TokenCipher, exchange: Exchange, options: WatchOptions, fetcher: typeof fetch = fetch): Promise<{ id: string; name: string }> {

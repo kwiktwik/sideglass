@@ -12,7 +12,7 @@ import type { StoreApp } from './main/store/fdroid'
 import type { UsbPhone } from './main/store/usb'
 import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
-import type { AccountSnapshot, DeviceSignIn } from './main/account'
+import type { AccountCapacity, AccountSnapshot, DeviceSignIn } from './main/account'
 import type { SessionCompare } from './main/compare-sessions'
 import type { UpgradePromptId } from './main/prompts'
 import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
@@ -20,7 +20,7 @@ import type { RecordingState } from './main/recorder'
 import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus } from './main/update-policy'
 import type { Feature } from './main/analytics-schema'
 
-export type { AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
+export type { AccountCapacity, AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
 export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
 export type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, UpdateState, UpdateStatus }
@@ -232,6 +232,10 @@ export interface Api {
   accountSignOut(): Promise<{ revoked: boolean }>
   /** Open the billing provider's page for plan, cancel, invoices, and payment method. */
   accountPortal(): Promise<string>
+  /** Every cloud watch and tracked app, paused or not, and how many the plan keeps active. */
+  accountCapacity(): Promise<AccountCapacity>
+  /** Keep these watches and apps active and pause the rest. Refused over the plan's limits; nothing is deleted. */
+  accountChooseActive(choice: { watchIds: string[]; appIds: string[] }): Promise<AccountCapacity>
   /** Upgrade prompts still showing. Each sentence is the paid benefit. */
   accountPrompts(): Promise<{ id: UpgradePromptId; sentence: string }[]>
   /** Hide one upgrade prompt on this computer. */

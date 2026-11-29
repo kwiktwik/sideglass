@@ -78,6 +78,8 @@ contextBridge.exposeInMainWorld('api', {
   accountPoll: invoke('account:poll'),
   accountSignOut: invoke('account:sign-out'),
   accountPortal: invoke('account:portal'),
+  accountCapacity: invoke('account:capacity'),
+  accountChooseActive: invoke('account:choose-active'),
   accountPrompts: invoke('account:prompts'),
   accountDismiss: invoke('account:dismiss'),
   compareSessions: invoke('history:compare'),
