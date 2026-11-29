@@ -321,3 +321,15 @@ button.on { border-color: var(--accent); color: var(--accent); }
 .update-settings p { margin: 0; }
 .update-notes pre { white-space: pre-wrap; font: inherit; font-size: 12px; max-height: 200px; overflow: auto; margin: 6px 0 0; }
 .user-code { font-family: ui-monospace, Menlo, monospace; letter-spacing: 0.08em; }
+/* Sideglass Cloud plan (Settings) */
+.plan { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.plan p { margin: 0; }
+.plan .link { border: none; background: none; color: var(--accent); padding: 0; }
+.plan-checked { font-size: 12px; }
+.usage { display: flex; flex-direction: column; gap: 3px; }
+.usage-label { display: flex; justify-content: space-between; font-size: 12px; }
+.usage-over { color: var(--bad); }
+.usage-bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.usage-bar > div { height: 100%; background: var(--accent); }
+.usage-bar.near > div { background: var(--warn); }
+.usage-bar.over > div { background: var(--bad); }

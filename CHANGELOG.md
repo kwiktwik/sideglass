@@ -10,6 +10,9 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Settings → Sideglass Cloud shows your plan, usage bars and a Manage plan link once signed in.
+  Offline it shows the last plan Sideglass read and when. The limits are only shown; nothing on
+  this computer is gated by them (P2-08).
 - Optional Sideglass Cloud sign-in (Settings → Sideglass Cloud) by the device-code flow: the browser
   approves, the token is kept with the OS keychain, and signing out revokes it on the server. Builds
   without `SIDEGLASS_CLOUD_URL` have no sign-in. See `docs/account.md`.

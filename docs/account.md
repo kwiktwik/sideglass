@@ -14,6 +14,20 @@ short code. Check that the browser shows the same code, approve, and Sideglass i
   server cannot be reached, you are still signed out here; the token is kept (encrypted) only so
   Sideglass can revoke it the next time it opens, and is never used again.
 
+## Your plan
+
+Signed in, Settings → Sideglass Cloud also shows the workspace's plan, a bar for each limit (for
+example Watches: 3 of 50), and **Manage plan**, which opens the cloud's plan and billing page in the
+browser. Sideglass reads the plan when you sign in, when it opens, and when you open Settings (at
+most every 30 s; **Refresh** reads it now).
+
+The last plan read is saved in `account.json` with the time it was read. Offline, Settings shows that
+plan and says when it was read. The limits are only drawn here: Sideglass Cloud enforces them on its
+own endpoints, and nothing on this computer is ever limited by them.
+
+If the cloud answers `401` (the token was revoked on the web, say), Sideglass forgets the token and
+shows the account as signed out.
+
 Builds made without `SIDEGLASS_CLOUD_URL` have no sign-in at all. Setting `SIDEGLASS_CLOUD_URL` when
 running the app overrides the built-in URL (https, or `http://localhost` for development). The lab
 server (`pnpm lab`) has no sign-in.
@@ -68,3 +82,35 @@ adds 5 s to its interval). Ends with `access_denied` or `expired_token`, or:
 
 Request: `token`, `token_type_hint=access_token`, `client_id`. Answers `200` whether or not the
 token was known (RFC 7009 §2.2). Sideglass retries later only on a network failure, `429` or `5xx`.
+
+### `GET /v1/entitlements`
+
+`Authorization: Bearer <token>`. The plan, limits and usage of the token's workspace (PRD P2-04):
+
+```json
+{
+  "workspace": { "id": "ws_…", "name": "Personal" },
+  "plan": {
+    "id": "pro",
+    "name": "Pro",
+    "status": "active",
+    "renews_at": "2026-12-29T00:00:00Z",
+    "ends_at": null,
+    "grace_until": null
+  },
+  "limits": [
+    { "key": "watches_max", "label": "Watches", "used": 3, "limit": 50 },
+    { "key": "seats_max", "label": "Seats", "used": 1, "limit": null }
+  ],
+  "manage_url": "https://<cloud>/billing"
+}
+```
+
+- `plan.id` is required; `name` falls back to it. `status` is one of `active`, `trialing`,
+  `past_due` or `canceled`; the dates are ISO 8601 and optional. Settings shows `grace_until` for
+  `past_due`, then `ends_at` (cancelled, access until then), then `renews_at`.
+- `limits` are drawn in the order given. `limit: null` means no limit; `used` above `limit` (after a
+  downgrade) is drawn in red. Rows with no `key` or numbers Sideglass cannot read are skipped.
+- `manage_url` must be on the cloud's own origin; otherwise, or when missing, Sideglass opens
+  `/billing` on the cloud.
+- `401` ends the sign-in on this computer. Anything else that is not `200` keeps the last plan.

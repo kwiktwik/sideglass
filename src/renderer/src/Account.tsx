@@ -1,5 +1,68 @@
 import { useEffect, useState } from 'react'
-import type { AccountState } from '../../shared'
+import type { AccountState, PlanUsage } from '../../shared'
+import { checkedWhen, planNote, STATUS_WORDS } from './plan'
+
+type SignedIn = Extract<AccountState, { available: true }>
+
+function UsageBar({ item }: { item: PlanUsage }) {
+  const over = item.limit !== null && item.used > item.limit
+  const share = item.limit ? Math.min(1, item.used / item.limit) : item.limit === 0 ? 1 : 0
+  return (
+    <div className="usage">
+      <div className="usage-label">
+        <span>{item.label}</span>
+        <span className={over ? 'usage-over' : 'muted'}>{item.limit === null ? `${item.used} · no limit` : `${item.used} of ${item.limit}`}</span>
+      </div>
+      {item.limit !== null && (
+        <div className={`usage-bar${over ? ' over' : share >= 0.9 ? ' near' : ''}`} role="meter" aria-label={item.label} aria-valuemin={0} aria-valuemax={item.limit} aria-valuenow={item.used}>
+          <div style={{ width: `${share * 100}%` }} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Plan, usage bars and Manage plan. Offline, the last plan Sideglass read, with its time. */
+function PlanPanel({ state, onRefresh }: { state: SignedIn; onRefresh: () => void }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [])
+  const ent = state.entitlements
+  if (!ent) {
+    return (
+      <p className="muted">
+        {state.refreshing ? 'Reading your plan…' : state.entitlementsError ? `Could not read your plan. ${state.entitlementsError}` : null}
+      </p>
+    )
+  }
+  const status = ent.plan.status ? STATUS_WORDS[ent.plan.status] : ''
+  const note = planNote(ent.plan)
+  const when = state.checkedAt !== undefined ? checkedWhen(state.checkedAt, now) : null
+  return (
+    <div className="plan">
+      <p>
+        Plan: <b>{ent.plan.name}</b>
+        {status && <span className={ent.plan.status === 'past_due' ? 'usage-over' : 'muted'}> · {status}</span>}
+      </p>
+      {note && <p className="muted">{note}</p>}
+      {ent.usage.map((item) => (
+        <UsageBar key={item.key} item={item} />
+      ))}
+      <p className="muted plan-checked">
+        {state.entitlementsError
+          ? `Offline: showing your plan as of ${when ?? 'earlier'}. ${state.entitlementsError}`
+          : state.refreshing
+            ? 'Checking…'
+            : when && `Checked ${when}.`}{' '}
+        <button className="link" disabled={state.refreshing} onClick={onRefresh}>
+          Refresh
+        </button>
+      </p>
+    </div>
+  )
+}
 
 /** Live sign-in state from the main process. Null while loading. */
 function useAccountState(): [AccountState | null, (next: AccountState) => void] {
@@ -33,6 +96,11 @@ export function AccountSettings() {
   const [state, setState] = useAccountState()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const signedIn = state?.available === true && state.status === 'signed-in'
+  // Opening Settings reads the plan again (the main process skips it if it is fresh).
+  useEffect(() => {
+    if (signedIn) void window.api.refreshAccount().then(setState, () => undefined)
+  }, [signedIn, setState])
   if (!state?.available) return null
 
   const run = async (action: () => Promise<AccountState>) => {
@@ -81,8 +149,10 @@ export function AccountSettings() {
             Signed in as <b>{state.user?.email}</b>
             {state.workspace ? ` · ${state.workspace.name}` : ''}
           </p>
+          <PlanPanel state={state} onRefresh={() => void window.api.refreshAccount(true).then(setState, () => undefined)} />
           {!state.encrypted && <p className="muted">This computer has no keychain, so the sign-in is saved as a file only you can read.</p>}
           <div className="setup-actions">
+            <button onClick={() => void window.api.openManagePlan()}>Manage plan</button>
             <button disabled={busy} onClick={() => void run(() => window.api.signOut())}>
               Sign out
             </button>

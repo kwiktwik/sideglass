@@ -206,6 +206,8 @@ export function installWebApi(): void {
     openSignIn: async () => undefined,
     cancelSignIn: async () => ({ available: false }),
     signOut: async () => ({ available: false }),
+    refreshAccount: async () => ({ available: false }),
+    openManagePlan: async () => undefined,
     // A lab server sends no analytics, so the browser never asks.
     analyticsState: async () => ({ available: false, consent: 'off' }),
     setAnalytics: async () => ({ available: false, consent: 'off' }),

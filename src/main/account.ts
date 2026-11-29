@@ -15,7 +15,16 @@ import type { TokenCipher } from './watcher'
 /** Sent as `client_id`. The cloud knows this public client; there is no client secret. */
 export const CLIENT_ID = 'sideglass-desktop'
 export const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
-export const PATHS = { code: '/v1/oauth/device/code', token: '/v1/oauth/token', revoke: '/v1/oauth/revoke' } as const
+export const PATHS = {
+  code: '/v1/oauth/device/code',
+  token: '/v1/oauth/token',
+  revoke: '/v1/oauth/revoke',
+  entitlements: '/v1/entitlements',
+} as const
+/** Where Manage plan goes when the cloud names no page of its own. */
+export const DEFAULT_MANAGE_PATH = '/billing'
+/** Opening Settings again within this long reuses the plan already shown. */
+const FRESH_MS = 30_000
 /** RFC 8628 §3.2: when the server names no interval. */
 const DEFAULT_INTERVAL_S = 5
 /** RFC 8628 §3.5: `slow_down` adds this to the interval. */
@@ -33,6 +42,37 @@ export interface AccountWorkspace {
   name: string
 }
 
+export type PlanStatus = 'active' | 'trialing' | 'past_due' | 'canceled'
+
+/** One limit of the plan and how much of it the workspace uses. */
+export interface PlanUsage {
+  key: string
+  /** In words, e.g. "Watches". */
+  label: string
+  used: number
+  /** Null: no limit on this plan. */
+  limit: number | null
+}
+
+/**
+ * The workspace's plan, limits and usage (PRD P2-04), read only to draw Settings (P2-08). The
+ * cloud enforces limits itself; nothing on this computer is ever gated by them.
+ */
+export interface Entitlements {
+  plan: {
+    id: string
+    name: string
+    status?: PlanStatus
+    /** ISO dates from the cloud, when they apply. */
+    renewsAt?: string
+    endsAt?: string
+    graceUntil?: string
+  }
+  usage: PlanUsage[]
+  /** The cloud's plan and billing page, always on the cloud's own origin. */
+  manageUrl: string
+}
+
 /** What the window may know: the token and the device code never go back to it. */
 export type AccountState =
   | { available: false }
@@ -47,6 +87,14 @@ export type AccountState =
       verificationUri?: string
       user?: AccountUser
       workspace?: AccountWorkspace
+      /** Signed in: the last plan Sideglass read, kept for when the cloud cannot be reached. */
+      entitlements?: Entitlements
+      /** When `entitlements` was read (ms since the epoch). */
+      checkedAt?: number
+      /** True while the plan is being read again. */
+      refreshing?: boolean
+      /** The last plan read failed (offline, say): `entitlements` is from `checkedAt`. */
+      entitlementsError?: string
       /** False when the OS keychain is unavailable and the token is saved as plain text (mode 0600). */
       encrypted: boolean
       /** The last sign-in or sign-out problem, in words. */
@@ -67,6 +115,9 @@ export interface Session {
   token: string
   user: AccountUser
   workspace?: AccountWorkspace
+  /** The last plan read and when; saved so Settings has something to show offline. */
+  entitlements?: Entitlements
+  checkedAt?: number
 }
 
 interface StoredAccount {
@@ -76,6 +127,8 @@ interface StoredAccount {
   encrypted?: boolean
   user?: AccountUser
   workspace?: AccountWorkspace
+  entitlements?: Entitlements
+  checkedAt?: number
 }
 
 type Fetch = typeof fetch
@@ -106,7 +159,8 @@ export function loadAccount(file: string, cipher: TokenCipher): { session: Sessi
     const token = open(stored.token)
     const user = stored.user && typeof stored.user.email === 'string' ? stored.user : null
     const revoke = Array.isArray(stored.revoke) ? stored.revoke.map(open).filter((t): t is string => Boolean(t)) : []
-    return { session: token && user ? { token, user, ...(stored.workspace ? { workspace: stored.workspace } : {}) } : null, revoke }
+    const plan = stored.entitlements && typeof stored.checkedAt === 'number' ? { entitlements: stored.entitlements, checkedAt: stored.checkedAt } : {}
+    return { session: token && user ? { token, user, ...(stored.workspace ? { workspace: stored.workspace } : {}), ...plan } : null, revoke }
   } catch {
     // Unreadable (or encrypted on another computer): as good as signed out.
     return { session: null, revoke: [] }
@@ -124,7 +178,14 @@ export function saveAccount(file: string, cipher: TokenCipher, session: Session 
   const seal = (text: string) => (encrypted ? cipher.encrypt(text) : text)
   const stored: StoredAccount = {
     encrypted,
-    ...(session ? { token: seal(session.token), user: session.user, ...(session.workspace ? { workspace: session.workspace } : {}) } : {}),
+    ...(session
+      ? {
+          token: seal(session.token),
+          user: session.user,
+          ...(session.workspace ? { workspace: session.workspace } : {}),
+          ...(session.entitlements && session.checkedAt !== undefined ? { entitlements: session.entitlements, checkedAt: session.checkedAt } : {}),
+        }
+      : {}),
     ...(revoke.length ? { revoke: revoke.map(seal) } : {}),
   }
   writeFileSync(file, JSON.stringify(stored, null, 2), { mode: 0o600 })
@@ -225,6 +286,79 @@ export async function revokeToken(origin: string, token: string, fetcher: Fetch 
   if (status >= 500 || status === 429) throw new Error(`Sideglass Cloud answered ${status}`)
 }
 
+/** The cloud no longer accepts the token (revoked on the web, say): the sign-in is over. */
+export class SignedOutError extends Error {}
+
+const STATUSES: readonly PlanStatus[] = ['active', 'trialing', 'past_due', 'canceled']
+const date = (value: unknown): string | undefined => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : undefined)
+
+/** Reads the cloud's answer to `GET /v1/entitlements`; throws when it has no usable plan. */
+export function parseEntitlements(data: Record<string, unknown>, origin: string): { entitlements: Entitlements; workspace?: AccountWorkspace } {
+  const raw = (data.plan ?? {}) as Record<string, unknown>
+  const id = str(raw.id)
+  if (!id) throw new Error('Sideglass Cloud sent a plan Sideglass cannot read')
+  const status = STATUSES.find((s) => s === raw.status)
+  const renewsAt = date(raw.renews_at)
+  const endsAt = date(raw.ends_at)
+  const graceUntil = date(raw.grace_until)
+  const usage: PlanUsage[] = []
+  for (const item of Array.isArray(data.limits) ? data.limits : []) {
+    const row = (item ?? {}) as Record<string, unknown>
+    const key = str(row.key)
+    const used = Number(row.used)
+    const limit = row.limit === null || row.limit === undefined ? null : Number(row.limit)
+    if (!key || !Number.isFinite(used) || used < 0 || (limit !== null && !(Number.isFinite(limit) && limit >= 0))) continue
+    usage.push({ key, label: str(row.label) || key, used, limit })
+  }
+  const ws = (data.workspace ?? null) as Record<string, unknown> | null
+  const workspace = ws && str(ws.id) ? { id: str(ws.id), name: str(ws.name) || str(ws.id) } : undefined
+  return {
+    entitlements: {
+      plan: {
+        id,
+        name: str(raw.name) || id,
+        ...(status ? { status } : {}),
+        ...(renewsAt ? { renewsAt } : {}),
+        ...(endsAt ? { endsAt } : {}),
+        ...(graceUntil ? { graceUntil } : {}),
+      },
+      usage,
+      // The browser opens this page: only ever the cloud's own.
+      manageUrl: onOrigin(str(data.manage_url), origin) ?? `${origin}${DEFAULT_MANAGE_PATH}`,
+    },
+    ...(workspace ? { workspace } : {}),
+  }
+}
+
+/** `GET /v1/entitlements` for the token's workspace. Throws `SignedOutError` on 401. */
+export async function fetchEntitlements(
+  origin: string,
+  token: string,
+  fetcher: Fetch = fetch,
+): Promise<{ entitlements: Entitlements; workspace?: AccountWorkspace }> {
+  let response: Response
+  try {
+    response = await fetcher(`${origin}${PATHS.entitlements}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      // A redirect would carry the token somewhere else.
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    })
+  } catch (error) {
+    throw new Error(`Could not reach Sideglass Cloud: ${(error as Error).message}`)
+  }
+  if (response.status === 401) throw new SignedOutError('Sideglass Cloud ended this sign-in. Sign in again to see your plan.')
+  if (response.status !== 200) throw new Error(`Sideglass Cloud answered ${response.status}`)
+  let data: unknown
+  try {
+    data = await response.json()
+  } catch {
+    throw new Error('Sideglass Cloud sent a plan Sideglass cannot read')
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Sideglass Cloud sent a plan Sideglass cannot read')
+  return parseEntitlements(data as Record<string, unknown>, origin)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The account, for the main process
 
@@ -258,6 +392,8 @@ export class Account {
   private waiting: Waiting | null = null
   private generation = 0
   private error: string | undefined
+  private refreshing: Promise<AccountState> | null = null
+  private entitlementsError: string | undefined
   private readonly fetcher: Fetch
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
@@ -278,6 +414,8 @@ export class Account {
       'account:open': () => this.reopen(),
       'account:cancel': () => this.cancel(),
       'account:sign-out': () => this.signOut(),
+      'account:refresh': (force?: unknown) => this.refresh(force === true),
+      'account:manage': () => this.manage(),
     }
   }
 
@@ -288,6 +426,7 @@ export class Account {
 
   /** Retries revokes left over from an offline sign-out. Quiet: the user already signed out. */
   async start(): Promise<void> {
+    if (this.deps.origin && this.session) void this.refresh(true)
     if (!this.deps.origin || !this.pendingRevoke.length) return
     const left = await this.revokeAll(this.deps.origin, this.pendingRevoke)
     if (left.length) this.deps.log(`Account: could not revoke ${left.length} earlier token(s) yet`)
@@ -318,7 +457,15 @@ export class Account {
       status,
       cloud: origin,
       ...(this.waiting ? { userCode: this.waiting.code.userCode, verificationUri: this.waiting.code.verificationUri } : {}),
-      ...(this.session ? { user: this.session.user, ...(this.session.workspace ? { workspace: this.session.workspace } : {}) } : {}),
+      ...(this.session
+        ? {
+            user: this.session.user,
+            ...(this.session.workspace ? { workspace: this.session.workspace } : {}),
+            ...(this.session.entitlements ? { entitlements: this.session.entitlements, checkedAt: this.session.checkedAt } : {}),
+            ...(this.refreshing ? { refreshing: true } : {}),
+            ...(this.entitlementsError ? { entitlementsError: this.entitlementsError } : {}),
+          }
+        : {}),
       encrypted: this.deps.cipher.available(),
       ...(this.error ? { error: this.error } : {}),
     }
@@ -422,6 +569,56 @@ export class Account {
       this.deps.log(`Account: signed in${session.workspace ? ` to workspace ${session.workspace.id}` : ''}`)
     }
     this.changed()
+    if (session) void this.refresh(true)
+  }
+
+  /**
+   * Reads the plan, limits and usage again. Offline or failing, the last plan stays on screen
+   * with its time. Unless forced, a plan read in the last 30 s is kept. A 401 means the cloud
+   * ended this sign-in, so Sideglass forgets the token (there is nothing left to revoke).
+   */
+  refresh(force = false): Promise<AccountState> {
+    const origin = this.deps.origin
+    const session = this.session
+    if (!origin || !session) return Promise.resolve(this.state())
+    if (this.refreshing) return this.refreshing
+    if (!force && session.checkedAt !== undefined && !this.entitlementsError && this.now() - session.checkedAt < FRESH_MS) {
+      return Promise.resolve(this.state())
+    }
+    // Set before the first await finishes, so the check in `finally` sees this run.
+    let run: Promise<AccountState> | null = null
+    run = (async () => {
+      let error: string | undefined
+      try {
+        const { entitlements, workspace } = await fetchEntitlements(origin, session.token, this.fetcher)
+        if (this.session !== session) return this.state()
+        this.session = { ...session, ...(workspace ? { workspace } : {}), entitlements, checkedAt: this.now() }
+        saveAccount(this.deps.file, this.deps.cipher, this.session, this.pendingRevoke)
+      } catch (e) {
+        if (this.session !== session) return this.state()
+        if (e instanceof SignedOutError) {
+          this.session = null
+          this.error = e.message
+          saveAccount(this.deps.file, this.deps.cipher, null, this.pendingRevoke)
+          this.deps.log('Account: the cloud no longer accepts this sign-in; signed out here')
+        } else {
+          error = (e as Error).message
+        }
+      } finally {
+        if (this.refreshing === run) this.refreshing = null
+      }
+      this.entitlementsError = error
+      return this.changed()
+    })()
+    this.refreshing = run
+    this.changed()
+    return run
+  }
+
+  /** Opens the cloud's plan and billing page in the browser. */
+  async manage(): Promise<void> {
+    const origin = this.requireOrigin()
+    await this.deps.openExternal(this.session?.entitlements?.manageUrl ?? `${origin}${DEFAULT_MANAGE_PATH}`)
   }
 
   cancel(): AccountState {
@@ -443,6 +640,7 @@ export class Account {
     this.error = undefined
     const token = this.session?.token
     this.session = null
+    this.entitlementsError = undefined
     const tokens = token ? [...this.pendingRevoke, token] : this.pendingRevoke
     // On disk before the network call: a crash mid-revoke still never leaves a usable session.
     saveAccount(this.deps.file, this.deps.cipher, null, tokens)

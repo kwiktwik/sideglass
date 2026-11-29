@@ -83,6 +83,8 @@ contextBridge.exposeInMainWorld('api', {
   openSignIn: invoke('account:open'),
   cancelSignIn: invoke('account:cancel'),
   signOut: invoke('account:sign-out'),
+  refreshAccount: invoke('account:refresh'),
+  openManagePlan: invoke('account:manage'),
   on: (channel: string, cb: (...args: unknown[]) => void) => {
     const listener = (_: unknown, ...args: unknown[]) => cb(...args)
     ipcRenderer.on(channel, listener)

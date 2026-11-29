@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { Account, CLIENT_ID, cloudOrigin, DEVICE_GRANT, loadAccount, PATHS, saveAccount, type AccountState } from './account'
+import { Account, CLIENT_ID, cloudOrigin, DEVICE_GRANT, loadAccount, parseEntitlements, PATHS, saveAccount, type AccountState, type Entitlements } from './account'
 import type { TokenCipher } from './watcher'
 
 const ORIGIN = 'https://cloud.example.com'
@@ -326,5 +326,166 @@ test('storage: plain text when the keychain is unavailable, and junk loads as si
     assert.equal(existsSync(file), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Plan, limits and usage (P2-08)
+
+const planBody = (patch: Record<string, unknown> = {}) => ({
+  workspace: { id: 'ws_1', name: 'Personal' },
+  plan: { id: 'pro', name: 'Pro', status: 'active', renews_at: '2026-12-29T00:00:00Z' },
+  limits: [
+    { key: 'watches_max', label: 'Watches', used: 3, limit: 50 },
+    { key: 'seats_max', label: 'Seats', used: 1, limit: null },
+  ],
+  manage_url: `${ORIGIN}/billing/ws_1`,
+  ...patch,
+})
+const proPlan: Entitlements = {
+  plan: { id: 'pro', name: 'Pro', status: 'active', renewsAt: '2026-12-29T00:00:00Z' },
+  usage: [
+    { key: 'watches_max', label: 'Watches', used: 3, limit: 50 },
+    { key: 'seats_max', label: 'Seats', used: 1, limit: null },
+  ],
+  manageUrl: `${ORIGIN}/billing/ws_1`,
+}
+const signedIn = { token: 'sgt_secret', user: { email: 'a@example.com' }, workspace: { id: 'ws_1', name: 'Personal' } }
+
+test('entitlements: reads plan and limits, skips rows it cannot read, keeps Manage plan on the cloud origin', () => {
+  assert.deepEqual(parseEntitlements(planBody(), ORIGIN), { entitlements: proPlan, workspace: { id: 'ws_1', name: 'Personal' } })
+  const odd = parseEntitlements(
+    {
+      plan: { id: 'free', status: 'weird', renews_at: 'not a date' },
+      limits: [{ key: 'a', used: -1, limit: 2 }, { key: 'b', used: 1, limit: 'x' }, { used: 1 }, null, { key: 'c', used: 0, limit: 0 }],
+      manage_url: 'https://evil.example/pay',
+    },
+    ORIGIN,
+  )
+  assert.deepEqual(odd.entitlements, { plan: { id: 'free', name: 'free' }, usage: [{ key: 'c', label: 'c', used: 0, limit: 0 }], manageUrl: `${ORIGIN}/billing` })
+  assert.throws(() => parseEntitlements({ limits: [] }, ORIGIN), /cannot read/)
+})
+
+test('signing in reads the plan with the token, and the plan is saved for offline', async () => {
+  const { fetcher, calls } = cloud((path) => {
+    if (path === PATHS.code) return json(200, codeBody())
+    if (path === PATHS.token) return json(200, tokenBody)
+    return json(200, planBody())
+  })
+  const t = setup(fetcher)
+  try {
+    const planned = new Promise<void>((resolve) => {
+      const send = t.events.push.bind(t.events)
+      t.events.push = (...states: AccountState[]) => {
+        for (const s of states) if (s.available && s.entitlements) resolve()
+        return send(...states)
+      }
+    })
+    await t.account.signIn()
+    await planned
+    const state = t.account.state()
+    assert.ok(state.available && state.status === 'signed-in')
+    assert.deepEqual(state.entitlements, proPlan)
+    assert.equal(typeof state.checkedAt, 'number')
+    assert.equal(state.refreshing, undefined)
+    const read = calls.find((c) => c.path === PATHS.entitlements)!
+    assert.equal(new Headers(read.init.headers).get('authorization'), 'Bearer sgt_secret')
+    assert.equal(read.init.method, undefined)
+    assert.equal(read.init.redirect, 'error')
+    assert.ok(!JSON.stringify(t.events).includes('sgt_secret'))
+    // A restart has the plan before any network call.
+    const next = t.make().state()
+    assert.ok(next.available && next.status === 'signed-in')
+    assert.deepEqual(next.entitlements, proPlan)
+    assert.equal(next.checkedAt, state.checkedAt)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('offline: the last plan stays with the time it was read, and the user stays signed in', async () => {
+  const { fetcher } = cloud(() => {
+    throw new Error('offline')
+  })
+  const t = setup(fetcher)
+  try {
+    saveAccount(t.file, rot, { ...signedIn, entitlements: proPlan, checkedAt: 1_700_000_000_000 })
+    const account = t.make()
+    const state = await account.refresh(true)
+    assert.ok(state.available && state.status === 'signed-in')
+    assert.deepEqual(state.entitlements, proPlan)
+    assert.equal(state.checkedAt, 1_700_000_000_000)
+    assert.match(state.entitlementsError ?? '', /Could not reach/)
+    assert.equal(account.token, 'sgt_secret')
+
+    // Never read and offline: signed in, no plan, and a reason.
+    saveAccount(t.file, rot, signedIn)
+    const fresh = await t.make().refresh()
+    assert.ok(fresh.available && fresh.status === 'signed-in' && !fresh.entitlements)
+    assert.match(fresh.entitlementsError ?? '', /Could not reach/)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('a 401 on the plan means the cloud ended the sign-in: signed out here, nothing kept', async () => {
+  const { fetcher, calls } = cloud(() => json(401, { error: 'invalid_token' }))
+  const t = setup(fetcher)
+  try {
+    saveAccount(t.file, rot, { ...signedIn, entitlements: proPlan, checkedAt: 1 })
+    const account = t.make()
+    const state = await account.refresh(true)
+    assert.ok(state.available && state.status === 'signed-out')
+    assert.match(state.error ?? '', /Sign in again/)
+    assert.equal(state.entitlements, undefined)
+    assert.equal(account.token, null)
+    assert.equal(existsSync(t.file), false)
+    assert.equal(calls.length, 1)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('refresh: a plan under 30 s old is reused unless forced, and calls at once share one request', async () => {
+  let release: () => void = () => undefined
+  const { fetcher, calls } = cloud(async () => {
+    await new Promise<void>((r) => (release = r))
+    return json(200, planBody())
+  })
+  const t = setup(fetcher)
+  try {
+    saveAccount(t.file, rot, signedIn)
+    const account = t.make()
+    const a = account.refresh()
+    const b = account.refresh(true)
+    const during = account.state()
+    assert.ok(during.available && during.refreshing)
+    await new Promise((r) => setTimeout(r, 5))
+    release()
+    assert.deepEqual(await a, await b)
+    assert.equal(calls.length, 1)
+    await account.refresh()
+    assert.equal(calls.length, 1)
+    const forced = account.refresh(true)
+    await new Promise((r) => setTimeout(r, 5))
+    release()
+    await forced
+    assert.equal(calls.length, 2)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('Manage plan opens the page the cloud named, or its billing page before any plan is read', async () => {
+  const { fetcher } = cloud(() => json(500, {}))
+  const t = setup(fetcher)
+  try {
+    saveAccount(t.file, rot, signedIn)
+    await t.make().manage()
+    saveAccount(t.file, rot, { ...signedIn, entitlements: proPlan, checkedAt: 1 })
+    await t.make().manage()
+    assert.deepEqual(t.opened, [`${ORIGIN}/billing`, `${ORIGIN}/billing/ws_1`])
+  } finally {
+    t.cleanup()
   }
 })
