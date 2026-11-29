@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { PhoneMode, Settings, UsbPhone } from '../../shared'
 import { NetworkExitSettings } from './NetworkExit'
+import { AnalyticsSettings } from './Analytics'
 
 /**
  * Whether this computer can run the virtual phone. null while asking. Only offered once the
@@ -152,6 +153,7 @@ export function SettingsDialog({
             saveNote="Restarts the phone. Does not change the network exit — use Apply above for that."
             onSave={onSave}
           />
+          <AnalyticsSettings />
         </div>
       </div>
     </div>

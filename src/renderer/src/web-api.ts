@@ -188,6 +188,10 @@ export function installWebApi(): void {
       return file ? invoke('har:open', await upload(file)) : null
     },
     copyText: (text: string) => navigator.clipboard.writeText(text),
+    // A lab server sends no analytics, so the browser never asks.
+    analyticsState: async () => ({ available: false, consent: 'off' }),
+    setAnalytics: async () => ({ available: false, consent: 'off' }),
+    analyticsFeature: async () => undefined,
     on: (channel: string, cb: (...args: unknown[]) => void) => {
       let set = listeners.get(channel)
       if (!set) listeners.set(channel, (set = new Set()))

@@ -2,6 +2,8 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, Notification, safeStorage, shell } from 'electron'
 import { Controller, unusedFolderIn, type Host } from './controller'
+import { Analytics, buildConfig, errorAreaForChannel, featureForChannel } from './analytics'
+import { classifyError, FEATURES } from './analytics-schema'
 import { startMcpHttp } from './mcp'
 import { appendLog, installQuietLog } from './quiet'
 import type { TokenCipher } from './watcher'
@@ -104,6 +106,17 @@ function openDashboard(target: string, origin: string): void {
   opened.loadURL(target).catch(() => undefined)
 }
 
+// Opt-in analytics. No host or key at build time: `available` is false and nothing is ever sent.
+const analytics = new Analytics({
+  config: buildConfig(
+    typeof __SIDEGLASS_ANALYTICS_HOST__ === 'string' ? __SIDEGLASS_ANALYTICS_HOST__ : undefined,
+    typeof __SIDEGLASS_ANALYTICS_KEY__ === 'string' ? __SIDEGLASS_ANALYTICS_KEY__ : undefined,
+  ),
+  dataDir: app.getPath('userData'),
+  appVersion: app.getVersion(),
+  log: (line) => controller.log(line),
+})
+
 const desktopHost: Host = {
   get dataDir() {
     return app.getPath('userData')
@@ -151,18 +164,39 @@ const desktopHost: Host = {
   },
   openDashboard,
   tokenCipher,
+  analytics,
 }
 
 const controller = new Controller(desktopHost)
 for (const [channel, handler] of Object.entries(controller.handlers)) {
-  ipcMain.handle(channel, (_, ...args: unknown[]) => handler(...args))
+  ipcMain.handle(channel, async (_, ...args: unknown[]) => {
+    const feature = featureForChannel(channel, args)
+    if (feature) analytics.featureUsed(feature)
+    try {
+      return await handler(...args)
+    } catch (error) {
+      // Only the area and the error's class are recorded; the message goes back to the window as before.
+      const area = errorAreaForChannel(channel)
+      if (area) analytics.track({ event: 'error', properties: { area, error_class: classifyError(error) } })
+      throw error
+    }
+  })
 }
+ipcMain.handle('analytics:state', () => analytics.snapshot())
+ipcMain.handle('analytics:set', (_, consent: unknown) =>
+  analytics.setConsent(consent === 'on' ? 'on' : consent === 'off' ? 'off' : 'undecided'),
+)
+ipcMain.handle('analytics:feature', (_, feature: unknown) => {
+  // Only the fixed list; anything else from the window is ignored.
+  if ((FEATURES as readonly unknown[]).includes(feature)) analytics.featureUsed(feature as (typeof FEATURES)[number])
+})
 
 app.whenReady().then(() => {
   const logFile = controller.logFile
   installQuietLog(logFile)
   appendLog(logFile, `Sideglass ${new Date().toISOString()}`)
   controller.init()
+  analytics.track({ event: 'app_opened' })
   createWindow()
   // MCP for agents (Claude Code, Cursor...), on this computer only. SIDEGLASS_MCP=0 turns it off.
   if (process.env.SIDEGLASS_MCP !== '0') {
@@ -193,6 +227,8 @@ function stopSessionThenQuit(): Promise<void> {
     // 8s bounds recording teardown and the emulator. stop() releases the hook
     // host and the proxy route before that clock starts.
     await controller.stop(8_000)
+    // Send what is queued, if analytics is on. Never holds the quit for long.
+    await Promise.race([analytics.flush(), new Promise((r) => setTimeout(r, 2_000))])
     stopped = true
     app.quit()
   })()

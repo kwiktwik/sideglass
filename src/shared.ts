@@ -14,6 +14,7 @@ import type { CloneOptions, CloneResult } from './main/clone'
 import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions } from './main/watcher'
 import type { RecordingState } from './main/recorder'
+import type { Feature } from './main/analytics-schema'
 
 export type { IntervalUnit, WatchCreated, WatcherStatus, WatchOptions }
 export type { RecordingState }
@@ -39,6 +40,15 @@ export interface Settings {
   usbSerial?: string
   /** Where the phone's traffic leaves this computer. Missing means direct. */
   upstream?: Upstream
+  /** Opt-in analytics. Missing means the user has not been asked yet: nothing is sent. */
+  analytics?: 'on' | 'off'
+}
+export type { Feature }
+export type AnalyticsConsent = 'undecided' | 'on' | 'off'
+export interface AnalyticsState {
+  /** False when this build has no analytics endpoint (or in a lab browser): never ask. */
+  available: boolean
+  consent: AnalyticsConsent
 }
 /**
  * Network exit for captured traffic. `ssh` keeps a SOCKS tunnel open to another machine
@@ -110,6 +120,11 @@ export interface Api {
   /** Saves and stops the current session; call start() afterwards. */
   saveSettings(settings: Settings): Promise<Settings>
   openCertificateSettings(): Promise<void>
+  analyticsState(): Promise<AnalyticsState>
+  /** Save the user's analytics answer. Does not restart the session. */
+  setAnalytics(consent: AnalyticsConsent): Promise<AnalyticsState>
+  /** Note that a tab was opened, for feature_first_used. Sent once per feature, only when analytics is on. */
+  analyticsFeature(feature: Feature): Promise<void>
   /** Saves and applies the network exit at once, without restarting the session. */
   setUpstream(upstream: Upstream): Promise<UpstreamSetResult>
   upstreamState(): Promise<UpstreamState>

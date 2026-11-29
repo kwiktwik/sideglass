@@ -11,6 +11,7 @@ import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
 import { WatchersButton } from './Watch'
 import { UpstreamBadge } from './NetworkExit'
+import { AnalyticsPrompt, useAnalyticsState } from './Analytics'
 
 type Tab = 'requests' | 'timeline' | 'logs' | 'refused' | 'storage' | 'code'
 
@@ -33,6 +34,7 @@ export function App() {
   const [archive, setArchive] = useState<ExchangeSummary[] | null>(null)
   const [codeRequest, setCodeRequest] = useState<CodeRequest | null>(null)
   const ready = progress.ready?.state === 'done'
+  const [analytics, setAnalytics] = useAnalyticsState()
 
   /** Save the phone choice and start a fresh session with it. */
   const choose = async (next: Settings) => {
@@ -91,6 +93,15 @@ export function App() {
 
   const list = useMemo(() => [...exchanges.values()], [exchanges])
 
+  // feature_first_used for tabs. The main process sends each once, and only if analytics is on.
+  useEffect(() => {
+    if (ready) void window.api.analyticsFeature(`tab_${tab}`).catch(() => undefined)
+  }, [ready, tab])
+
+  const prompt = analytics?.available && analytics.consent === 'undecided' && (
+    <AnalyticsPrompt onAnswer={(consent) => void setAnalytics(consent)} />
+  )
+
   if (!settings) return null
   if (!settings.phone) {
     return (
@@ -98,6 +109,7 @@ export function App() {
         <h1>Sideglass</h1>
         <p className="muted">Which phone should Sideglass watch? You can change this later in Settings.</p>
         <PhoneChoice initial={settings} saveLabel="Continue" onSave={choose} />
+        {prompt}
       </div>
     )
   }
@@ -115,6 +127,7 @@ export function App() {
           onChangePhone={() => setShowSettings(true)}
         />
         {dialog}
+        {prompt}
       </>
     )
   }
@@ -208,6 +221,7 @@ export function App() {
         }}
       />
       {dialog}
+      {prompt}
     </div>
   )
 }

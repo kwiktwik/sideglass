@@ -4,6 +4,11 @@ import { defineConfig } from 'electron-vite'
 
 export default defineConfig({
   main: {
+    // Opt-in analytics endpoint (docs/analytics.md). Either one missing: analytics is compiled out.
+    define: {
+      __SIDEGLASS_ANALYTICS_HOST__: JSON.stringify(process.env.SIDEGLASS_ANALYTICS_HOST ?? ''),
+      __SIDEGLASS_ANALYTICS_KEY__: JSON.stringify(process.env.SIDEGLASS_ANALYTICS_KEY ?? ''),
+    },
     build: {
       // Tango is ESM-only. Bundle it into the main process instead of require().
       externalizeDeps: {
