@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { generateSPKIFingerprint } from 'mockttp'
 import { join } from 'node:path'
@@ -41,6 +41,7 @@ import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './
 import { Mirror } from './mirror'
 import { Recorder, type RecordingState } from './recorder'
 import type { Sdk } from './sdk'
+import { ScreenMap, parseResumedActivity } from './screen-map'
 import type { PhoneSpec } from './emulator'
 import type { Device, LaunchOptions, LaunchResult, PhoneMode, Settings } from '../shared'
 import type { ProxyRule } from './rules'
@@ -75,6 +76,11 @@ export interface Progress {
 export class Session extends EventEmitter {
   readonly proxy = new CaptureProxy()
   readonly timeline = new Timeline()
+  /** The screens visited, saved under `screenmaps/<history id>` as they appear. */
+  readonly screens = new ScreenMap()
+  private screenTimers: NodeJS.Timeout[] = []
+  private screenChain: Promise<unknown> = Promise.resolve()
+  private readonly startedId = `${Date.now()}`
   private attrib: Attributor | null = null
   private lock: LockKeeper | null = null
   private runtimeTimer: NodeJS.Timeout | null = null
@@ -734,6 +740,107 @@ export class Session extends EventEmitter {
     }
   }
 
+  private get screenMapId(): string {
+    return this.history?.sessionId ?? this.startedId
+  }
+
+  private screenMapDir(id: string): string {
+    return join(this.dataDir, 'screenmaps', id.replace(/[^\w-]/g, ''))
+  }
+
+  /**
+   * Look at the phone's screen once: foreground activity, UI tree and a screenshot. A new screen or a move
+   * between screens is added to the map and saved. Looks are queued, because uiautomator runs one dump at a time.
+   */
+  captureScreen(): Promise<{ changed: boolean; node: string | null }> {
+    const run = async () => {
+      const adb = this.requireAdb()
+      const at = Date.now()
+      const [resumed, xml] = await Promise.all([
+        adb.shell('dumpsys activity activities | grep -E "ResumedActivity"', 10_000).catch(() => ''),
+        adb.shell('uiautomator dump /sdcard/sg-map.xml >/dev/null 2>&1; cat /sdcard/sg-map.xml; rm -f /sdcard/sg-map.xml', 30_000).catch(() => ''),
+      ])
+      const png = await adb.execBuffer(['exec-out', 'screencap', '-p'], 20_000).catch(() => undefined)
+      const seen = this.screens.observe({ at, activity: parseResumedActivity(resumed), xml, png }, this.timeline.inputs)
+      if (!seen) return { changed: false, node: null }
+      if (seen.changed) {
+        try {
+          this.screens.callsOf(seen.node, this.proxy.exchanges.values())
+          this.screens.save(this.screenMapDir(this.screenMapId))
+        } catch (error) {
+          this.log(`Could not save the screen map: ${(error as Error).message}`)
+        }
+        this.emit('screen-map', this.screenMapData())
+      }
+      return { changed: seen.changed, node: seen.node.id }
+    }
+    const next = this.screenChain.then(run, run)
+    this.screenChain = next.catch(() => undefined)
+    return next
+  }
+
+  /** After a tap, swipe or key: look once the screen has settled, and again for a slow transition. */
+  screenMapSoon(): void {
+    if (!this.device) return
+    this.screenTimers.forEach(clearTimeout)
+    this.screenTimers = [1200, 3500].map((ms) => setTimeout(() => void this.captureScreen().catch(() => undefined), ms))
+  }
+
+  /** The map of this session, or of a saved one. Calls are filled in from the live capture or the history. */
+  screenMapData(sessionId?: string) {
+    const live = !sessionId || sessionId === this.screenMapId
+    const map = live ? this.screens : ScreenMap.load(this.screenMapDir(sessionId))
+    if (live) for (const node of map.nodes.values()) map.callsOf(node, this.proxy.exchanges.values())
+    return map.data()
+  }
+
+  /** One screen of this session or a saved one: its screenshot and the elements it had. */
+  screenMapNode(id: string, sessionId?: string) {
+    const live = !sessionId || sessionId === this.screenMapId
+    const map = live ? this.screens : ScreenMap.load(this.screenMapDir(sessionId))
+    const node = map.nodes.get(id)
+    if (!node) return null
+    const calls = live ? map.callsOf(node, this.proxy.exchanges.values()) : node.requestIds
+    const requests = calls.flatMap((rid) => {
+      const found = this.getExchange(rid)
+      return found ? [summarize(found)] : []
+    })
+    return { node, shot: map.shots.get(id)?.toString('base64') ?? null, requests }
+  }
+
+  /** The whole map as one JSON document: screens with their UI tree, screenshot and calls, and the moves between them. */
+  exportScreenMap(sessionId?: string) {
+    const data = this.screenMapData(sessionId)
+    return {
+      format: 'sideglass-screen-map',
+      version: 1,
+      session: sessionId ?? this.screenMapId,
+      exportedAt: new Date().toISOString(),
+      screens: data.nodes.map((n) => {
+        const full = this.screenMapNode(n.id, sessionId)
+        return {
+          id: n.id,
+          activity: n.activity,
+          structureHash: n.hash,
+          firstSeen: new Date(n.firstAt).toISOString(),
+          ui: n.ui,
+          screenshotPng: full?.shot ?? null,
+          calls: (full?.requests ?? []).map((r) => ({ id: r.id, method: r.method, url: r.url, status: r.status ?? null, at: r.startedAt })),
+        }
+      }),
+      moves: data.edges.map((e) => ({ order: e.seq + 1, from: e.from, to: e.to, at: new Date(e.at).toISOString(), input: e.label })),
+    }
+  }
+
+  /** Sessions that have a saved screen map, newest first. */
+  screenMapSessions(): string[] {
+    try {
+      return readdirSync(join(this.dataDir, 'screenmaps')).sort().reverse()
+    } catch {
+      return []
+    }
+  }
+
   hooksState(): HooksSnapshot {
     const live = this.hooks?.snapshot()
     if (!live) return { enabled: this.hooksEnabled, ready: false, starting: false, message: '', rooted: this.rooted }
@@ -939,6 +1046,8 @@ export class Session extends EventEmitter {
   }
 
   private async finishStop(): Promise<void> {
+    this.screenTimers.forEach(clearTimeout)
+    this.screenTimers = []
     // Before the emulator goes: a recording left running would keep its file open.
     await this.recorder?.discard().catch(() => undefined)
     this.recorder = null

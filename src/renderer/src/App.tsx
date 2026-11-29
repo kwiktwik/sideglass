@@ -9,12 +9,13 @@ import { Setup } from './Setup'
 import { Storage } from './Storage'
 import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
+import { ScreenMap } from './ScreenMap'
 import { WatchersButton } from './Watch'
 import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
 import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
-type Tab = 'requests' | 'timeline' | 'logs' | 'refused' | 'storage' | 'code'
+type Tab = 'requests' | 'timeline' | 'screens' | 'logs' | 'refused' | 'storage' | 'code'
 
 export function App() {
   const [progress, setProgress] = useState<Record<string, Progress>>({})
@@ -96,7 +97,7 @@ export function App() {
 
   // feature_first_used for tabs. The main process sends each once, and only if analytics is on.
   useEffect(() => {
-    if (ready) void window.api.analyticsFeature(`tab_${tab}`).catch(() => undefined)
+    if (ready && tab !== 'screens') void window.api.analyticsFeature(`tab_${tab}`).catch(() => undefined)
   }, [ready, tab])
 
   const prompt = analytics && needsAnswer(analytics) && (
@@ -144,6 +145,9 @@ export function App() {
           </button>
           <button className={tab === 'timeline' ? 'on' : ''} onClick={() => setTab('timeline')}>
             Timeline <span className="count">{inputs.length}</span>
+          </button>
+          <button className={tab === 'screens' ? 'on' : ''} onClick={() => setTab('screens')} title="The screens visited, and the taps between them">
+            Screens
           </button>
           <button className={tab === 'logs' ? 'on' : ''} onClick={() => setTab('logs')}>
             Logs
@@ -204,6 +208,7 @@ export function App() {
           />
         )}
         {tab === 'timeline' && <Timeline inputs={inputs} requests={list} />}
+        {tab === 'screens' && <ScreenMap requestCount={list.length} />}
         {tab === 'logs' && <Logs lines={logs} pid={appPid} />}
         {tab === 'refused' && <Refused list={refused} onUnpin={(pkg) => setUnpinRequest({ pkg, n: Date.now() })} />}
         {tab === 'storage' && <Storage pkg={focusApp} />}
