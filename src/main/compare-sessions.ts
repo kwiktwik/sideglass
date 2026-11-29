@@ -9,18 +9,29 @@ export interface ComparableCall {
   status?: number
   requestBody?: string
   responseBody?: string
+  startedAt?: number
+}
+
+/** A screen (activity) the phone showed during a saved session, from logcat. */
+export interface ScreenVisit {
+  at: number
+  screen: string
 }
 
 export interface ComparedCall {
   method: string
   host: string
   template: string
+  /** The screen on show when the call was first made, when the session recorded screens. */
+  screen?: string
 }
 
 export interface SessionCompare {
   added: ComparedCall[]
   removed: ComparedCall[]
   changed: (ComparedCall & { changes: string[] })[]
+  /** Screens shown in only one of the two sessions. Absent when neither session recorded screens. */
+  screens?: { added: string[]; removed: string[] }
 }
 
 interface Shape {
@@ -36,9 +47,13 @@ interface Shape {
  * The same method, host, and templated path are one call. Values that change
  * (a user id, a timestamp) are not a shape change; the set of fields is.
  */
-export function compareSessionCalls(before: ComparableCall[], after: ComparableCall[]): SessionCompare {
-  const left = group(before)
-  const right = group(after)
+export function compareSessionCalls(
+  before: ComparableCall[],
+  after: ComparableCall[],
+  screens?: { before: ScreenVisit[]; after: ScreenVisit[] },
+): SessionCompare {
+  const left = group(before, screens?.before ?? [])
+  const right = group(after, screens?.after ?? [])
   const added: ComparedCall[] = []
   const removed: ComparedCall[] = []
   const changed: SessionCompare['changed'] = []
@@ -53,17 +68,39 @@ export function compareSessionCalls(before: ComparableCall[], after: ComparableC
   }
   for (const [key, shape] of left) if (!right.has(key)) removed.push(shape.call)
   const byName = (a: ComparedCall, b: ComparedCall) => `${a.method} ${a.host}${a.template}`.localeCompare(`${b.method} ${b.host}${b.template}`)
-  return { added: added.sort(byName), removed: removed.sort(byName), changed: changed.sort(byName) }
+  const result: SessionCompare = { added: added.sort(byName), removed: removed.sort(byName), changed: changed.sort(byName) }
+  if (screens && (screens.before.length || screens.after.length)) {
+    const shown = (visits: ScreenVisit[]) => [...new Set(visits.map((visit) => visit.screen))]
+    const beforeScreens = new Set(shown(screens.before))
+    const afterScreens = new Set(shown(screens.after))
+    result.screens = {
+      added: [...afterScreens].filter((screen) => !beforeScreens.has(screen)).sort(),
+      removed: [...beforeScreens].filter((screen) => !afterScreens.has(screen)).sort(),
+    }
+  }
+  return result
 }
 
-function group(calls: ComparableCall[]): Map<string, Shape> {
+/** The last screen shown at or before [at]. Visits are oldest first. */
+export function screenAt(visits: ScreenVisit[], at: number | undefined): string | undefined {
+  if (at === undefined) return undefined
+  let found: string | undefined
+  for (const visit of visits) {
+    if (visit.at > at) break
+    found = visit.screen
+  }
+  return found
+}
+
+function group(calls: ComparableCall[], visits: ScreenVisit[]): Map<string, Shape> {
   const grouped = new Map<string, Shape>()
+  const ordered = [...visits].sort((a, b) => a.at - b.at)
   for (const call of calls) {
     const template = templatePath(call.path || '/')
     const host = call.host.replace(/:\d+$/, '')
     const key = `${call.method.toUpperCase()} ${host}${template}`
     const shape: Shape = {
-      call: { method: call.method.toUpperCase(), host, template },
+      call: { method: call.method.toUpperCase(), host, template, ...withScreen(screenAt(ordered, call.startedAt)) },
       status: call.status ?? null,
       query: queryKeys(call.url),
       request: jsonFields(call.requestBody),
@@ -79,6 +116,10 @@ function group(calls: ComparableCall[]): Map<string, Shape> {
     }
   }
   return grouped
+}
+
+function withScreen(screen: string | undefined): { screen?: string } {
+  return screen ? { screen } : {}
 }
 
 function shapeChanges(before: Shape, after: Shape): string[] {

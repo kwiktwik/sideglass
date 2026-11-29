@@ -95,6 +95,17 @@ left; the phone is on the right, and you click and drag on it to use it.
   The result is kept per app version, so it opens instantly next time.
   For a Flutter app, jadx only has the Android wrapper. Sideglass also reads `libapp.so` for URLs and API paths,
   copies bundled `.env` files and `shorebird.yaml` into `flutter/`, and lists credential-shaped strings in `flutter/secrets.txt`.
+- **Versions:** save each release of an app (**Save installed** reads the copy on the phone, **Add APK
+  file…** reads a file), then pick two to see what the newer one added or removed: endpoints (ids in
+  paths templated, so `/notes/123` and `/notes/456` are one endpoint), hosts, permissions, hardware
+  features, SDKs and libraries, screens (activities), components, exported components, feature flags,
+  secret-shaped strings (masked) and strings (dex string table and string resources; obfuscated
+  renames ignored). Pick a saved session for each version to also compare the same flow on both:
+  calls added, removed or changed in shape, the screen each new call was made on, and screens only
+  one session showed (screens are recorded from logcat while capturing). **Export JSON + Markdown**
+  writes both reports into a new folder, labelled with the source app. Only the APK files are read:
+  no jadx, no Java, and nothing leaves the computer. The same engine (`src/main/version-diff.ts`)
+  makes Sideglass Cloud's app diffs.
 - **Storage:** databases and shared preferences of the launched app, on a rooted phone or a
   debuggable app.
 - **Launch hooks** (the **Hooks** switch on the virtual phone, on by default): Sideglass watches
@@ -229,6 +240,7 @@ An agent can then drive the phone and read what it sent:
 | History | `list_sessions`, `search_history` (every saved session, by text, app, host, time), `load_session` |
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
+| Versions | `list_versions`, `diff_versions` (each side a saved `version_id`, `apk_paths` or the `installed_package`; optional `before_session`/`after_session`; `format` markdown or json; `export` saves both) |
 | Watch | `watch_request` (needs a signed-in Sideglass Cloud account) |
 
 Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the

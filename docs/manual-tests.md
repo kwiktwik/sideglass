@@ -121,3 +121,32 @@ c. **From my phone (USB):** virtual phone running, real phone plugged in.
 - Google sign-in on the virtual phone goes through the capture proxy and has not been completed
   with a real account yet.
 - Copying an app from a real arm64 phone to the x86_64 virtual phone has not been tried.
+
+## Run 2: 2026-11-29, Linux server (T-3 version diff, KWIK-1089)
+
+- **Machine:** the same server as Run 1 (no phone, no display).
+- **Sideglass commit:** `06e2b9c` (main) plus this pull request.
+- **What was run:** the version-diff engine on two pairs of real releases from F-Droid, read
+  straight from the APK files (`extractApkFiles` → `diffVersions` → Markdown and JSON).
+
+| Pair | Took | Result |
+|---|---|---|
+| Binary Eye 1.75.6 (181) → 1.76.1 (184) | 0.7 s | pass: the three upstream changelog entries show up: GS1 medication strings, the new `CameraIntentActivity` alias (screen, component, exported), `android.hardware.wifi (optional)`. No endpoint, host, permission or SDK changes, and none reported |
+| Thunderbird 24.0 (33) → 25.0 (34) | 0.9 s | pass: Ktor added (library, `ktor.io` host), the feature-flag catalog URL on `thunderbird.github.io` added, Compose `PreviewActivity` added. No permission changes, none reported |
+
+Neither pair changes a permission or a named SDK, so those two sections were checked with the
+fixture releases in `src/main/version-diff.test.ts` (CAMERA → POST_NOTIFICATIONS, Firebase → Sentry).
+
+### Steps for a person
+
+1. **Versions tab, installed copy.** Install an app you are allowed to test, launch it, open
+   **Versions**, press **Save installed**. Update the app (Play or a newer APK), press it again.
+   Pick the two, press **Diff**. Expect the version numbers on both sides and the changes the
+   release notes describe.
+2. **Session compare.** With version 1 installed, start a fresh capture (restart the phone so a new
+   session starts), walk one flow (open, sign in, open a screen). Update the app, restart, walk the
+   same flow. In **Versions**, pick both versions and the two sessions. Expect calls added or
+   removed with the screen they were made on, and screens only one session showed.
+3. **Export.** **Export JSON + Markdown**, pick a folder. Expect a new folder with one `.json` and
+   one `.md`, both naming the source app.
+4. **Lab server.** Repeat 1 and 3 from a browser on `pnpm lab`; **Add APK file…** uploads the APK.

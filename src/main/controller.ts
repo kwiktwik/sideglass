@@ -37,6 +37,8 @@ import {
   visiblePrompts,
 } from './account'
 import { extractApkFiles } from './apk-facts'
+import { diffVersions, versionDiffJson, versionDiffMarkdown, versionDiffName, type VersionDiff, type VersionInput } from './version-diff'
+import { VersionStore } from './versions'
 import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { templatePath } from './url-template'
 
@@ -53,6 +55,17 @@ export interface SaveFileOptions {
   filterName?: string
   extensions?: string[]
 }
+/** One side of a version diff: a saved version, APK files on this machine, or the copy installed on the phone. */
+export type VersionPick = { id: string } | { apks: string[] } | { installed: string }
+
+/** Two versions to diff, and optionally the same flow captured on each (two saved session ids). */
+export interface VersionDiffRequest {
+  before: VersionPick
+  after: VersionPick
+  beforeSession?: string
+  afterSession?: string
+}
+
 export interface SaveFolderOptions {
   title: string
   buttonLabel?: string
@@ -591,6 +604,35 @@ export class Controller {
         if (a === b) throw new Error('Pick two different sessions.')
         return req().compareSessions(a, b)
       },
+      'versions:list': (pkg?: unknown) => this.versions.list(typeof pkg === 'string' && pkg ? pkg : undefined),
+      'versions:save-installed': async (pkg: unknown) => {
+        if (typeof pkg !== 'string' || !pkg) throw new Error('Pick an app.')
+        const facts = await extractApkFiles(await req().copyInstalledApks(pkg))
+        return this.versions.save(facts, 'installed on the phone')
+      },
+      'versions:save-apk': async (given?: unknown) => {
+        const file = await host.openFile({ title: 'Choose an APK to save as a version', filterName: 'APK', extensions: ['apk'] }, given)
+        if (!file) return null
+        return this.versions.save(await extractApkFiles([file]), file.split(/[/\\]/).pop() ?? 'app.apk')
+      },
+      'versions:remove': (id: unknown) => {
+        if (typeof id !== 'string') throw new Error('Pick a saved version.')
+        this.versions.remove(id)
+      },
+      'versions:diff': (request: unknown) => this.versionDiff(parseVersionDiffRequest(request)),
+      'versions:export': async (request: unknown) => {
+        const diff = await this.versionDiff(parseVersionDiffRequest(request))
+        const name = versionDiffName(diff)
+        const at = new Date()
+        const path = await host.saveFolder({ title: 'Export the version diff', buttonLabel: 'Export here', name }, (folder) => {
+          mkdirSync(folder, { recursive: true })
+          writeFileSync(join(folder, `${name}.json`), versionDiffJson(diff, at))
+          writeFileSync(join(folder, `${name}.md`), versionDiffMarkdown(diff, at))
+        })
+        if (!path) return null
+        host.showItem?.(path)
+        return { path }
+      },
       'calls:share': async (title: unknown, calls: unknown) => {
         const name = typeof title === 'string' && title.trim() ? title.trim() : 'Capture'
         const rows = Array.isArray(calls) ? calls.flatMap((call) => {
@@ -608,11 +650,45 @@ export class Controller {
         if (confirmed !== true) throw new Error('Confirm you have the right to analyse this file.')
         if (typeof pkg !== 'string') throw new Error('Pick an app.')
         const paths = await req().copyInstalledApks(pkg)
-        const facts = await extractApkFiles(paths)
+        // The cloud analysis keeps its own fields. Version-diff extras (every component, full URLs) stay on this computer.
+        const { components: _components, screens: _screens, urls: _urls, features: _features, ...facts } = await extractApkFiles(paths)
         const fileNames = paths.map((path) => path.split(/[/\\]/).pop() ?? 'app.apk')
         return pushAnalysis(this.accountFile, host.tokenCipher, { packageName: pkg, fileNames, confirmedRight: true, facts })
       },
     }
+  }
+
+  private versionStore: VersionStore | null = null
+  /** Saved version facts. Lives outside a session, so APK files can be diffed with no phone running. */
+  get versions(): VersionStore {
+    return (this.versionStore ??= new VersionStore(join(this.host.dataDir, 'versions')))
+  }
+
+  /** Facts for one side of a diff. APK files and an installed copy are saved too, so they can be picked again later. */
+  async versionInput(pick: VersionPick): Promise<VersionInput> {
+    if ('id' in pick) {
+      const stored = this.versions.load(pick.id)
+      return { facts: stored.facts, source: `saved ${new Date(stored.meta.savedAt).toISOString().slice(0, 10)} from ${stored.meta.source}` }
+    }
+    const paths = 'apks' in pick ? pick.apks : await this.requireSession().copyInstalledApks(pick.installed)
+    const facts = await extractApkFiles(paths)
+    const source = 'apks' in pick ? paths.map((path) => path.split(/[/\\]/).pop() ?? 'app.apk').join(', ') : 'installed on the phone'
+    this.versions.save(facts, source)
+    return { facts, source }
+  }
+
+  /** What changed between two versions, plus the session compare when two sessions are given. */
+  async versionDiff(request: VersionDiffRequest): Promise<VersionDiff> {
+    const before = await this.versionInput(request.before)
+    const after = await this.versionInput(request.after)
+    const diff = diffVersions(before, after)
+    if (request.beforeSession || request.afterSession) {
+      if (!request.beforeSession || !request.afterSession) throw new Error('Pick a saved session for each version, or none.')
+      if (request.beforeSession === request.afterSession) throw new Error('Pick two different sessions.')
+      const compare = this.requireSession().compareSessions(request.beforeSession, request.afterSession)
+      diff.sessions = { ...compare, beforeSession: request.beforeSession, afterSession: request.afterSession }
+    }
+    return diff
   }
 
   private get accountFile(): string {
@@ -622,6 +698,23 @@ export class Controller {
   private get promptsFile(): string {
     return join(this.host.dataDir, 'prompts.json')
   }
+}
+
+/** The window sends saved version ids or an installed package. APK paths come only from the MCP tool, which checks them. */
+export function parseVersionDiffRequest(input: unknown): VersionDiffRequest {
+  const value = (input ?? {}) as Record<string, unknown>
+  const pick = (side: unknown): VersionPick => {
+    if (typeof side === 'string' && side) return { id: side }
+    const row = (side ?? {}) as Record<string, unknown>
+    if (typeof row.id === 'string' && row.id) return { id: row.id }
+    if (typeof row.installed === 'string' && row.installed) return { installed: row.installed }
+    throw new Error('Pick two versions.')
+  }
+  const before = pick(value.before)
+  const after = pick(value.after)
+  if ('id' in before && 'id' in after && before.id === after.id) throw new Error('Pick two different versions.')
+  const session = (id: unknown) => (typeof id === 'string' && id ? id : undefined)
+  return { before, after, beforeSession: session(value.beforeSession), afterSession: session(value.afterSession) }
 }
 
 /** A path for a new folder inside `dir` that does not clash with anything already there. Not created. */

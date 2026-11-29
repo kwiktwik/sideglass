@@ -78,6 +78,12 @@ const CHANNELS: Record<string, string> = {
   accountPrompts: 'account:prompts',
   accountDismiss: 'account:dismiss',
   compareSessions: 'history:compare',
+  versions: 'versions:list',
+  saveInstalledVersion: 'versions:save-installed',
+  saveApkVersion: 'versions:save-apk',
+  removeVersion: 'versions:remove',
+  diffVersions: 'versions:diff',
+  exportVersionDiff: 'versions:export',
   shareCalls: 'calls:share',
   analyseApp: 'cloud:analyse',
   recordingState: 'record:state',
@@ -209,6 +215,10 @@ export function installWebApi(): void {
     openHar: async () => {
       const file = await pick('.har,application/json')
       return file ? invoke('har:open', await upload(file)) : null
+    },
+    saveApkVersion: async () => {
+      const file = await pick('.apk')
+      return file ? invoke('versions:save-apk', await upload(file)) : null
     },
     copyText: (text: string) => navigator.clipboard.writeText(text),
     // The lab server is updated on the server, not from the browser: auto-update is desktop only.

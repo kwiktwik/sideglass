@@ -49,7 +49,7 @@ import { Adb } from './adb'
 import { Attributor } from './attrib'
 import { ensureDirectAppStarts, Hooks, waitForSettledRuntime, type HooksSnapshot } from './hooks'
 import { Timeline } from './timeline'
-import { Logcat, type LogLine } from './logcat'
+import { Logcat, screenFromLog, type LogLine } from './logcat'
 import { NotificationLog } from './notifications'
 import { classifyRefusal, type Refusal } from './refusal'
 import { CaptureProxy, summarize, type Exchange, type ExchangeSummary } from './proxy'
@@ -230,6 +230,7 @@ export class Session extends EventEmitter {
     this.logcat = new Logcat(adb)
     this.logcat.on('lines', (lines: LogLine[]) => {
       this.checkRefusals(lines)
+      this.recordScreens(lines)
       this.emit('logcat', lines)
     })
     this.logcat.start()
@@ -989,12 +990,35 @@ export class Session extends EventEmitter {
     return this.history?.load(id) ?? []
   }
 
-  /** Added, removed, and changed calls between two saved sessions. Reads only the local history file. */
+  /** Added, removed, and changed calls, and the screens only one showed, between two saved sessions. Reads only the local history file. */
   compareSessions(a: string, b: string) {
     const left = this.history?.sessionExchanges(a) ?? []
     const right = this.history?.sessionExchanges(b) ?? []
     if (!left.length && !right.length) throw new Error('Those saved sessions have no requests.')
-    return compareSessionCalls(left, right)
+    const screens = { before: this.history?.sessionScreens(a) ?? [], after: this.history?.sessionScreens(b) ?? [] }
+    return compareSessionCalls(left, right, screens)
+  }
+
+  private lastScreen = ''
+
+  /**
+   * Keep each new screen of the app under test in the saved session, for a session compare. That is an
+   * app launched from Sideglass or one whose requests were captured, so the launcher and system UI stay out.
+   */
+  private recordScreens(lines: LogLine[]): void {
+    let tested: Set<string> | null = null
+    for (const line of lines) {
+      const found = screenFromLog(line)
+      if (!found || found.screen === this.lastScreen) continue
+      tested ??= appsUnderTest(this.refusals.keys(), this.proxy.exchanges.values())
+      if (!tested.has(found.app)) continue
+      this.lastScreen = found.screen
+      try {
+        this.history?.saveScreen(Date.now(), found.app, found.screen)
+      } catch (error) {
+        this.log(`Could not save the screen: ${(error as Error).message}`)
+      }
+    }
   }
 
   /** The installed app's APK set, for an analysis the user asked to upload. */
@@ -1152,4 +1176,11 @@ export class Session extends EventEmitter {
     if (this.emulator) await stopEmulator(this.emulator)
     await this.proxy.stop()
   }
+}
+
+/** Apps launched from Sideglass plus every app a captured request was tagged with. */
+export function appsUnderTest(launched: Iterable<string>, exchanges: Iterable<{ app?: string }>): Set<string> {
+  const apps = new Set(launched)
+  for (const exchange of exchanges) if (exchange.app) apps.add(exchange.app)
+  return apps
 }

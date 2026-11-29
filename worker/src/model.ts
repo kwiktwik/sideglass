@@ -266,11 +266,7 @@ export interface Analysis {
   secrets: SecretView[]
 }
 
-export interface SdkRule {
-  name: string
-  packages: string[]
-  hosts: string[]
-}
+export type { SdkRule } from '../../src/main/version-diff'
 
 export interface BlockHost {
   host: string

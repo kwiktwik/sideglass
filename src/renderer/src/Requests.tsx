@@ -445,17 +445,34 @@ export function Requests({
           <span>Added {compared.added.length}</span>
           <span>Removed {compared.removed.length}</span>
           <span>Changed {compared.changed.length}</span>
+          {compared.screens && (
+            <span>
+              Screens +{compared.screens.added.length} −{compared.screens.removed.length}
+            </span>
+          )}
           <ul>
             {compared.added.slice(0, 8).map((call) => (
-              <li key={`a-${call.method}${call.host}${call.template}`}>+ {call.method} {call.host}{call.template}</li>
+              <li key={`a-${call.method}${call.host}${call.template}`}>
+                + {call.method} {call.host}{call.template}
+                {call.screen && <span className="muted"> on {call.screen.split('.').pop()}</span>}
+              </li>
             ))}
             {compared.removed.slice(0, 8).map((call) => (
-              <li key={`r-${call.method}${call.host}${call.template}`}>− {call.method} {call.host}{call.template}</li>
+              <li key={`r-${call.method}${call.host}${call.template}`}>
+                − {call.method} {call.host}{call.template}
+                {call.screen && <span className="muted"> on {call.screen.split('.').pop()}</span>}
+              </li>
             ))}
             {compared.changed.slice(0, 8).map((call) => (
               <li key={`c-${call.method}${call.host}${call.template}`}>
                 {call.method} {call.host}{call.template} · {call.changes.join(', ')}
               </li>
+            ))}
+            {compared.screens?.added.slice(0, 8).map((screen) => (
+              <li key={`sa-${screen}`}>+ screen {screen}</li>
+            ))}
+            {compared.screens?.removed.slice(0, 8).map((screen) => (
+              <li key={`sr-${screen}`}>− screen {screen}</li>
             ))}
           </ul>
         </div>

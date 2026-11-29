@@ -19,6 +19,20 @@ export function parseLogLine(raw: string): LogLine | null {
   return { at: match[1], pid: Number(match[2]), level: match[3], tag: match[4], message: match[5] }
 }
 
+const DISPLAYED = /^(?:Displayed|START u\d+ \{.*?\bcmp=)\s*([A-Za-z][\w.]*)\/([\w.$]+)/
+
+/**
+ * The activity a line says is starting or now on screen: `Displayed com.example/.Main: +350ms` or
+ * `START u0 {… cmp=com.example/.Main …}` from ActivityTaskManager. `.Main` becomes `com.example.Main`.
+ */
+export function screenFromLog(line: Pick<LogLine, 'tag' | 'message'>): { app: string; screen: string } | null {
+  if (line.tag !== 'ActivityTaskManager' && line.tag !== 'ActivityManager') return null
+  const match = DISPLAYED.exec(line.message)
+  if (!match) return null
+  const [, app, cls] = match
+  return { app, screen: cls.startsWith('.') ? `${app}${cls}` : cls }
+}
+
 /** Streams `logcat -v threadtime` from now on, in small batches. */
 export class Logcat extends EventEmitter {
   private child: ChildProcess | null = null

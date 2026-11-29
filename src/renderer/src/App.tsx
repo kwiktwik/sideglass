@@ -7,6 +7,7 @@ import { Logs } from './Logs'
 import { Refused } from './Refused'
 import { Setup } from './Setup'
 import { Storage } from './Storage'
+import { Versions } from './Versions'
 import { Code, type CodeRequest } from './Code'
 import { Timeline } from './Timeline'
 import { Notifications } from './Notifications'
@@ -16,7 +17,7 @@ import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
 import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
-type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code'
+type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code' | 'versions'
 
 export function App() {
   const [progress, setProgress] = useState<Record<string, Progress>>({})
@@ -176,6 +177,9 @@ export function App() {
           <button className={tab === 'code' ? 'on' : ''} onClick={() => setTab('code')} title="Decompile an app and read its code">
             Code
           </button>
+          <button className={tab === 'versions' ? 'on' : ''} onClick={() => setTab('versions')} title="Diff two versions of an app">
+            Versions
+          </button>
           <div className="spacer" />
           <DeviceSwitch current={settings} onSave={(s) => void choose(s)} />
           <UpstreamBadge onOpen={() => setShowSettings(true)} />
@@ -229,6 +233,7 @@ export function App() {
         {tab === 'logs' && <Logs lines={logs} pid={appPid} />}
         {tab === 'refused' && <Refused list={refused} onUnpin={(pkg) => setUnpinRequest({ pkg, n: Date.now() })} />}
         {tab === 'storage' && <Storage pkg={focusApp} />}
+        {tab === 'versions' && <Versions focusApp={focusApp} />}
         {/* Kept mounted so the open file, tree and search survive a trip to another tab. */}
         <div className={tab === 'code' ? 'code-host' : 'code-host hidden'}>
           <Code focusApp={focusApp} request={codeRequest} />

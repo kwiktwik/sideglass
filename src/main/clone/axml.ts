@@ -17,6 +17,8 @@ const NO_INDEX = 0xffffffff
 const TYPE_REFERENCE = 0x01
 const TYPE_STRING = 0x03
 const TYPE_DYNAMIC_REFERENCE = 0x07
+const TYPE_INT_DEC = 0x10
+const TYPE_INT_HEX = 0x11
 const TYPE_INT_BOOLEAN = 0x12
 
 /** android:* attributes we touch, by resource id (names can be stripped by obfuscators). */
@@ -64,6 +66,8 @@ interface Attr {
   ref: number | null
   /** Set when the typed value is a boolean (android:exported). Null for other types. */
   bool: boolean | null
+  /** Set when the typed value is an integer (android:versionCode). Null for other types. */
+  int: number | null
 }
 
 interface Element {
@@ -237,7 +241,8 @@ function parse(buf: Buffer): Doc {
         const value = ref !== null ? null : rawText !== null ? rawText : dataType === TYPE_STRING ? str(data) : null
         // Android writes true as any non-zero int. False is 0.
         const bool = dataType === TYPE_INT_BOOLEAN ? data !== 0 : null
-        attrs.push({ offset, name, value, ref, bool })
+        const int = dataType === TYPE_INT_DEC || dataType === TYPE_INT_HEX ? data : null
+        attrs.push({ offset, name, value, ref, bool, int })
       }
       elements.push({ name: str(buf.readUInt32LE(ext + 4)) ?? '', parent: stack.at(-1) ?? -1, attrs })
       stack.push(elements.length - 1)
@@ -258,6 +263,7 @@ export interface ManifestNode {
   element: string
   attrs: Record<string, string | null>
   bools: Record<string, boolean>
+  ints: Record<string, number>
   children: ManifestNode[]
 }
 
@@ -268,6 +274,7 @@ export function manifestTree(axml: Buffer): ManifestNode[] {
     element: element.name,
     attrs: Object.fromEntries(element.attrs.map((attr) => [attr.name, attr.value])),
     bools: Object.fromEntries(element.attrs.filter((attr) => attr.bool !== null).map((attr) => [attr.name, attr.bool as boolean])),
+    ints: Object.fromEntries(element.attrs.filter((attr) => attr.int !== null).map((attr) => [attr.name, attr.int as number])),
     children: [],
   }))
   const roots: ManifestNode[] = []

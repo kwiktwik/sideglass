@@ -20,6 +20,8 @@ import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
 import type { Adb } from './adb'
+import type { VersionPick } from './controller'
+import { versionDiffJson, versionDiffMarkdown, versionDiffName } from './version-diff'
 import { describeMap } from './screen-map'
 import { parseUiDump, type UiNode } from './ui-dump'
 
@@ -961,6 +963,61 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
           }
         })
         return text({ ...saved, files: count })
+      }),
+  )
+
+  server.registerTool(
+    'list_versions',
+    { description: 'Saved app versions (newest first) that diff_versions can compare by id. diff_versions saves each APK or installed copy it reads.', inputSchema: { package: z.string().optional() } },
+    ({ package: pkg }) =>
+      guarded(() => {
+        const rows = controller.versions.list(pkg)
+        return text(rows.length ? rows.map((r) => `${r.id}  ${r.packageName} ${r.version}${r.versionCode ? ` (${r.versionCode})` : ''}  ${r.source}  ${new Date(r.savedAt).toISOString().slice(0, 19)}Z`).join('\n') : 'No saved versions.')
+      }),
+  )
+
+  const versionSide = z
+    .object({
+      version_id: z.string().optional().describe('A saved version from list_versions'),
+      apk_paths: z.array(z.string()).optional().describe('The APK set of one version, split APKs included (desktop: absolute paths; lab: upload ids)'),
+      installed_package: z.string().optional().describe('The copy installed on the phone now'),
+    })
+    .describe('Exactly one of version_id, apk_paths, installed_package')
+  const pickOf = (side: { version_id?: string; apk_paths?: string[]; installed_package?: string }): VersionPick => {
+    const given = [side.version_id, side.apk_paths?.length ? side.apk_paths : undefined, side.installed_package].filter((value) => value !== undefined)
+    if (given.length !== 1) throw new Error('Give exactly one of version_id, apk_paths, installed_package for each side.')
+    if (side.version_id) return { id: side.version_id }
+    if (side.apk_paths?.length) return { apks: artifacts.localFiles(side.apk_paths) }
+    return { installed: side.installed_package! }
+  }
+
+  server.registerTool(
+    'diff_versions',
+    {
+      description:
+        'What changed between two versions of an app: endpoints, hosts, permissions, SDKs, libraries, screens, components, ' +
+        'exported components, feature flags, secret-shaped strings (masked) and strings. Give before_session and after_session ' +
+        '(from list_sessions) to also compare the same flow captured on each version: calls added, removed or changed in shape, and screens. ' +
+        'Reads the APK files only (no jadx, no Java). export saves the report as JSON and Markdown and returns the paths or download links.',
+      inputSchema: {
+        before: versionSide,
+        after: versionSide,
+        before_session: z.string().optional(),
+        after_session: z.string().optional(),
+        format: z.enum(['markdown', 'json']).optional().describe('Default markdown'),
+        export: z.boolean().optional(),
+      },
+    },
+    ({ before, after, before_session, after_session, format, export: save }) =>
+      guarded(async () => {
+        const diff = await controller.versionDiff({ before: pickOf(before), after: pickOf(after), beforeSession: before_session, afterSession: after_session })
+        const at = new Date()
+        const body = format === 'json' ? versionDiffJson(diff, at) : versionDiffMarkdown(diff, at)
+        if (!save) return text(body)
+        const name = versionDiffName(diff)
+        const json = await artifacts.save(`${name}.json`, (path) => writeFileSync(path, versionDiffJson(diff, at)))
+        const markdown = await artifacts.save(`${name}.md`, (path) => writeFileSync(path, versionDiffMarkdown(diff, at)))
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ json, markdown }, null, 2) }, { type: 'text' as const, text: body }] }
       }),
   )
 
