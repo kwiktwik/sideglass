@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Install and first capture · Sideglass docs</title>
+  <meta name="description" content="Download Sideglass, install it on macOS, Windows or Linux, and capture your first request.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/assets/favicon.svg" alt="" width="22" height="22"> Sideglass</a>
+    <nav>
+      <a href="/#download">Download</a>
+      <a href="/docs/" aria-current="page">Docs</a>
+      <a href="/#cloud">Cloud</a>
+      <a href="https://github.com/kwiktwik/sideglass">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap docs">
+  <aside>
+    <nav>
+      <a href="/docs/" aria-current="page">Install and first capture</a>
+      <a href="/docs/tabs">The tabs</a>
+      <a class="sub" href="/docs/tabs#requests">Requests</a>
+      <a class="sub" href="/docs/tabs#timeline">Timeline</a>
+      <a class="sub" href="/docs/tabs#logs">Logs</a>
+      <a class="sub" href="/docs/tabs#refused">Refused TLS</a>
+      <a class="sub" href="/docs/tabs#storage">Storage</a>
+      <a class="sub" href="/docs/tabs#code">Code</a>
+      <a href="/docs/mcp">Agents (MCP)</a>
+      <a href="/docs/network-exit">Network exit</a>
+      <a href="/docs/privacy">Privacy and analytics</a>
+    </nav>
+  </aside>
+  <article>
+<h1>Install and first capture</h1>
+<p>From download to the first captured request takes about 15 minutes, most of it the one-time download of the Android system image (about 1.5 GB).</p>
+
+<h2 id="requirements">What you need</h2>
+<table>
+  <tr><th>Need</th><th>When</th></tr>
+  <tr><td>macOS (Apple Silicon or Intel), Linux x86_64, or Windows 10/11 64-bit</td><td>Always</td></tr>
+  <tr><td>Hardware virtualisation: any Apple Silicon or Intel Mac; KVM on Linux (<code>ls /dev/kvm</code>); “Windows Hypervisor Platform” on Windows</td><td>Only for the <b>virtual phone</b>. A USB phone works without it</td></tr>
+  <tr><td>About 8 GB of RAM and 10 GB of free disk</td><td>For the virtual phone and its system image</td></tr>
+  <tr><td>Java 17 or newer: install <a href="https://developer.android.com/studio">Android Studio</a> (its bundled Java is found automatically), or set <code>JAVA_HOME</code>. A <code>java</code> on <code>PATH</code> alone is not picked up</td><td>Only if Sideglass has to download the Android SDK itself (no Android Studio, no <code>ANDROID_HOME</code>), and for <b>Code</b> and <b>Clone app</b></td></tr>
+  <tr><td><a href="https://nodejs.org">Node.js</a> 24.15 or newer</td><td>Only for launch hooks and unpinning on the virtual phone. Without it apps still launch, without hooks</td></tr>
+</table>
+<p>You do not need to install the Android SDK first. Sideglass uses <code>ANDROID_HOME</code> or Android Studio's SDK when it finds one; otherwise it downloads Google's command-line tools into <code>~/.sideglass/android-sdk</code> (Google's SDK licence applies).</p>
+
+<h2 id="install">1. Download and install</h2>
+<p>Get the installer for your computer from the <a href="/#download">download button</a> (or the <a href="https://github.com/kwiktwik/sideglass/releases">GitHub releases page</a>).</p>
+<p><b>Builds are unsigned for now</b>, so the first launch needs one extra step:</p>
+
+<h3 id="install-mac">macOS</h3>
+<ol>
+  <li>Pick <b>Apple Silicon</b> (M1 and later) or <b>Intel</b>. Not sure? Apple menu → About This Mac: “Chip: Apple M…” means Apple Silicon.</li>
+  <li>Open the <code>.dmg</code> and drag <b>Sideglass</b> to <b>Applications</b>.</li>
+  <li>Because the app is not notarised yet, macOS says it “is damaged” or “cannot be opened”. Open Terminal and run once:
+<pre><code>xattr -cr /Applications/Sideglass.app</code></pre></li>
+  <li>Open Sideglass from Applications.</li>
+</ol>
+
+<h3 id="install-windows">Windows</h3>
+<ol>
+  <li>Run <code>Sideglass-Setup-….exe</code>.</li>
+  <li>SmartScreen shows “Windows protected your PC”. Click <b>More info</b>, then <b>Run anyway</b>.</li>
+  <li>Choose where to install, then open Sideglass from the Start menu.</li>
+</ol>
+<p class="muted">Windows setup has fixes but has not yet been run end to end on Windows 11. If a step fails, please <a href="https://github.com/kwiktwik/sideglass/issues">open an issue</a> with the setup log.</p>
+
+<h3 id="install-linux">Linux</h3>
+<pre><code># AppImage: runs anywhere
+chmod +x Sideglass-*.AppImage
+./Sideglass-*.AppImage
+
+# or the .deb, on Debian and Ubuntu
+sudo apt install ./Sideglass-*.deb</code></pre>
+<p>The virtual phone needs KVM: your user must be able to open <code>/dev/kvm</code> (on Ubuntu, <code>sudo adduser $USER kvm</code>, then log out and in).</p>
+
+<p>Sideglass updates itself from GitHub Releases. It shows a toast when an update is ready and never restarts on its own.</p>
+
+<h2 id="choose">2. Choose your phone</h2>
+<p>The first window asks which phone to watch. You can switch any time from the device menu in the top bar, or ⚙ Settings.</p>
+<table>
+  <tr><th>Choice</th><th>Good for</th><th>What you see</th></tr>
+  <tr><td><b>Virtual phone</b> (recommended)</td><td>Most people. Nothing to plug in</td><td>Every app's HTTPS contents, per-app tagging, unpinning, launch hooks, Storage for any app</td></tr>
+  <tr><td><b>Another emulator</b></td><td>An emulator you already run from Android Studio</td><td>Like a USB phone</td></tr>
+  <tr><td><b>My phone over USB</b></td><td>Your own phone, no root, only USB debugging on</td><td>Every host an app talks to; HTTPS contents only for apps that trust user certificates (Chrome, or a debug build of your own app)</td></tr>
+</table>
+<p>Press <b>Continue</b>.</p>
+
+<h2 id="setup">3. Let setup run</h2>
+<p>The setup screen lists each step as it runs. For the virtual phone:</p>
+<ol>
+  <li><b>SDK:</b> finds the Android SDK or downloads it, and the Play Store system image (about 1.5 GB, once).</li>
+  <li><b>Certificate and proxy:</b> makes a private certificate authority on this computer and starts the capture proxy on port 8890.</li>
+  <li><b>Phone and boot:</b> creates the virtual phone (<code>sideglass_play_api35</code>) and boots it with no window of its own.</li>
+  <li><b>Root:</b> downloads the official <a href="https://github.com/topjohnwu/Magisk">Magisk</a> release (checked against its SHA-256), patches the phone once and restarts it.</li>
+  <li><b>Trust:</b> installs the certificate as a system CA, so apps accept it.</li>
+</ol>
+<p>The first run takes 5–15 minutes; later starts take under a minute. When it finishes you see the <b>Requests</b> tab on the left and the live phone on the right.</p>
+<p>For a <b>USB phone</b>: turn on Developer options → USB debugging, plug it in and accept the “Allow USB debugging?” prompt on the phone. Sideglass routes the phone's traffic over the cable and puts its proxy setting back when you quit. To see HTTPS contents in Chrome or your own debug app, install <code>Download/sideglass-ca.crt</code> on the phone (Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate).</p>
+
+<h2 id="first-capture">4. Your first capture</h2>
+<ol>
+  <li>On the phone on the right, click <b>Chrome</b> (Sideglass has already told it to trust the certificate and skipped its first-run screens).</li>
+  <li>Click the address bar, type any site, such as <code>example.com</code>, and press Enter.</li>
+  <li>The requests appear on the left. Click one to see its headers and body.</li>
+</ol>
+<p>Now try a real app: <b>+ Add app</b> installs from the Play Store (paste a link; you sign in with your own Google account once), F-Droid, an APK file, or a USB phone. Launch it from the list and use it on the right.</p>
+
+<h2 id="troubleshooting">If something goes wrong</h2>
+<table>
+  <tr><th>Message</th><th>What to do</th></tr>
+  <tr><td>Java not found</td><td>Install Android Studio, or set <code>JAVA_HOME</code> to a Java 17+ install, then press Retry</td></tr>
+  <tr><td>Virtualisation not supported / emulator will not start</td><td>Turn on VT-x / AMD-V in the BIOS; on Linux check <code>/dev/kvm</code>; on Windows turn on “Windows Hypervisor Platform”. Or use a USB phone</td></tr>
+  <tr><td>Port 8890 in use</td><td>Another proxy (Charles, mitmproxy, another Sideglass) holds it. Quit it and press Retry</td></tr>
+  <tr><td>Device unauthorized</td><td>Unlock the phone and accept the USB debugging prompt</td></tr>
+  <tr><td>An app's requests do not show</td><td>Look at <a href="/docs/tabs#refused">Refused TLS</a>: it probably pins its certificate</td></tr>
+</table>
+<p>Still stuck? <a href="https://github.com/kwiktwik/sideglass/issues">Open an issue</a> and paste the setup log.</p>
+
+<h2 id="from-source">Run it from source</h2>
+<p>Needs Node.js 24.15+, <a href="https://pnpm.io">pnpm</a> 11 and Git:</p>
+<pre><code>git clone https://github.com/kwiktwik/sideglass.git
+cd sideglass
+pnpm install
+pnpm dev</code></pre>
+<p><code>pnpm build &amp;&amp; pnpm run pack</code> makes installers for your own computer in <code>release/</code>. More in the <a href="https://github.com/kwiktwik/sideglass#run-it">README</a>.</p>
+  </article>
+</main>
+<footer class="site">
+  <div class="wrap">
+    <span>Sideglass · Apache-2.0</span>
+    <a href="https://github.com/kwiktwik/sideglass/edit/main/website/public/docs/index">Edit this page</a>
+    <a href="https://github.com/kwiktwik/sideglass/issues">Report a problem</a>
+  </div>
+</footer>
+</body>
+</html>

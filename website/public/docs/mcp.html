@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agents (MCP) · Sideglass docs</title>
+  <meta name="description" content="Let Claude or another agent drive the Sideglass phone and read its API calls over MCP.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/assets/favicon.svg" alt="" width="22" height="22"> Sideglass</a>
+    <nav>
+      <a href="/#download">Download</a>
+      <a href="/docs/" aria-current="page">Docs</a>
+      <a href="/#cloud">Cloud</a>
+      <a href="https://github.com/kwiktwik/sideglass">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap docs">
+  <aside>
+    <nav>
+      <a href="/docs/">Install and first capture</a>
+      <a href="/docs/tabs">The tabs</a>
+      <a class="sub" href="/docs/tabs#requests">Requests</a>
+      <a class="sub" href="/docs/tabs#timeline">Timeline</a>
+      <a class="sub" href="/docs/tabs#logs">Logs</a>
+      <a class="sub" href="/docs/tabs#refused">Refused TLS</a>
+      <a class="sub" href="/docs/tabs#storage">Storage</a>
+      <a class="sub" href="/docs/tabs#code">Code</a>
+      <a href="/docs/mcp" aria-current="page">Agents (MCP)</a>
+      <a href="/docs/network-exit">Network exit</a>
+      <a href="/docs/privacy">Privacy and analytics</a>
+    </nav>
+  </aside>
+  <article>
+<h1>Agents (MCP)</h1>
+<p>While Sideglass is open it serves <a href="https://modelcontextprotocol.io">MCP</a> on this computer only, at <code>http://127.0.0.1:8878/mcp</code>. An agent can drive the phone, install and launch apps, and read every request it caused. Taps from an agent go through the same path as yours, so the <a href="/docs/tabs#timeline">Timeline</a> links them to the requests that followed.</p>
+
+<h2 id="connect">Connect an agent</h2>
+<p>Requests need the bearer token in the <code>mcp-token</code> file in Sideglass's data folder:</p>
+<table>
+  <tr><th>OS</th><th>Token file</th></tr>
+  <tr><td>macOS</td><td><code>~/Library/Application Support/sideglass/mcp-token</code></td></tr>
+  <tr><td>Windows</td><td><code>%APPDATA%\sideglass\mcp-token</code></td></tr>
+  <tr><td>Linux</td><td><code>~/.config/sideglass/mcp-token</code> (or <code>~/.config/Sideglass/</code> in an installed build)</td></tr>
+</table>
+<p>With Claude Code on macOS:</p>
+<pre><code>claude mcp add --transport http sideglass http://127.0.0.1:8878/mcp \
+  --header "Authorization: Bearer $(cat ~/Library/Application\ Support/sideglass/mcp-token)"</code></pre>
+<p>Any client that speaks Streamable HTTP works the same way: the URL above and an <code>Authorization: Bearer &lt;token&gt;</code> header. Set <code>SIDEGLASS_MCP=0</code> before starting Sideglass to turn the server off.</p>
+
+<h2 id="tools">Tools</h2>
+<table>
+  <tr><th>Group</th><th>Tools</th></tr>
+  <tr><td>Phone</td><td><code>status</code>, <code>start_phone</code>, <code>stop_phone</code>, <code>screenshot</code>, <code>ui_tree</code>, <code>tap</code> (a point, or an element by text or id), <code>swipe</code>, <code>type_text</code>, <code>press_key</code></td></tr>
+  <tr><td>Network exit</td><td><code>network_exit</code>, <code>set_network_exit</code>, <code>check_network_exit</code></td></tr>
+  <tr><td>Apps</td><td><code>list_apps</code>, <code>install_app</code> (Play link or F-Droid), <code>install_apk</code>, <code>install_from_device</code>, <code>search_fdroid</code>, <code>launch_app</code> (with <code>unpin</code>), <code>set_hooks</code>, <code>clone_app</code></td></tr>
+  <tr><td>Capture</td><td><code>list_requests</code> (use <code>since</code> to see what one action caused), <code>get_request</code> (<code>decode: "proto"</code>), <code>replay_request</code>, <code>rules</code> (block or mock), <code>timeline</code>, <code>refused_tls</code>, <code>logcat</code>, <code>clear_capture</code>, <code>load_proto</code></td></tr>
+  <tr><td>History</td><td><code>list_sessions</code>, <code>search_history</code>, <code>load_session</code></td></tr>
+  <tr><td>Record</td><td><code>start_recording</code>, <code>stop_recording</code>, <code>export_har</code></td></tr>
+  <tr><td>Code</td><td><code>decompile</code>, <code>search_code</code>, <code>read_code</code>, <code>export_code</code>, <code>read_storage</code>, <code>send_sms</code></td></tr>
+  <tr><td>API Watcher</td><td><code>watcher_status</code>, <code>watcher_configure</code>, <code>watch_request</code></td></tr>
+</table>
+<p>Files an agent hands over (<code>install_apk</code>, <code>load_proto</code>) are absolute paths on this computer.</p>
+
+<h2 id="example">Try it</h2>
+<p>Ask your agent: “Open Chrome on the Sideglass phone, search for weather in Paris, and tell me which APIs the results page called.”</p>
+  </article>
+</main>
+<footer class="site">
+  <div class="wrap">
+    <span>Sideglass · Apache-2.0</span>
+    <a href="https://github.com/kwiktwik/sideglass/edit/main/website/public/docs/mcp">Edit this page</a>
+    <a href="https://github.com/kwiktwik/sideglass/issues">Report a problem</a>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,5 @@
+{
+  "name": "sideglass-website",
+  "private": true,
+  "description": "The Sideglass website on Cloudflare Pages. Not a pnpm workspace package; it is here so wrangler, run in this folder, reads wrangler.toml. See README.md."
+}

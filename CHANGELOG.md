@@ -23,6 +23,10 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
   over MCP, and error kinds); never URLs, hosts, bodies, package names or paths. See
   `docs/analytics.md`.
 - CI runs on Windows too.
+- Website in `website/` (Cloudflare Pages): download buttons that pick the installer for the
+  visitor's OS from the latest GitHub Release, docs for setup, each tab, MCP, network exit and
+  privacy, a slot for the demo video, and a Sideglass Cloud waitlist stored in our own D1 database.
+  No cookies or third-party scripts.
 
 ### Changed
 
