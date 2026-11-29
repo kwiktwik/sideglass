@@ -98,7 +98,15 @@ export interface Store {
     byHash(hash: string): Promise<ApiToken | null>
     list(workspaceId: string): Promise<ApiToken[]>
     get(workspaceId: string, id: string): Promise<ApiToken | null>
+    /** Inserts a new token. Changes to an existing token go through touch and revoke. */
     put(token: ApiToken): Promise<void>
+    /**
+     * Records use in one statement that writes only `last_used_at`, and only on a live token last
+     * used at or before `since`. It never rewrites `revoked_at`, so it cannot undo a revoke.
+     */
+    touch(id: string, at: number, since: number): Promise<void>
+    /** Sets `revoked_at` in one statement, once: false when it was already revoked or is not in the workspace. */
+    revoke(workspaceId: string, id: string, at: number): Promise<boolean>
   }
   notices: {
     has(eventId: string): Promise<boolean>
@@ -367,6 +375,20 @@ export function d1Store(binding: D1Database): Store {
       list: (workspaceId) => db.select().from(t.apiTokens).where(eq(t.apiTokens.workspaceId, workspaceId)).orderBy(asc(t.apiTokens.createdAt), asc(sql`rowid`)),
       get: async (workspaceId, id) => first(await db.select().from(t.apiTokens).where(and(eq(t.apiTokens.workspaceId, workspaceId), eq(t.apiTokens.id, id)))),
       put: (token) => upsert(t.apiTokens, token, t.apiTokens.id, eq(t.apiTokens.workspaceId, token.workspaceId)),
+      touch: async (id, at, since) => {
+        await db
+          .update(t.apiTokens)
+          .set({ lastUsedAt: at })
+          .where(and(eq(t.apiTokens.id, id), isNull(t.apiTokens.revokedAt), or(isNull(t.apiTokens.lastUsedAt), lte(t.apiTokens.lastUsedAt, since))))
+      },
+      revoke: async (workspaceId, id, at) => {
+        const done = await db
+          .update(t.apiTokens)
+          .set({ revokedAt: at })
+          .where(and(eq(t.apiTokens.workspaceId, workspaceId), eq(t.apiTokens.id, id), isNull(t.apiTokens.revokedAt)))
+          .returning({ id: t.apiTokens.id })
+        return done.length > 0
+      },
     },
 
     notices: {

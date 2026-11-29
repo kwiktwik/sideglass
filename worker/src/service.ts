@@ -362,10 +362,8 @@ export class CloudService {
       const api = await this.store.tokens.byHash(hash)
       // Read from D1 on every request with no cache, so a revoke applies on the next call (P2-03: within 60 s).
       if (!api || api.revokedAt) throw new CloudError(401, 'auth', 'This token was revoked.')
-      if (api.lastUsedAt === null || now - api.lastUsedAt >= TOKEN_TOUCH_MS) {
-        api.lastUsedAt = now
-        await this.store.tokens.put(api)
-      }
+      // Only last_used_at is written, in one statement, so this cannot undo a revoke that lands meanwhile.
+      if (api.lastUsedAt === null || now - api.lastUsedAt >= TOKEN_TOUCH_MS) await this.store.tokens.touch(api.id, now, now - TOKEN_TOUCH_MS)
       const workspace = await this.store.workspaces.byId(api.workspaceId)
       const user = workspace && (await this.store.users.byId(workspace.ownerId))
       if (!workspace || !user) throw new CloudError(401, 'auth', 'This token was revoked.')
@@ -431,11 +429,8 @@ export class CloudService {
     this.assertTokenManager(principal)
     const token = await this.store.tokens.get(principal.workspace.id, tokenId)
     if (!token) throw new CloudError(404, 'token', 'No such token.')
-    // Revoking again keeps the first revoke time.
-    if (token.revokedAt === null) {
-      token.revokedAt = this.now()
-      await this.store.tokens.put(token)
-    }
+    // One statement that sets revoked_at only while it is null: revoking again keeps the first time.
+    await this.store.tokens.revoke(principal.workspace.id, token.id, this.now())
     return { revoked: true }
   }
 

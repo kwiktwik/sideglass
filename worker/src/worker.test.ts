@@ -227,6 +227,31 @@ test('API tokens: shown once, stored as a hash, refused right after revoke, and 
   assert.equal(rows(cloud, 'api_tokens')[0].revoked_at, revokedAt)
 })
 
+test('a last-use write that lands after a revoke does not bring the token back (P2-03)', async () => {
+  const { cloud, mailer, clock } = setup()
+  const session = await signUp(cloud, mailer, 'race@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const created = await cloud.createToken(who, 'CI')
+  // The CI call reads the live token, then the owner revokes before its last-use write runs.
+  const tokens = cloud.store.tokens
+  const byHash = tokens.byHash.bind(tokens)
+  let raced = false
+  tokens.byHash = async (hash) => {
+    const row = await byHash(hash)
+    if (!raced) {
+      raced = true
+      await cloud.revokeToken(who, created.id)
+    }
+    return row
+  }
+  await cloud.me(created.token)
+  tokens.byHash = byHash
+  const [row] = rows(cloud, 'api_tokens')
+  assert.equal(row.revoked_at, clock.t)
+  assert.equal(row.last_used_at, null)
+  await assert.rejects(() => cloud.me(created.token), /revoked/)
+})
+
 test('checkout applies on the webhook, cancel keeps access until period end, and a failed payment lasts seven days', async () => {
   const { cloud, mailer, clock, billing } = setup()
   const session = await signUp(cloud, mailer, 'pay@example.com')
