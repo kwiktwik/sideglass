@@ -22,7 +22,7 @@ import type {
   Workspace,
 } from './model'
 import type { OAuthProvider } from './oauth'
-import { PLANS, everyLabel, isPlan, type PlanId } from './plans'
+import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
 import { MemoryStore } from './store'
 
@@ -136,9 +136,19 @@ export class CloudService {
     this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits()
   }
 
+  /** Plan records as stored now. Read on every call, so an admin change applies to the next request. */
+  private plans(): PlanRecord[] {
+    return this.store.plans ?? DEFAULT_PLANS
+  }
+
+  private planRecord(plan: PlanId): PlanRecord {
+    const plans = this.plans()
+    return plans.find((item) => item.id === plan) ?? DEFAULT_PLANS.find((item) => item.id === plan)!
+  }
+
   /** The limits a workspace is actually held to. With billing off, that is every feature. */
-  private limitsOf(plan: PlanId): (typeof PLANS)[PlanId] {
-    return this.enforcePlans ? PLANS[plan] : PLANS.team
+  private limitsOf(plan: PlanId): PlanLimits {
+    return limitsFrom(this.planRecord(this.enforcePlans ? plan : 'team'))
   }
 
   private now(): number {
@@ -379,12 +389,13 @@ export class CloudService {
     const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
     return {
       plan: view.plan,
-      planName: PLANS[view.plan].name,
+      planName: this.planRecord(view.plan).name,
       billingEnabled: this.enforcePlans,
       status: view.status,
       periodEnd: view.periodEnd,
       graceUntil: view.graceUntil,
       suspended: Boolean(principal.workspace.suspendedAt),
+      priceUsdMonthPerUser: this.planRecord(view.plan).priceUsdMonthPerUser,
       limits: {
         watches: limits.watches,
         minIntervalSeconds: limits.minIntervalSeconds,
@@ -574,6 +585,24 @@ export class CloudService {
     workspace.phonesStoppedAt = null
     this.reconcile(workspace)
     return { suspended: false }
+  }
+
+  listPlans(adminToken: string): { plans: PlanRecord[]; custom: boolean } {
+    this.assertAdmin(adminToken)
+    return { plans: this.plans(), custom: this.store.plans !== null }
+  }
+
+  /** Replaces the plan records. Workspaces over a lowered limit are paused on their next read, never deleted. */
+  setPlans(adminToken: string, input: unknown): { plans: PlanRecord[] } {
+    this.assertAdmin(adminToken)
+    let plans: PlanRecord[]
+    try {
+      plans = validPlans(input)
+    } catch (error) {
+      throw new CloudError(400, 'plans', (error as Error).message)
+    }
+    this.store.plans = plans
+    return { plans }
   }
 
   setFingerprints(adminToken: string, input: unknown): { count: number } {
@@ -1111,7 +1140,7 @@ export class CloudService {
     const apps = this.store.apps.filter((app) => app.workspaceId === principal.workspace.id)
     return {
       plan: view.plan,
-      planName: PLANS[view.plan].name,
+      planName: this.planRecord(view.plan).name,
       billingEnabled: this.enforcePlans,
       status: view.status,
       periodEnd: view.periodEnd,

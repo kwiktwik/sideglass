@@ -1,11 +1,15 @@
+import defaults from '../data/plans.json'
+
 /** What a workspace may do. Paid endpoints read this themselves; the desktop app only draws it. */
 
 export const PLAN_IDS = ['free', 'pro', 'team'] as const
 export type PlanId = (typeof PLAN_IDS)[number]
 
-export interface PlanLimits {
+/** One plan record. The server reads these on every request; the JSON file is only the seed. */
+export interface PlanRecord {
   id: PlanId
   name: string
+  priceUsdMonthPerUser: number
   /** Watches that may stay active, and the most that can be created. */
   watches: number
   /** Fastest check the plan allows, in seconds. The absolute floor is still 10. */
@@ -13,7 +17,6 @@ export interface PlanLimits {
   trackedApps: number
   /** How often a public Play listing is fetched. */
   listing: 'daily' | 'weekly'
-  listingEveryMs: number
   /** How long watch runs are kept. */
   historyDays: number
   alertsPerHour: number
@@ -22,48 +25,54 @@ export interface PlanLimits {
   shareLinks: boolean
 }
 
-const DAY = 86_400_000
+export interface PlanLimits extends PlanRecord {
+  listingEveryMs: number
+}
 
-export const PLANS: Record<PlanId, PlanLimits> = {
-  free: {
-    id: 'free',
-    name: 'Free',
-    watches: 3,
-    minIntervalSeconds: 60 * 60,
-    trackedApps: 2,
-    listing: 'weekly',
-    listingEveryMs: 7 * DAY,
-    historyDays: 7,
-    alertsPerHour: 5,
-    phones: 0,
-    shareLinks: false,
-  },
-  pro: {
-    id: 'pro',
-    name: 'Pro',
-    watches: 40,
-    minIntervalSeconds: 60,
-    trackedApps: 25,
-    listing: 'daily',
-    listingEveryMs: DAY,
-    historyDays: 90,
-    alertsPerHour: 30,
-    phones: 0,
-    shareLinks: true,
-  },
-  team: {
-    id: 'team',
-    name: 'Team',
-    watches: 200,
-    minIntervalSeconds: 10,
-    trackedApps: 100,
-    listing: 'daily',
-    listingEveryMs: DAY,
-    historyDays: 365,
-    alertsPerHour: 120,
-    phones: 5,
-    shareLinks: true,
-  },
+const DAY = 86_400_000
+const COUNTS = ['priceUsdMonthPerUser', 'watches', 'minIntervalSeconds', 'trackedApps', 'historyDays', 'alertsPerHour', 'phones'] as const
+
+/** Shipped with the server. An admin update replaces it at runtime. */
+export const DEFAULT_PLANS = validPlans(defaults)
+
+export function limitsFrom(record: PlanRecord): PlanLimits {
+  return { ...record, listingEveryMs: record.listing === 'daily' ? DAY : 7 * DAY }
+}
+
+/** Free, Pro and Team, once each, with whole non-negative numbers. Throws a sentence naming the bad field. */
+export function validPlans(input: unknown): PlanRecord[] {
+  if (!Array.isArray(input)) throw new Error('The plan list must be a JSON array.')
+  const out = input.map((item): PlanRecord => {
+    const plan = (item ?? {}) as Record<string, unknown>
+    if (!isPlan(plan.id)) throw new Error(`Unknown plan ${JSON.stringify(plan.id)}. Use free, pro or team.`)
+    const id = plan.id
+    if (typeof plan.name !== 'string' || !plan.name.trim()) throw new Error(`Plan ${id} needs a name.`)
+    for (const key of COUNTS) {
+      const value = plan[key]
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) throw new Error(`Plan ${id}: ${key} must be a whole number, 0 or more.`)
+    }
+    if ((plan.minIntervalSeconds as number) < 10) throw new Error(`Plan ${id}: minIntervalSeconds cannot be under 10.`)
+    if (plan.listing !== 'daily' && plan.listing !== 'weekly') throw new Error(`Plan ${id}: listing must be daily or weekly.`)
+    if (typeof plan.shareLinks !== 'boolean') throw new Error(`Plan ${id}: shareLinks must be true or false.`)
+    return {
+      id,
+      name: plan.name.trim(),
+      priceUsdMonthPerUser: plan.priceUsdMonthPerUser as number,
+      watches: plan.watches as number,
+      minIntervalSeconds: plan.minIntervalSeconds as number,
+      trackedApps: plan.trackedApps as number,
+      listing: plan.listing,
+      historyDays: plan.historyDays as number,
+      alertsPerHour: plan.alertsPerHour as number,
+      phones: plan.phones as number,
+      shareLinks: plan.shareLinks,
+    }
+  })
+  for (const id of PLAN_IDS) {
+    const count = out.filter((plan) => plan.id === id).length
+    if (count !== 1) throw new Error(`The list needs exactly one ${id} plan. It has ${count}.`)
+  }
+  return out
 }
 
 export function isPlan(value: unknown): value is PlanId {

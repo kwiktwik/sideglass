@@ -18,6 +18,7 @@ import { assertPublicHost, isPublicAddress, publicFetch } from './net'
 import { githubProvider, googleProvider } from './oauth'
 import { TICK_MS } from './tick'
 import { DEFAULT_FINGERPRINTS } from './sdk'
+import { DEFAULT_PLANS, validPlans } from './plans'
 
 const legal = { ...LEGAL }
 const SECRET = 'billing-test-secret'
@@ -409,6 +410,58 @@ test('one workspace cannot read another, limits are named, and credentials are m
     () => cloud.createWatch(whoA, { name: 'nope', request: { method: 'GET', url: 'https://api.blocked.example/v1', headers: {} }, every: { value: 2, unit: 'hr' }, ignoreKeys: [] }),
     /block list/,
   )
+})
+
+test('entitlements and every limit come from the stored plan records, so a data change applies on the next request', async () => {
+  const { cloud, mailer } = setup(async () => new Response(listing('1.0.0'), { status: 200 }))
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const session = await signUp(cloud, mailer, 'plans@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const auth = { authorization: `Bearer ${session.token}` }
+  const watch = (name: string, value = 2, unit = 'hr') => cloud.createWatch(who, { name, request: { method: 'GET', url: `https://api.example.com/${name}`, headers: {} }, every: { value, unit }, ignoreKeys: [] })
+
+  const first = await (await call('/v1/workspaces/current/entitlements', { headers: auth })).json()
+  assert.equal(first.plan, 'free')
+  assert.equal(first.priceUsdMonthPerUser, 0)
+  assert.deepEqual(first.limits, { watches: 3, minIntervalSeconds: 3600, trackedApps: 2, listing: 'weekly', historyDays: 7, alertsPerHour: 5, phones: 0, shareLinks: false })
+  assert.deepEqual(first.usage, { watches: 0, activeWatches: 0, trackedApps: 0, activeApps: 0 })
+  await watch('one')
+  await watch('two')
+  assert.equal((await cloud.entitlements(who)).usage.watches, 2)
+
+  // Only an admin reads or replaces the records, and a bad record is refused whole.
+  assert.equal((await call('/v1/admin/plans', { headers: auth })).status, 401)
+  const admin = { authorization: 'Bearer admin-secret', 'content-type': 'application/json' }
+  const listed = await (await call('/v1/admin/plans', { headers: admin })).json()
+  assert.equal(listed.custom, false)
+  assert.deepEqual(listed.plans, DEFAULT_PLANS)
+  const bad = await call('/v1/admin/plans', { method: 'PUT', headers: admin, body: JSON.stringify(DEFAULT_PLANS.filter((plan) => plan.id !== 'team')) })
+  assert.equal(bad.status, 400)
+  assert.match((await bad.json()).error, /exactly one team plan/)
+  assert.equal(cloud.store.plans, null)
+
+  // Lower Free to 2 watches with a 10-minute floor and share links: no code change, the next request follows.
+  const edited = DEFAULT_PLANS.map((plan) => (plan.id === 'free' ? { ...plan, name: 'Starter', watches: 2, minIntervalSeconds: 600, shareLinks: true } : plan))
+  assert.equal((await call('/v1/admin/plans', { method: 'PUT', headers: admin, body: JSON.stringify(edited) })).status, 200)
+  const after = await cloud.entitlements(who)
+  assert.equal(after.planName, 'Starter')
+  assert.equal(after.limits.watches, 2)
+  assert.equal(after.limits.minIntervalSeconds, 600)
+  await assert.rejects(() => watch('three'), /Starter plan allows 2 watches/)
+  await assert.rejects(() => watch('fast', 5, 'min'), /fastest check is every 10 minutes/)
+  assert.match((await cloud.createShare(who, { title: 'Capture', calls: [] })).url, /\/s\//)
+
+  // Lowering below current usage pauses the extra watch on the next read; nothing is deleted.
+  cloud.setPlans('admin-secret', edited.map((plan) => (plan.id === 'free' ? { ...plan, watches: 1 } : plan)))
+  const lowered = await cloud.entitlements(who)
+  assert.equal(lowered.usage.watches, 2)
+  assert.equal(lowered.usage.activeWatches, 1)
+  assert.equal(lowered.paused.watches.length, 1)
+
+  // The records survive a restart.
+  assert.equal(MemoryStore.fromJSON(cloud.store.toJSON()).plans?.find((plan) => plan.id === 'free')?.watches, 1)
+  assert.throws(() => validPlans([{ ...DEFAULT_PLANS[0], minIntervalSeconds: 5 }, DEFAULT_PLANS[1], DEFAULT_PLANS[2]]), /under 10/)
+  assert.throws(() => validPlans([{ ...DEFAULT_PLANS[0], watches: -1 }, DEFAULT_PLANS[1], DEFAULT_PLANS[2]]), /watches must be a whole number/)
 })
 
 test('host caps, auth pauses, JSON diffs, and ignore-key suggestions', async () => {

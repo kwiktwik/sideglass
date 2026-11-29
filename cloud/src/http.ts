@@ -238,6 +238,8 @@ async function admin(request: Request, path: string, cloud: CloudService): Promi
   }
   const unsuspend = /^\/v1\/admin\/workspaces\/([^/]+)\/unsuspend$/.exec(path)
   if (unsuspend && request.method === 'POST') return json(cloud.unsuspend(token, decodeURIComponent(unsuspend[1])))
+  if (path === '/v1/admin/plans' && request.method === 'GET') return json(cloud.listPlans(token))
+  if (path === '/v1/admin/plans' && request.method === 'PUT') return json(cloud.setPlans(token, await jsonBody(request)))
   if (path === '/v1/admin/sdk-fingerprints' && request.method === 'PUT') return json(cloud.setFingerprints(token, await jsonBody(request)))
   if (path === '/v1/admin/block-hosts' && request.method === 'POST') {
     const body = (await jsonBody(request)) as { host?: unknown; note?: unknown }

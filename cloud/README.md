@@ -25,3 +25,5 @@ Point the desktop at it with `SIDEGLASS_CLOUD_URL=http://127.0.0.1:8787`.
 Watches and alert webhooks only call public addresses. The host is resolved when the watch or webhook is saved, and the address the socket connects to is checked again on every call; loopback, private, link-local, CGNAT, unique-local, and metadata addresses are refused. Webhooks never follow redirects.
 
 Sign-up stores the accepted terms, privacy policy, and acceptable-use version (`/legal/terms`, `/legal/privacy`, `/legal/acceptable-use`). A new account gets a personal workspace.
+
+Plans and limits are data. `cloud/data/plans.json` seeds Free, Pro and Team (price per user, watches, fastest interval, tracked apps, listing cadence, history, alerts per hour, cloud phones, share links). `GET /v1/admin/plans` shows the records in use and `PUT /v1/admin/plans` replaces them (admin token; all three plans, validated). Every paid endpoint and `GET /v1/workspaces/current/entitlements` read the stored records on each request, so a change applies to the next call. Lowering a limit pauses what is over it; nothing is deleted.
