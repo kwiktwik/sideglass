@@ -43,10 +43,12 @@ export function foldBilling(notices: BillingNotice[], now: number): BillingView 
     } else if (notice.type === 'subscription.canceled') {
       status = 'canceled'
       graceUntil = null
-      periodEnd = notice.periodEnd
+      // No period end means it has already ended.
+      periodEnd = notice.periodEnd ?? notice.occurredAt
     } else if (notice.type === 'payment.failed') {
-      // A subscription that is already ending does not gain a grace window.
-      if (status !== 'canceled') {
+      // A subscription that is already ending does not gain a grace window. A second failure
+      // (a retry, or the past_due update that follows the invoice) keeps the first window.
+      if (status === 'active') {
         status = 'grace'
         graceUntil = notice.occurredAt + GRACE_MS
       }

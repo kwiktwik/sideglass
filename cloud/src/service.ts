@@ -6,6 +6,7 @@ import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret
 import { CloudError } from './errors'
 import { LEGAL, legalMatches, type LegalAcceptance } from './legal'
 import { fetchPlayListing } from './listing'
+import { assertPublicHost, dnsResolve, publicFetch, type Resolver } from './net'
 import type {
   AlertChannel,
   AlertRule,
@@ -87,7 +88,12 @@ export interface CloudDeps {
   adminToken?: string
   cronSecret?: string
   origin?: string
+  /** Play listings. A fixed public host, so plain fetch. */
   fetch?: typeof fetch
+  /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch when that is given (tests), else publicFetch. */
+  outboundFetch?: typeof fetch
+  /** Resolves a watch or webhook host when it is saved, to refuse private addresses early. */
+  resolve?: Resolver
   digest?: DigestWriter
   hostRpm?: number
   /** When false, every workspace gets every paid feature. Defaults to the billing flag. */
@@ -96,7 +102,7 @@ export interface CloudDeps {
 
 export class CloudService {
   readonly store: MemoryStore
-  readonly mailer: Mailer
+  readonly mailer: Mailer | null
   readonly oauth: Partial<Record<'google' | 'github', OAuthProvider>>
   readonly billing: BillingProvider | null
   readonly clock: Clock
@@ -105,13 +111,16 @@ export class CloudService {
   readonly cronSecret: string
   readonly origin: string
   fetch: typeof fetch
+  outboundFetch: typeof fetch
+  resolve: Resolver
   digest: DigestWriter | null
+  private ticking: Promise<void> | null = null
   hostRpm: number
   readonly enforcePlans: boolean
 
   constructor(deps: CloudDeps = {}) {
     this.store = deps.store ?? new MemoryStore()
-    this.mailer = deps.mailer ?? { send: async () => undefined }
+    this.mailer = deps.mailer ?? null
     this.oauth = deps.oauth ?? {}
     this.billing = deps.billing ?? null
     this.clock = deps.clock ?? { now: () => Date.now() }
@@ -120,6 +129,8 @@ export class CloudService {
     this.cronSecret = deps.cronSecret ?? ''
     this.origin = (deps.origin ?? 'http://localhost:8787').replace(/\/+$/, '')
     this.fetch = deps.fetch ?? fetch
+    this.outboundFetch = deps.outboundFetch ?? deps.fetch ?? publicFetch
+    this.resolve = deps.resolve ?? dnsResolve
     this.digest = deps.digest ?? null
     this.hostRpm = deps.hostRpm ?? 30
     this.enforcePlans = deps.enforcePlans ?? enforcePlanLimits()
@@ -138,6 +149,8 @@ export class CloudService {
 
   async requestMagicLink(input: { email?: unknown; legal?: unknown; next?: unknown }): Promise<{ sent: true }> {
     const email = emailOf(input.email)
+    const mailer = this.mailer
+    if (!mailer) throw new CloudError(503, 'mail', 'Email sign-in is not set up on this server. Sign in with Google or GitHub.')
     const existing = this.store.users.find((user) => user.email === email)
     const legal = legalMatches(input.legal)
     if (!existing && input.legal && !legal) throw new CloudError(400, 'legal', 'Those policies are out of date. Reload the page and accept the current ones.')
@@ -155,11 +168,18 @@ export class CloudService {
       usedAt: null,
     })
     const url = `${this.origin}/auth/magic?token=${token}`
-    await this.mailer.send({
-      to: email,
-      subject: existing ? 'Sign in to Sideglass Cloud' : 'Create your Sideglass Cloud account',
-      text: `Open this link to ${existing ? 'sign in' : 'create your account'}. It expires in 15 minutes.\n\n${url}\n`,
-    })
+    try {
+      await mailer.send({
+        to: email,
+        subject: existing ? 'Sign in to Sideglass Cloud' : 'Create your Sideglass Cloud account',
+        text: `Open this link to ${existing ? 'sign in' : 'create your account'}. It expires in 15 minutes.\n\n${url}\n`,
+      })
+    } catch (error) {
+      const hash = await sha256(token)
+      this.store.magic = this.store.magic.filter((item) => item.tokenHash !== hash)
+      console.error(`magic link mail failed: ${(error as Error).message}`)
+      throw new CloudError(502, 'mail', 'The sign-in email could not be sent. Try again in a minute.')
+    }
     return { sent: true }
   }
 
@@ -245,14 +265,19 @@ export class CloudService {
     const grant = this.store.devices.find((item) => item.deviceHash === hash)
     if (!grant || grant.expiresAt <= this.now()) throw new CloudError(400, 'device', 'This code has expired. Start sign-in again.')
     if (grant.status !== 'approved' || !grant.sessionToken || !grant.userId) return { status: 'pending' }
-    const token = grant.sessionToken
+    const sealed = grant.sessionToken
     grant.sessionToken = null
     const user = this.store.users.find((item) => item.id === grant.userId)
-    return { status: 'approved', accessToken: token, workspaceId: grant.workspaceId ?? '', email: user?.email ?? '' }
+    const workspace = this.store.workspaces.find((item) => item.id === grant.workspaceId)
+    if (!user || !workspace) throw new CloudError(400, 'device', 'This code has expired. Start sign-in again.')
+    const token = await decryptText(this.masterKey, workspace.wrappedKey, sealed)
+    return { status: 'approved', accessToken: token, workspaceId: workspace.id, email: user.email }
   }
 
   async approveDevice(sessionToken: string, userCode: string): Promise<{ approved: true }> {
     const principal = await this.principalFromToken(sessionToken)
+    // Only a signed-in person approves a device. An API token must not mint a session.
+    if (principal.kind !== 'session') throw new CloudError(403, 'auth', 'Approve the device from a signed-in browser, not with an API token.')
     const code = userCode.trim().toUpperCase()
     const grant = this.store.devices.find((item) => item.userCode === code && item.status === 'pending')
     if (!grant || grant.expiresAt <= this.now()) throw new CloudError(404, 'device', 'That code is not waiting for approval.')
@@ -260,7 +285,8 @@ export class CloudService {
     grant.status = 'approved'
     grant.userId = principal.user.id
     grant.workspaceId = principal.workspace.id
-    grant.sessionToken = token
+    // Held only until the device polls. Sealed, so the state file never holds a live session.
+    grant.sessionToken = await encryptText(this.masterKey, principal.workspace.wrappedKey, token)
     return { approved: true }
   }
 
@@ -411,8 +437,17 @@ export class CloudService {
         ignored++
         continue
       }
-      const workspace = this.store.workspaces.find((item) => item.id === notice.workspaceId) ?? this.store.workspaces.find((item) => item.customerId && item.customerId === notice.customerId)
-      if (!workspace) throw new CloudError(404, 'workspace', 'The billing notice names a workspace we do not have.')
+      // Invoices often carry only the customer and subscription. Match the workspace by those.
+      const workspace =
+        (notice.workspaceId ? this.store.workspaces.find((item) => item.id === notice.workspaceId) : undefined) ??
+        (notice.customerId ? this.store.workspaces.find((item) => item.customerId === notice.customerId) : undefined) ??
+        (notice.subscriptionId ? this.store.workspaces.find((item) => item.subscriptionId === notice.subscriptionId) : undefined)
+      if (!workspace) {
+        // Not ours (another product on the same account, or a deleted workspace). Acknowledge it
+        // so the provider does not retry it until the endpoint is disabled.
+        ignored++
+        continue
+      }
       this.store.notices.push({ ...notice, workspaceId: workspace.id })
       if (notice.customerId && notice.occurredAt >= workspace.customerEventAt) {
         workspace.customerId = notice.customerId
@@ -477,11 +512,13 @@ export class CloudService {
     const due = this.store.users.filter((user) => user.deletion && user.deletion.dueAt <= now)
     for (const user of due) {
       const workspaces = this.store.workspaces.filter((workspace) => workspace.ownerId === user.id)
-      await this.mailer.send({
-        to: user.email,
-        subject: 'Your Sideglass account has been deleted',
-        text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
-      })
+      await this.mailer
+        ?.send({
+          to: user.email,
+          subject: 'Your Sideglass account has been deleted',
+          text: 'Your Sideglass account and its captures, watches, and reports have been deleted.\n',
+        })
+        .catch((error: Error) => console.error(`deletion mail failed: ${error.message}`))
       for (const workspace of workspaces) this.eraseWorkspace(workspace.id)
       this.store.users = this.store.users.filter((item) => item.id !== user.id)
       this.store.sessions = this.store.sessions.filter((item) => item.userId !== user.id)
@@ -630,7 +667,16 @@ export class CloudService {
       const view = this.reconcile(workspace)
       const every = this.limitsOf(view.plan).listingEveryMs
       if (app.lastFetchedAt && now - app.lastFetchedAt < every) continue
-      const listing = await fetchPlayListing(app.packageName, this.fetch)
+      let listing: Listing
+      try {
+        listing = await fetchPlayListing(app.packageName, this.fetch)
+      } catch (error) {
+        // One app's 404 or a Play outage must not stop the rest of the tick. Try again next interval.
+        app.lastFetchedAt = now
+        app.lastError = (error as Error).message
+        continue
+      }
+      app.lastError = null
       const prev = latest(this.store.snapshots.filter((snapshot) => snapshot.appId === app.id), (snapshot) => snapshot.fetchedAt)?.listing ?? null
       this.store.snapshots.push({ id: randomId('snap'), appId: app.id, workspaceId: workspace.id, fetchedAt: now, listing })
       app.lastFetchedAt = now
@@ -695,6 +741,7 @@ export class CloudService {
     if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new CloudError(400, 'request', 'Only http and https requests can be watched.')
     const host = url.hostname.toLowerCase()
     if (this.blocked(host)) throw new CloudError(403, 'block', `${host} is on the Sideglass block list, so a watch cannot call it.`)
+    await assertPublicHost(host, this.resolve)
     const every = body.every as { value?: unknown; unit?: unknown } | undefined
     const unit = typeof every?.unit === 'string' ? UNIT[every.unit] : undefined
     const value = Number(every?.value)
@@ -812,7 +859,12 @@ export class CloudService {
         continue
       }
       this.store.hostHits.push({ host: watch.host, at: now })
-      await this.runOne(workspace, watch, now)
+      try {
+        await this.runOne(workspace, watch, now)
+      } catch (error) {
+        this.finishRun(watch, now, null, 0, (error as Error).message, null)
+        watch.nextRunAt = now + watch.everySeconds * 1000
+      }
       ran++
     }
     return ran
@@ -820,12 +872,13 @@ export class CloudService {
 
   // --- alerts ---
 
-  addChannel(principal: Principal, input: { kind?: unknown; target?: unknown }): AlertChannel {
+  async addChannel(principal: Principal, input: { kind?: unknown; target?: unknown }): Promise<AlertChannel> {
     this.assertOwner(principal)
     const kind = input.kind === 'email' || input.kind === 'slack' || input.kind === 'webhook' ? input.kind : null
     const target = typeof input.target === 'string' ? input.target.trim() : ''
     if (!kind || !target) throw new CloudError(400, 'channel', 'Pick email, Slack, or a webhook, and where it sends.')
     if (kind === 'email' && !EMAIL.test(target)) throw new CloudError(400, 'channel', 'Enter the email address that should receive alerts.')
+    if (kind === 'email' && !this.mailer) throw new CloudError(503, 'mail', 'Email alerts are not set up on this server. Use Slack or a webhook.')
     if (kind !== 'email') {
       let url: URL
       try {
@@ -834,6 +887,7 @@ export class CloudService {
         throw new CloudError(400, 'channel', 'The webhook must be an https URL.')
       }
       if (url.protocol !== 'https:') throw new CloudError(400, 'channel', 'The webhook must be an https URL.')
+      await assertPublicHost(url.hostname.toLowerCase(), this.resolve)
     }
     const channel: AlertChannel = { id: randomId('ch'), workspaceId: principal.workspace.id, kind, target, createdAt: this.now() }
     this.store.channels.push(channel)
@@ -848,7 +902,14 @@ export class CloudService {
   async testChannel(principal: Principal, channelId: string): Promise<{ sent: true }> {
     const channel = this.store.channels.find((item) => item.id === channelId && item.workspaceId === principal.workspace.id)
     if (!channel) throw new CloudError(404, 'channel', 'No such alert channel.')
-    await this.sendChannel(channel, 'Sideglass Cloud test. If you can read this, the channel works.')
+    this.assertOwner(principal)
+    const view = this.reconcile(principal.workspace)
+    const max = this.limitsOf(view.plan).alertsPerHour
+    const recent = this.store.alertSends.filter((send) => send.channelId === channel.id && send.at > this.now() - 3600_000).length
+    if (recent >= max) throw new CloudError(429, 'limit', `This channel already sent ${recent} alerts in the last hour. Try the test again later.`)
+    const text = 'Sideglass Cloud test. If you can read this, the channel works.'
+    await this.sendChannel(channel, text)
+    this.store.alertSends.push({ id: randomId('al'), workspaceId: principal.workspace.id, channelId: channel.id, watchId: null, subjectId: `test:${channel.id}`, at: this.now(), text })
     return { sent: true }
   }
 
@@ -895,10 +956,10 @@ export class CloudService {
       const sentences = await this.digestSentences(events)
       const text = renderDigest(this.origin, sentences)
       const channels = this.store.channels.filter((channel) => channel.workspaceId === workspace.id && (channel.kind === 'email' || channel.kind === 'slack'))
-      if (!channels.length && user.email) {
-        await this.mailer.send({ to: user.email, subject: 'Sideglass weekly digest', text })
+      if (!channels.length && user.email && this.mailer) {
+        await this.mailer.send({ to: user.email, subject: 'Sideglass weekly digest', text }).catch((error: Error) => console.error(`digest mail failed: ${error.message}`))
       }
-      for (const channel of channels) await this.sendChannel(channel, text, 'Sideglass weekly digest')
+      for (const channel of channels) await this.trySend(channel, text, 'Sideglass weekly digest')
       this.store.digests.push({ workspaceId: workspace.id, week })
       sent++
     }
@@ -929,14 +990,36 @@ export class CloudService {
   }
 
   /** Billing fold, grace expiry, deletion, listings, watches, held alerts, digest. */
-  async tick(now = this.now()): Promise<void> {
-    for (const workspace of this.store.workspaces) this.reconcile(workspace)
-    await this.purge(now)
-    await this.fetchDueListings(now)
-    await this.runDue(now)
-    await this.flushHeld(now)
-    this.pruneRuns(now)
-    if (new Date(now).getUTCDay() === 1) await this.sendDigests(now)
+  async tick(now = this.now()): Promise<{ skipped: boolean }> {
+    // The interval and the cron route can both call tick. A tick that is still running is not doubled.
+    if (this.ticking) return { skipped: true }
+    this.ticking = this.runTick(now)
+    try {
+      await this.ticking
+    } finally {
+      this.ticking = null
+    }
+    return { skipped: false }
+  }
+
+  private async runTick(now: number): Promise<void> {
+    const steps: [string, () => unknown][] = [
+      ['billing', () => { for (const workspace of this.store.workspaces) this.reconcile(workspace) }],
+      ['purge', () => this.purge(now)],
+      ['listings', () => this.fetchDueListings(now)],
+      ['watches', () => this.runDue(now)],
+      ['held alerts', () => this.flushHeld(now)],
+      ['runs', () => this.pruneRuns(now)],
+      ['digest', () => (new Date(now).getUTCDay() === 1 ? this.sendDigests(now) : undefined)],
+    ]
+    // Each step runs even when an earlier one failed.
+    for (const [name, step] of steps) {
+      try {
+        await step()
+      } catch (error) {
+        console.error(`tick ${name} failed: ${(error as Error).message}`)
+      }
+    }
   }
 
   // --- internals ---
@@ -1136,7 +1219,7 @@ export class CloudService {
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
     try {
-      response = await this.fetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'manual' })
+      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'manual' })
     } catch (error) {
       this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
@@ -1227,29 +1310,45 @@ export class CloudService {
     if (rule && rule.changeTypes.length && !rule.changeTypes.includes(type)) return
     const view = foldBilling(this.store.notices.filter((notice) => notice.workspaceId === workspace.id), this.now())
     const max = rule?.maxPerHour ?? this.limitsOf(view.plan).alertsPerHour
-    if (watchId) {
-      const recent = this.store.alertSends.filter((send) => send.watchId === watchId && send.at > this.now() - 3600_000).length
-      if (recent >= max) return
-    }
+    const key = watchId ?? subjectId
+    const recent = this.store.alertSends.filter((send) => send.workspaceId === workspace.id && (send.subjectId ?? send.watchId) === key && send.at > this.now() - 3600_000).length
+    if (recent >= max) return
     const quiet = rule ? quietUntil(rule.quietStart, rule.quietEnd, this.now()) : null
     for (const channel of this.store.channels.filter((item) => item.workspaceId === workspace.id)) {
       if (quiet) {
         this.store.held.push({ id: randomId('hold'), workspaceId: workspace.id, channelId: channel.id, watchId, at: this.now(), notBefore: quiet, text })
         continue
       }
-      await this.sendChannel(channel, text)
-      this.store.alertSends.push({ id: randomId('al'), workspaceId: workspace.id, channelId: channel.id, watchId, at: this.now(), text })
+      // A failing channel is recorded on the channel. It does not stop the other channels or the run.
+      if (!(await this.trySend(channel, text))) continue
+      this.store.alertSends.push({ id: randomId('al'), workspaceId: workspace.id, channelId: channel.id, watchId, subjectId: key, at: this.now(), text })
     }
   }
 
   private async sendChannel(channel: AlertChannel, text: string, subject = 'Sideglass Cloud'): Promise<void> {
     if (this.rawSecretIn(text)) throw new CloudError(500, 'secret', 'Refusing to send an alert that contains a raw secret.')
     if (channel.kind === 'email') {
+      if (!this.mailer) throw new CloudError(503, 'mail', 'Email alerts are not set up on this server.')
       await this.mailer.send({ to: channel.target, subject, text })
-      return
+    } else {
+      // Never follow a redirect: a public webhook must not bounce the post to an internal address.
+      const response = await this.outboundFetch(channel.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), redirect: 'manual' })
+      if (!response.ok) throw new CloudError(502, 'channel', `The channel answered ${response.status}.`)
     }
-    const response = await this.fetch(channel.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) })
-    if (!response.ok) throw new CloudError(502, 'channel', `The channel answered ${response.status}.`)
+    channel.lastError = null
+    channel.lastErrorAt = null
+  }
+
+  /** sendChannel for the scheduler: a failure is recorded on the channel instead of thrown. */
+  private async trySend(channel: AlertChannel, text: string, subject?: string): Promise<boolean> {
+    try {
+      await this.sendChannel(channel, text, subject)
+      return true
+    } catch (error) {
+      channel.lastError = (error as Error).message
+      channel.lastErrorAt = this.now()
+      return false
+    }
   }
 
   private rawSecretIn(text: string): boolean {
@@ -1262,7 +1361,7 @@ export class CloudService {
     for (const alert of ready) {
       const channel = this.store.channels.find((item) => item.id === alert.channelId)
       if (!channel) continue
-      await this.sendChannel(channel, alert.text)
+      if (!(await this.trySend(channel, alert.text))) continue
       this.store.alertSends.push({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, at: now, text: alert.text })
     }
   }

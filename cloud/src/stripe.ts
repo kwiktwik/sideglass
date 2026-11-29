@@ -81,49 +81,88 @@ export async function parseStripeWebhook(body: string, header: string | null, se
   return notice ? [notice] : []
 }
 
+interface StripeMeta {
+  metadata?: Record<string, string> | null
+  subscription?: string | null
+}
+
 interface StripeObject {
   id?: string
   object?: string
-  customer?: string | { id?: string }
-  subscription?: string | null
-  metadata?: Record<string, string>
+  customer?: string | { id?: string } | null
+  subscription?: string | { id?: string } | null
+  metadata?: Record<string, string> | null
   client_reference_id?: string | null
-  current_period_end?: number
+  current_period_end?: number | null
+  ended_at?: number | null
+  canceled_at?: number | null
   status?: string
-  items?: { data?: { price?: { id?: string; metadata?: Record<string, string> } }[] }
+  items?: { data?: { current_period_end?: number | null; price?: { id?: string; metadata?: Record<string, string> } }[] }
+  /** Invoice, older API versions. */
+  subscription_details?: StripeMeta | null
+  /** Invoice, 2025 API versions and later. */
+  parent?: { subscription_details?: StripeMeta | null } | null
+  lines?: { data?: { period?: { end?: number | null }; metadata?: Record<string, string> | null; price?: { id?: string; metadata?: Record<string, string> } }[] }
 }
 
+/**
+ * Maps a Stripe event onto a billing notice. The workspace comes from metadata when Stripe carries
+ * it (checkout session, subscription, the invoice's subscription details). When it does not, the
+ * notice keeps the customer and subscription ids and ingestWebhook matches the workspace by those.
+ */
 function noticeFromStripe(eventId: string, type: string, created: number, object: StripeObject, prices: Partial<Record<string, PlanId>>): BillingNotice | null {
-  const customer = typeof object.customer === 'string' ? object.customer : (object.customer?.id ?? null)
-  const workspaceId = object.metadata?.workspace_id ?? object.client_reference_id ?? ''
-  const plan = planOf(object, prices)
-  const periodEnd = object.current_period_end ? object.current_period_end * 1000 : null
   const occurredAt = created * 1000
-  const mapped = mapType(type)
+  const mapped = mapType(type, object)
   if (!mapped) return null
-  if (!workspaceId) throw new CloudError(400, 'webhook', 'The billing notice has no workspace. Set metadata workspace_id.')
+  const isInvoice = object.object === 'invoice' || type.startsWith('invoice.')
+  const isSubscription = object.object === 'subscription' || type.startsWith('customer.subscription.')
+  const details = object.parent?.subscription_details ?? object.subscription_details ?? null
+  const workspaceId = object.metadata?.workspace_id || details?.metadata?.workspace_id || object.client_reference_id || ''
+  const subscriptionId = idOf(object.subscription) ?? details?.subscription ?? (isSubscription ? (object.id ?? null) : null)
+  let periodEnd = seconds(object.current_period_end) ?? seconds(object.items?.data?.[0]?.current_period_end)
+  if (isInvoice) periodEnd = seconds(object.lines?.data?.[0]?.period?.end)
+  if (mapped === 'subscription.canceled') {
+    // The subscription has ended: it ends now, not at a period end Stripe may leave out.
+    periodEnd = seconds(object.ended_at) ?? seconds(object.canceled_at) ?? occurredAt
+  }
   return {
     eventId,
     occurredAt,
     workspaceId,
-    customerId: customer,
-    subscriptionId: typeof object.subscription === 'string' ? object.subscription : (object.object === 'subscription' ? (object.id ?? null) : null),
+    customerId: idOf(object.customer),
+    subscriptionId,
     type: mapped,
-    plan,
+    plan: isInvoice ? planOf({ metadata: details?.metadata ?? null, items: object.lines }, prices) : planOf(object, prices),
     periodEnd,
   }
 }
 
-function mapType(type: string): BillingType | null {
+/** A subscription update is mapped by its status, not taken as a successful plan change. */
+function mapType(type: string, object: StripeObject): BillingType | null {
   if (type === 'checkout.session.completed') return 'checkout.completed'
-  if (type === 'customer.subscription.updated') return 'plan.changed'
-  if (type === 'customer.subscription.deleted') return 'subscription.canceled'
+  if (type === 'customer.subscription.created' || type === 'customer.subscription.updated') {
+    const status = object.status
+    if (status === 'active' || status === 'trialing') return 'plan.changed'
+    if (status === 'past_due' || status === 'unpaid') return 'payment.failed'
+    if (status === 'canceled' || status === 'incomplete_expired' || status === 'paused') return 'subscription.canceled'
+    return null
+  }
+  if (type === 'customer.subscription.deleted' || type === 'customer.subscription.paused') return 'subscription.canceled'
   if (type === 'invoice.payment_failed') return 'payment.failed'
   if (type === 'invoice.paid') return 'payment.recovered'
   return null
 }
 
-function planOf(object: StripeObject, prices: Partial<Record<string, PlanId>>): PlanId | null {
+function idOf(value: string | { id?: string } | null | undefined): string | null {
+  if (!value) return null
+  return typeof value === 'string' ? value : (value.id ?? null)
+}
+
+function seconds(value: number | null | undefined): number | null {
+  return typeof value === 'number' && value > 0 ? value * 1000 : null
+}
+
+function planOf(object: Pick<StripeObject, 'metadata' | 'items'>, prices: Partial<Record<string, PlanId>>): PlanId | null {
   if (isPlan(object.metadata?.plan)) return object.metadata.plan
   const priceId = object.items?.data?.[0]?.price?.id
   if (priceId && prices[priceId]) return prices[priceId]

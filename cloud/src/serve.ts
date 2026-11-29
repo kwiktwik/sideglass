@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { HmacBilling } from './billing'
 import { handle } from './http'
+import { mailerFromEnv } from './mail'
 import { githubProvider, googleProvider } from './oauth'
 import { CloudService } from './service'
 import { MemoryStore } from './store'
@@ -31,6 +32,7 @@ const billing: BillingProvider | null = stripe ? stripeBilling(stripe) : process
 
 const cloud = new CloudService({
   store,
+  mailer: mailerFromEnv() ?? undefined,
   billing: billing ?? undefined,
   masterKey,
   adminToken: process.env.SIDEGLASS_CLOUD_ADMIN_TOKEN,
@@ -42,6 +44,8 @@ const cloud = new CloudService({
   },
 })
 
+if (!cloud.mailer) console.warn('No mailer: set RESEND_API_KEY and SIDEGLASS_CLOUD_MAIL_FROM. Email sign-in and email alerts are refused until then.')
+const originScheme = new URL(origin).protocol === 'https:' ? 'https' : 'http'
 const port = Number(process.env.PORT || 8787)
 const host = process.env.HOST || '127.0.0.1'
 createServer((req, res) => {
@@ -49,7 +53,11 @@ createServer((req, res) => {
   req.on('data', (chunk: Buffer) => chunks.push(chunk))
   req.on('end', () => {
     const body = Buffer.concat(chunks)
-    const url = `http://${req.headers.host}${req.url}`
+    // Behind TLS the socket is plain http. The scheme comes from the public origin (or the proxy),
+    // so the session cookie gets Secure.
+    const forwarded = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim()
+    const scheme = originScheme === 'https' || forwarded === 'https' ? 'https' : 'http'
+    const url = `${scheme}://${req.headers.host}${req.url}`
     const headers = new Headers()
     for (const [key, value] of Object.entries(req.headers)) {
       if (typeof value === 'string') headers.set(key, value)
@@ -78,8 +86,14 @@ createServer((req, res) => {
   console.log(`Sideglass Cloud listening on ${origin}`)
 })
 
+// tick() skips when the previous tick is still running, so a slow tick is never doubled.
 setInterval(() => {
-  void cloud.tick().then(persist).catch((error: Error) => console.error(error.message))
+  void cloud
+    .tick()
+    .then((result) => {
+      if (!result.skipped) persist()
+    })
+    .catch((error: Error) => console.error(error.message))
 }, TICK_MS)
 
 function loadOrCreateMaster(file: string): string {

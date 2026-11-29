@@ -37,6 +37,9 @@ export function googleProvider(clientId: string, clientSecret: string, fetcher: 
       const email = stringField(profile, 'email')
       const subject = stringField(profile, 'sub')
       if (!email || !subject) throw new Error('Google did not share an email address.')
+      // Accounts are matched by email, so only an address Google has verified may sign in.
+      const verified = (profile as Record<string, unknown>).email_verified
+      if (verified !== true && verified !== 'true') throw new Error('Google has not verified this email address.')
       return { provider: 'google', subject, email, name: stringField(profile, 'name') }
     },
   }
@@ -62,11 +65,15 @@ export function githubProvider(clientId: string, clientSecret: string, fetcher: 
       const access = stringField(token, 'access_token')
       if (!access) throw new Error('GitHub did not return a token.')
       const profile = await getJson(fetcher, 'https://api.github.com/user', access)
-      let email = stringField(profile, 'email')
-      if (!email) {
-        const emails = (await getJson(fetcher, 'https://api.github.com/user/emails', access)) as { email?: string; primary?: boolean; verified?: boolean }[]
-        email = (Array.isArray(emails) ? emails.find((item) => item.primary && item.verified)?.email : null) ?? null
-      }
+      // The profile email is whatever the user typed. Accounts are matched by email, so use only an
+      // address GitHub marks verified: the profile one if it is verified, else the primary verified one.
+      const listed = await getJson(fetcher, 'https://api.github.com/user/emails', access)
+      const emails = (Array.isArray(listed) ? listed : []) as { email?: string; primary?: boolean; verified?: boolean }[]
+      const shown = stringField(profile, 'email')?.toLowerCase() ?? null
+      const email =
+        emails.find((item) => item.verified && shown && item.email?.toLowerCase() === shown)?.email ??
+        emails.find((item) => item.primary && item.verified)?.email ??
+        null
       const subject = profile && typeof profile === 'object' && 'id' in profile ? String((profile as { id: unknown }).id) : ''
       if (!email || !subject) throw new Error('GitHub did not share an email address.')
       return { provider: 'github', subject, email, name: stringField(profile as Record<string, unknown>, 'name') ?? stringField(profile as Record<string, unknown>, 'login') }

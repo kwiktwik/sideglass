@@ -14,6 +14,8 @@ import { MemoryStore } from './store'
 import { deterministicDigest, CloudService, type Mail } from './service'
 import { hmacHex } from './billing'
 import { parseStripeWebhook } from './stripe'
+import { assertPublicHost, isPublicAddress, publicFetch } from './net'
+import { githubProvider, googleProvider } from './oauth'
 import { TICK_MS } from './tick'
 import { DEFAULT_FINGERPRINTS } from './sdk'
 
@@ -27,7 +29,7 @@ class Inbox {
   }
 }
 
-function setup(fetchImpl?: typeof fetch, hostRpm = 100) {
+function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) => Promise<string[]> = async () => ['93.184.216.34']) {
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const billing = new HmacBilling(SECRET, 'https://billing.test')
@@ -44,6 +46,7 @@ function setup(fetchImpl?: typeof fetch, hostRpm = 100) {
     cronSecret: 'cron-secret',
     origin: 'https://cloud.test',
     fetch: fetchImpl,
+    resolve,
     hostRpm,
     enforcePlans: true,
     oauth: {
@@ -414,7 +417,7 @@ test('host caps, auth pauses, JSON diffs, and ignore-key suggestions', async () 
   const { cloud, mailer, clock } = setup(async () => new Response(body, { status, headers: { 'content-type': 'application/json' } }))
   const session = await signUp(cloud, mailer, 'run@example.com')
   const who = await cloud.principalFromToken(session.token)
-  const channel = cloud.addChannel(who, { kind: 'email', target: 'run@example.com' })
+  const channel = await cloud.addChannel(who, { kind: 'email', target: 'run@example.com' })
   await cloud.testChannel(who, channel.id)
   assert.match(mailer.sent.at(-1)?.text ?? '', /test/)
   const watch = await cloud.createWatch(who, {
@@ -459,7 +462,7 @@ test('a watch that changes the same fields suggests an ignore key instead of ale
   const { cloud, mailer, clock } = setup(async () => new Response(JSON.stringify({ id: `id-${n}`, stable: true })))
   const session = await signUp(cloud, mailer, 'noisy@example.com')
   const who = await cloud.principalFromToken(session.token)
-  cloud.addChannel(who, { kind: 'email', target: 'noisy@example.com' })
+  await cloud.addChannel(who, { kind: 'email', target: 'noisy@example.com' })
   const watch = await cloud.createWatch(who, { name: 'noisy', request: { method: 'GET', url: 'https://api.example.com/noisy', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
   const row = cloud.store.watches.find((item) => item.id === watch.id)!
   for (let i = 0; i < 5; i++) {
@@ -484,7 +487,7 @@ test('quiet hours hold an alert, and a weekly digest cites each change or sends 
   })
   const session = await signUp(cloud, mailer, 'digest@example.com')
   const who = await cloud.principalFromToken(session.token)
-  cloud.addChannel(who, { kind: 'email', target: 'digest@example.com' })
+  await cloud.addChannel(who, { kind: 'email', target: 'digest@example.com' })
   const added = await cloud.addApp(who, 'com.digest.app')
   cloud.putRule(who, { subject: 'app', subjectId: added.id, changeTypes: ['version'], quietStart: '22:00', quietEnd: '07:00', maxPerHour: 5 })
   pages.set('com.digest.app', listing('2.0.0'))
@@ -506,7 +509,7 @@ test('quiet hours hold an alert, and a weekly digest cites each change or sends 
   const empty = setup()
   const other = await signUp(empty.cloud, empty.mailer, 'empty@example.com')
   const nobody = await empty.cloud.principalFromToken(other.token)
-  empty.cloud.addChannel(nobody, { kind: 'email', target: 'empty@example.com' })
+  await empty.cloud.addChannel(nobody, { kind: 'email', target: 'empty@example.com' })
   await empty.cloud.sendDigests(empty.clock.t)
   assert.equal(empty.mailer.sent.filter((mail) => mail.subject === 'Sideglass weekly digest').at(-1)?.text, 'No changes this week.')
   assert.deepEqual(deterministicDigest([]), [{ text: 'No changes this week.', eventIds: [] }])
@@ -540,6 +543,7 @@ test('with billing off, a free workspace gets every feature', async () => {
     masterKey: 'k',
     enforcePlans: false,
     fetch: async () => new Response(listing('1.0.0'), { status: 200 }),
+    resolve: async () => ['93.184.216.34'],
   })
   const session = await signUp(cloud, mailer, 'open@example.com')
   const who = await cloud.principalFromToken(session.token)
@@ -572,4 +576,237 @@ test('the store round-trips through SQLite and a share link is refused on Free',
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+
+// --- review round 1 ---
+
+async function stripeSigned(event: Record<string, unknown>) {
+  const body = JSON.stringify(event)
+  return { body, signature: `t=1700000000,v1=${await hmacHex('whsec', `1700000000.${body}`)}` }
+}
+
+function stripeSetup() {
+  const mailer = new Inbox()
+  const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
+  const cloud = new CloudService({
+    mailer,
+    clock,
+    masterKey: 'k',
+    origin: 'https://cloud.test',
+    enforcePlans: true,
+    billing: {
+      checkout: async () => ({ url: 'https://stripe.test/checkout' }),
+      portal: async () => ({ url: 'https://stripe.test/portal' }),
+      parseWebhook: (body, signature) => parseStripeWebhook(body, signature, 'whsec', { price_pro: 'pro', price_team: 'team' }),
+    },
+  })
+  return { cloud, mailer, clock }
+}
+
+test('without a mailer, email sign-in is refused instead of pretending a link was sent', async () => {
+  const cloud = new CloudService({ origin: 'https://cloud.test', masterKey: 'k' })
+  await assert.rejects(() => cloud.requestMagicLink({ email: 'a@example.com', legal }), (error: Error & { status?: number }) => error.status === 503 && /not set up/.test(error.message))
+  assert.equal(cloud.store.magic.length, 0)
+  const response = await handle(new Request('https://cloud.test/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' }, body: 'email=a%40example.com&accept=yes' }), cloud)
+  assert.equal(response.status, 503)
+  assert.doesNotMatch(await response.text(), /Check your email/)
+  const failing = new CloudService({ origin: 'https://cloud.test', masterKey: 'k', mailer: { send: async () => { throw new Error('provider down') } } })
+  await assert.rejects(() => failing.requestMagicLink({ email: 'a@example.com', legal }), /could not be sent/)
+  assert.equal(failing.store.magic.length, 0)
+})
+
+test('Stripe invoices find the workspace, past_due starts the grace, and a canceled plan returns to Free', async () => {
+  const { cloud, mailer, clock } = stripeSetup()
+  const session = await signUp(cloud, mailer, 'stripe@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const ws = who.workspace.id
+  const t = Math.floor(clock.t / 1000)
+  const checkout = await stripeSigned({ id: 'evt_1', type: 'checkout.session.completed', created: t, data: { object: { object: 'checkout.session', customer: 'cus_9', subscription: 'sub_9', client_reference_id: ws, metadata: { workspace_id: ws, plan: 'pro' } } } })
+  assert.equal((await cloud.ingestWebhook(checkout.body, checkout.signature)).applied, 1)
+  assert.equal((await cloud.entitlements(who)).plan, 'pro')
+
+  // Current API: the workspace is only in parent.subscription_details.
+  const failed = await stripeSigned({ id: 'evt_2', type: 'invoice.payment_failed', created: t + 60, data: { object: { object: 'invoice', customer: 'cus_9', parent: { subscription_details: { subscription: 'sub_9', metadata: { workspace_id: ws, plan: 'pro' } } } } } })
+  assert.equal((await cloud.ingestWebhook(failed.body, failed.signature)).applied, 1)
+  // The past_due update that follows must not turn the plan back to active or move the grace window.
+  const pastDue = await stripeSigned({ id: 'evt_3', type: 'customer.subscription.updated', created: t + 120, data: { object: { object: 'subscription', id: 'sub_9', customer: 'cus_9', status: 'past_due', metadata: { workspace_id: ws, plan: 'pro' }, items: { data: [{ current_period_end: t + 30 * 86_400, price: { id: 'price_pro' } }] } } } })
+  await cloud.ingestWebhook(pastDue.body, pastDue.signature)
+  let view = await cloud.entitlements(who)
+  assert.equal(view.plan, 'pro')
+  assert.equal(view.status, 'grace')
+  assert.equal(view.graceUntil, (t + 60) * 1000 + GRACE_MS)
+
+  // An invoice with no metadata at all is matched by the stored customer id.
+  const paid = await stripeSigned({ id: 'evt_4', type: 'invoice.paid', created: t + 180, data: { object: { object: 'invoice', customer: 'cus_9', subscription: 'sub_9', lines: { data: [{ period: { end: t + 30 * 86_400 } }] } } } })
+  assert.equal((await cloud.ingestWebhook(paid.body, paid.signature)).applied, 1)
+  view = await cloud.entitlements(who)
+  assert.equal(view.status, 'active')
+  assert.equal(view.plan, 'pro')
+
+  // A deletion with no current_period_end ends the plan now.
+  const deleted = await stripeSigned({ id: 'evt_5', type: 'customer.subscription.deleted', created: t + 240, data: { object: { object: 'subscription', id: 'sub_9', customer: 'cus_9', status: 'canceled', metadata: { workspace_id: ws } } } })
+  await cloud.ingestWebhook(deleted.body, deleted.signature)
+  clock.t = (t + 240) * 1000
+  assert.equal((await cloud.entitlements(who)).plan, 'free')
+
+  // A customer we do not know is acknowledged, not a 4xx that makes Stripe retry and disable the endpoint.
+  const stranger = await stripeSigned({ id: 'evt_6', type: 'invoice.payment_failed', created: t, data: { object: { object: 'invoice', customer: 'cus_other' } } })
+  assert.deepEqual(await cloud.ingestWebhook(stranger.body, stranger.signature), { applied: 0, ignored: 1 })
+})
+
+test('a past_due subscription update alone puts the plan in grace, then Free after seven days', async () => {
+  const { cloud, mailer, clock } = stripeSetup()
+  const session = await signUp(cloud, mailer, 'pastdue@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const t = Math.floor(clock.t / 1000)
+  const meta = { workspace_id: who.workspace.id, plan: 'team' }
+  const active = await stripeSigned({ id: 'evt_a', type: 'customer.subscription.updated', created: t, data: { object: { object: 'subscription', id: 'sub_1', customer: 'cus_1', status: 'active', metadata: meta, items: { data: [{ current_period_end: t + 86_400 * 30 }] } } } })
+  await cloud.ingestWebhook(active.body, active.signature)
+  assert.equal((await cloud.entitlements(who)).plan, 'team')
+  assert.equal((await cloud.entitlements(who)).periodEnd, (t + 86_400 * 30) * 1000)
+  const pastDue = await stripeSigned({ id: 'evt_b', type: 'customer.subscription.updated', created: t + 10, data: { object: { object: 'subscription', id: 'sub_1', customer: 'cus_1', status: 'past_due', metadata: meta } } })
+  await cloud.ingestWebhook(pastDue.body, pastDue.signature)
+  assert.equal((await cloud.entitlements(who)).status, 'grace')
+  clock.t = (t + 10) * 1000 + GRACE_MS
+  assert.equal((await cloud.entitlements(who)).plan, 'free')
+})
+
+test('watches and webhooks refuse private, loopback, link-local, and metadata addresses', async () => {
+  for (const address of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:a9fe:a9fe', '64:ff9b::10.0.0.1']) {
+    assert.equal(isPublicAddress(address), false, address)
+  }
+  for (const address of ['93.184.216.34', '8.8.8.8', '2606:4700:4700::1111']) assert.equal(isPublicAddress(address), true, address)
+  await assert.rejects(() => assertPublicHost('localhost'), /not a public address/)
+  await assert.rejects(() => assertPublicHost('rebind.example', async () => ['93.184.216.34', '10.0.0.5']), /private or internal/)
+
+  const { cloud, mailer } = setup(async () => new Response('{}'), 100, async (host) => (host === 'internal.example' ? ['10.0.0.7'] : ['93.184.216.34']))
+  const session = await signUp(cloud, mailer, 'ssrf@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const watch = (url: string) => cloud.createWatch(who, { name: 'x', request: { method: 'GET', url, headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  for (const url of ['http://127.0.0.1:8787/v1/me', 'http://169.254.169.254/latest/meta-data/', 'http://[::1]/', 'http://[::ffff:7f00:1]/', 'https://internal.example/x', 'http://localhost/']) {
+    await assert.rejects(() => watch(url), /public address|private or internal/, url)
+  }
+  await watch('https://api.example.com/ok')
+  await assert.rejects(() => cloud.addChannel(who, { kind: 'webhook', target: 'https://internal.example/hook' }), /private or internal/)
+  await assert.rejects(() => cloud.addChannel(who, { kind: 'webhook', target: 'https://169.254.169.254/hook' }), /private or internal/)
+
+  // The connect-time guard: a literal private address and a name that resolves to loopback both fail.
+  await assert.rejects(() => publicFetch('http://127.0.0.1:1/'), /not a public address/)
+  await assert.rejects(() => publicFetch('http://localhost:1/'), /private or internal/)
+})
+
+test('a webhook redirect is not followed, and the failure is recorded on the channel', async () => {
+  const seen: RequestInit[] = []
+  const { cloud, mailer, clock } = setup(async (_url, init) => {
+    seen.push(init ?? {})
+    if (init?.method === 'POST') return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } })
+    return new Response(JSON.stringify({ n: seen.length }))
+  })
+  const session = await signUp(cloud, mailer, 'hook@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const channel = await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/x' })
+  await assert.rejects(() => cloud.testChannel(who, channel.id), /answered 302/)
+  assert.equal(seen.at(-1)?.redirect, 'manual')
+  const created = await cloud.createWatch(who, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/w', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const row = cloud.store.watches.find((item) => item.id === created.id)!
+  row.nextRunAt = clock.t
+  await cloud.runDue(clock.t)
+  row.nextRunAt = clock.t
+  await cloud.runDue(clock.t)
+  // The webhook failed, yet the run finished and the next run moved forward.
+  assert.ok(row.nextRunAt > clock.t)
+  assert.equal(cloud.store.runs.filter((run) => run.watchId === created.id).length, 2)
+  assert.match(cloud.store.channels[0].lastError ?? '', /302/)
+})
+
+test('an API token cannot approve a device, and the pending session is stored sealed', async () => {
+  const { cloud, mailer } = setup()
+  const owner = await signUp(cloud, mailer, 'device@example.com')
+  const who = await cloud.principalFromToken(owner.token)
+  const api = await cloud.createToken(who, 'CI')
+  const device = await cloud.startDevice()
+  await assert.rejects(() => cloud.approveDevice(api.token, device.userCode), /not with an API token/)
+  const viaHttp = await handle(new Request('https://cloud.test/v1/auth/device/approve', { method: 'POST', headers: { authorization: `Bearer ${api.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ user_code: device.userCode }) }), cloud)
+  assert.equal(viaHttp.status, 403)
+  assert.equal((await cloud.pollDevice(device.deviceCode)).status, 'pending')
+  await cloud.approveDevice(owner.token, device.userCode)
+  const grant = cloud.store.devices.find((item) => item.userCode === device.userCode)!
+  assert.ok(grant.sessionToken)
+  assert.doesNotMatch(JSON.stringify(cloud.store.toJSON()), /sg_sess_/)
+  const approved = await cloud.pollDevice(device.deviceCode)
+  assert.equal(approved.status === 'approved' && approved.accessToken.startsWith('sg_sess_'), true)
+})
+
+test('one failing listing does not stop the tick, and overlapping ticks do not run twice', async () => {
+  let watchCalls = 0
+  let release: () => void = () => undefined
+  let hold = false
+  const { cloud, mailer, clock } = setup(async (url) => {
+    const href = String(url)
+    if (href.includes('play.google.com')) {
+      if (href.includes('com.broken.app')) return new Response('gone', { status: 404 })
+      return new Response(listing('1.0.0'), { status: 200 })
+    }
+    watchCalls++
+    if (hold) await new Promise<void>((resolve) => (release = resolve))
+    return new Response('{"ok":true}')
+  })
+  const session = await signUp(cloud, mailer, 'tick@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  // Added while Play answered, then the listing went away.
+  await cloud.addApp(who, 'com.fine.app')
+  cloud.store.apps[0].packageName = 'com.broken.app'
+  const created = await cloud.createWatch(who, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/t', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const row = cloud.store.watches.find((item) => item.id === created.id)!
+  clock.t += 7 * 86_400_000
+  row.nextRunAt = clock.t
+  await cloud.tick(clock.t)
+  assert.equal(watchCalls, 1)
+  assert.ok(cloud.store.apps[0].lastError)
+
+  row.nextRunAt = clock.t + 1
+  hold = true
+  const first = cloud.tick(clock.t + 1)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(await cloud.tick(clock.t + 1), { skipped: true })
+  release()
+  assert.deepEqual(await first, { skipped: false })
+  assert.equal(watchCalls, 2)
+})
+
+test('app alerts and channel tests count against the hourly alert cap', async () => {
+  const { cloud, mailer } = setup(async () => new Response(listing('1.0.0'), { status: 200 }))
+  const session = await signUp(cloud, mailer, 'cap-app@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const channel = await cloud.addChannel(who, { kind: 'email', target: 'cap-app@example.com' })
+  const max = (await cloud.entitlements(who)).limits.alertsPerHour
+  for (let i = 0; i < max; i++) await cloud.testChannel(who, channel.id)
+  await assert.rejects(() => cloud.testChannel(who, channel.id), /last hour/)
+  const deliver = (cloud as unknown as { deliver: (...args: unknown[]) => Promise<void> }).deliver.bind(cloud)
+  const before = mailer.sent.length
+  for (let i = 0; i < max + 3; i++) await deliver(who.workspace, 'app', 'app_1', 'version', `app_1: version changed ${i}`, null)
+  assert.equal(mailer.sent.length - before, max)
+})
+
+test('OAuth refuses an email the provider has not verified', async () => {
+  const google = googleProvider('id', 'secret', async (url) => {
+    if (String(url).includes('token')) return Response.json({ access_token: 'at' })
+    return Response.json({ sub: '1', email: 'victim@example.com', email_verified: false })
+  })
+  await assert.rejects(() => google.exchange('code', 'https://cloud.test/cb'), /not verified/)
+  const github = githubProvider('id', 'secret', async (url) => {
+    const href = String(url)
+    if (href.includes('access_token')) return Response.json({ access_token: 'at' })
+    if (href.endsWith('/user/emails')) return Response.json([{ email: 'me@example.com', primary: true, verified: true }, { email: 'victim@example.com', primary: false, verified: false }])
+    return Response.json({ id: 7, login: 'me', email: 'victim@example.com' })
+  })
+  assert.equal((await github.exchange('code', 'https://cloud.test/cb')).email, 'me@example.com')
+  const unverified = githubProvider('id', 'secret', async (url) => {
+    const href = String(url)
+    if (href.includes('access_token')) return Response.json({ access_token: 'at' })
+    if (href.endsWith('/user/emails')) return Response.json([{ email: 'victim@example.com', primary: true, verified: false }])
+    return Response.json({ id: 7, login: 'me', email: 'victim@example.com' })
+  })
+  await assert.rejects(() => unverified.exchange('code', 'https://cloud.test/cb'), /did not share/)
 })

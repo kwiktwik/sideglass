@@ -82,12 +82,9 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
     return json(await cloud.pollDevice(typeof body.device_code === 'string' ? body.device_code : ''))
   }
   if (path === '/v1/auth/device/approve' && request.method === 'POST') {
-    const principal = await cloud.principalFromAuthorization(request.headers.get('authorization'), cookie)
     const body = (await jsonBody(request)) as { user_code?: unknown }
-    const session = bearer(request) || cookie || ''
-    // approveDevice wants the raw session token. A principal proves it; pass the same token back.
-    return json(await cloud.approveDevice(session, typeof body.user_code === 'string' ? body.user_code : ''))
-    void principal
+    // approveDevice checks the token itself and accepts only a browser session, never an API token.
+    return json(await cloud.approveDevice(bearer(request) || cookie || '', typeof body.user_code === 'string' ? body.user_code : ''))
   }
   if (path === '/v1/auth/sign-out' && request.method === 'POST') return json(await cloud.signOut(bearer(request) || cookie || ''))
   if (path === '/v1/me' && request.method === 'GET') return json(await cloud.me(bearer(request) || cookie || ''))
@@ -218,7 +215,7 @@ async function route(request: Request, url: URL, cloud: CloudService): Promise<R
   if (runs && request.method === 'GET') return json({ runs: cloud.listRuns(who, decodeURIComponent(runs[1])) })
   if (path === '/v1/workspaces/current/changes' && request.method === 'GET') return json({ changes: cloud.listChanges(who, Number(url.searchParams.get('since') ?? 0)) })
   if (path === '/v1/workspaces/current/channels' && request.method === 'GET') return json({ channels: cloud.listChannels(who) })
-  if (path === '/v1/workspaces/current/channels' && request.method === 'POST') return json(cloud.addChannel(who, (await jsonBody(request)) as { kind?: unknown; target?: unknown }), 201)
+  if (path === '/v1/workspaces/current/channels' && request.method === 'POST') return json(await cloud.addChannel(who, (await jsonBody(request)) as { kind?: unknown; target?: unknown }), 201)
   const testChannel = /^\/v1\/workspaces\/current\/channels\/([^/]+)\/test$/.exec(path)
   if (testChannel && request.method === 'POST') return json(await cloud.testChannel(who, decodeURIComponent(testChannel[1])))
   if (path === '/v1/workspaces/current/rules' && request.method === 'GET') return json({ rules: cloud.listRules(who) })

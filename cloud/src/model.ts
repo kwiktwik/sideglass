@@ -57,7 +57,7 @@ export interface DeviceGrant {
   status: 'pending' | 'approved' | 'denied'
   userId: string | null
   workspaceId: string | null
-  /** One-time session token, cleared when the device polls it. */
+  /** One-time session token, sealed with the workspace key, cleared when the device polls it. */
   sessionToken: string | null
 }
 
@@ -105,6 +105,8 @@ export interface TrackedApp {
   paused: boolean
   pauseReason: string | null
   lastFetchedAt: number | null
+  /** The last listing fetch that failed, shown on the app until a fetch succeeds. */
+  lastError?: string | null
 }
 
 export interface Listing {
@@ -200,6 +202,9 @@ export interface AlertChannel {
   kind: 'email' | 'slack' | 'webhook'
   target: string
   createdAt: number
+  /** The last send that failed. Cleared by the next send that works. */
+  lastError?: string | null
+  lastErrorAt?: number | null
 }
 
 export interface AlertRule {
@@ -218,6 +223,8 @@ export interface AlertSend {
   workspaceId: string
   channelId: string
   watchId: string | null
+  /** The watch or app the alert was about, so app alerts count against the hourly cap too. */
+  subjectId?: string | null
   at: number
   text: string
 }

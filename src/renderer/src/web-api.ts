@@ -126,7 +126,7 @@ export function installWebApi(): void {
       } else if (message.t === 'event') {
         if (message.ch === 'download') return download(message.args[0] as { url: string; name: string })
         if (message.ch === 'lab-reload') return location.reload()
-        if (message.ch === 'open-url') return void window.open(message.args[0] as string, '_blank', 'noopener')
+        if (message.ch === 'open-url') return void openWebUrl(message.args[0])
         emit(message.ch, message.args)
       }
     }
@@ -228,4 +228,15 @@ export function installWebApi(): void {
   for (const [name, channel] of Object.entries(CHANNELS)) api[name] ??= (...args: unknown[]) => invoke(channel, ...args)
   ;(window as unknown as { api: unknown }).api = api
   connect()
+}
+
+/** Only http and https open. A javascript: or file: URL from the server is dropped. */
+function openWebUrl(value: unknown): void {
+  if (typeof value !== 'string') return
+  try {
+    const target = new URL(value)
+    if (target.protocol === 'http:' || target.protocol === 'https:') window.open(target.toString(), '_blank', 'noopener')
+  } catch {
+    // Not a URL: nothing to open.
+  }
 }
