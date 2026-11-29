@@ -2,77 +2,11 @@ import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { manifestValues, patchManifest, poolStrings, stringPoolChunk } from './axml'
 import { readEntry, repack } from './zip'
+import { binaryManifest as axml } from '../test-apk'
 import { renameResourcePackage, renameResourceStrings } from './arsc'
 import { replaceSmaliStrings } from './code'
 import { crashLogMentionsPackage } from './explain'
 import { zipalignLacksPageFlag } from './index'
-
-const ANDROID = 'http://schemas.android.com/apk/res/android'
-const ids: Record<string, number> = { label: 0x01010001, name: 0x01010003, authorities: 0x01010018, permission: 0x01010006 }
-type Value = string | { ref: number; raw?: string }
-type Node = [string, Record<string, Value>, Node[]]
-
-/** A small binary manifest, laid out the way aapt2 writes one (UTF-8 pool, resource map first). */
-function axml(root: Node): Buffer {
-  const attrNames = Object.keys(ids)
-  const strings = [...attrNames, ANDROID, 'android', 'package']
-  const at = (s: string) => (strings.includes(s) ? strings.indexOf(s) : strings.push(s) - 1)
-  const chunk = (type: number, headerSize: number, body: Buffer) => {
-    const h = Buffer.alloc(8)
-    h.writeUInt16LE(type, 0)
-    h.writeUInt16LE(headerSize, 2)
-    h.writeUInt32LE(8 + body.length, 4)
-    return Buffer.concat([h, body])
-  }
-  const nodes: Buffer[] = []
-  const walk = ([name, attrs, children]: Node) => {
-    const list = Object.entries(attrs).map(([k, v]) => {
-      const a = Buffer.alloc(20)
-      a.writeUInt32LE(k === 'package' ? 0xffffffff : at(ANDROID), 0)
-      a.writeUInt32LE(at(k), 4)
-      const str = typeof v === 'string'
-      const raw = str ? v : v.raw
-      a.writeUInt32LE(raw ? at(raw) : 0xffffffff, 8)
-      a.writeUInt16LE(8, 12)
-      a[15] = str ? 3 : 1
-      a.writeUInt32LE(str ? at(v) : v.ref, 16)
-      return a
-    })
-    const ext = Buffer.alloc(28)
-    ext.writeUInt32LE(0xffffffff, 4) // comment
-    ext.writeUInt32LE(0xffffffff, 8) // ns
-    ext.writeUInt32LE(at(name), 12)
-    ext.writeUInt16LE(20, 16)
-    ext.writeUInt16LE(20, 18)
-    ext.writeUInt16LE(list.length, 20)
-    nodes.push(chunk(0x0102, 16, Buffer.concat([ext, ...list])))
-    children.forEach(walk)
-    const end = Buffer.alloc(16)
-    end.writeUInt32LE(0xffffffff, 4)
-    end.writeUInt32LE(0xffffffff, 8)
-    end.writeUInt32LE(at(name), 12)
-    nodes.push(chunk(0x0103, 16, end))
-  }
-  walk(root)
-  const data: Buffer[] = []
-  const offsets = Buffer.alloc(strings.length * 4)
-  let size = 0
-  strings.forEach((s, i) => {
-    offsets.writeUInt32LE(size, i * 4)
-    const b = Buffer.concat([Buffer.from([s.length, Buffer.byteLength(s)]), Buffer.from(s), Buffer.from([0])])
-    data.push(b)
-    size += b.length
-  })
-  data.push(Buffer.alloc((4 - (size % 4)) % 4))
-  const head = Buffer.alloc(20)
-  head.writeUInt32LE(strings.length, 0)
-  head.writeUInt32LE(0x100, 8)
-  head.writeUInt32LE(28 + offsets.length, 12)
-  const pool = chunk(0x0001, 28, Buffer.concat([head, offsets, ...data]))
-  const map = Buffer.alloc(attrNames.length * 4)
-  attrNames.forEach((n, i) => map.writeUInt32LE(ids[n], i * 4))
-  return chunk(0x0003, 8, Buffer.concat([pool, chunk(0x0180, 8, map), ...nodes]))
-}
 
 const manifest = axml([
   'manifest',

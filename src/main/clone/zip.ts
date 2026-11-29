@@ -147,6 +147,8 @@ export function repack(zip: Buffer, replace: Map<string, Buffer>): Buffer {
 /** A ZIP on disk read through a file handle. Only the central directory and the entries asked for are loaded. */
 export interface ZipFile {
   names: string[]
+  /** Where the central directory starts. The APK Signing Block ends right before it. */
+  directoryOffset: number
   /** Uncompressed size from the central directory, or null if the entry is not there. */
   size(name: string): number | null
   read(name: string): Promise<Buffer | null>
@@ -210,6 +212,7 @@ export async function openZipFile(path: string): Promise<ZipFile> {
     }
     return {
       names,
+      directoryOffset: dirOffset,
       size: (name) => byName.get(name)?.size ?? null,
       read: async (name) => {
         const entry = byName.get(name)

@@ -37,6 +37,7 @@ import {
   visiblePrompts,
 } from './account'
 import { extractApkFiles } from './apk-facts'
+import { profileApks, profileJson, profileMarkdown, profileName, type AppProfile } from './app-profile'
 import { diffVersions, versionDiffJson, versionDiffMarkdown, versionDiffName, type VersionDiff, type VersionInput } from './version-diff'
 import { VersionStore } from './versions'
 import { enforcePlanLimits } from '../../worker/src/billing-flag'
@@ -57,6 +58,9 @@ export interface SaveFileOptions {
 }
 /** One side of a version diff: a saved version, APK files on this machine, or the copy installed on the phone. */
 export type VersionPick = { id: string } | { apks: string[] } | { installed: string }
+
+/** The app to profile: an APK set on this computer, or the copy installed on the phone. */
+export type ProfilePick = { apks: string[] } | { installed: string }
 
 /** Two versions to diff, and optionally the same flow captured on each (two saved session ids). */
 export interface VersionDiffRequest {
@@ -633,6 +637,29 @@ export class Controller {
         host.showItem?.(path)
         return { path }
       },
+      'profile:installed': async (pkg: unknown) => {
+        if (typeof pkg !== 'string' || !pkg) throw new Error('Pick an app.')
+        return this.appProfile({ installed: pkg })
+      },
+      'profile:apk': async (given?: unknown) => {
+        const file = await host.openFile({ title: 'Choose an APK to profile', filterName: 'APK', extensions: ['apk'] }, given)
+        if (!file) return null
+        return this.appProfile({ apks: [file] })
+      },
+      'profile:export': async (shown: unknown) => {
+        // The window sends the profile it shows: an agent or another lab tab may have read a different app since.
+        const profile = parseProfile(shown)
+        const name = profileName(profile)
+        const at = new Date()
+        const path = await host.saveFolder({ title: 'Export the app profile', buttonLabel: 'Export here', name }, (folder) => {
+          mkdirSync(folder, { recursive: true })
+          writeFileSync(join(folder, `${name}.json`), profileJson(profile, at))
+          writeFileSync(join(folder, `${name}.md`), profileMarkdown(profile, at))
+        })
+        if (!path) return null
+        host.showItem?.(path)
+        return { path }
+      },
       'calls:share': async (title: unknown, calls: unknown) => {
         const name = typeof title === 'string' && title.trim() ? title.trim() : 'Capture'
         const rows = Array.isArray(calls) ? calls.flatMap((call) => {
@@ -691,6 +718,12 @@ export class Controller {
     return diff
   }
 
+  /** Permissions, components, deep links, SDKs and signing certificate of one app. */
+  async appProfile(pick: ProfilePick): Promise<AppProfile> {
+    const paths = 'apks' in pick ? pick.apks : await this.requireSession().copyInstalledApks(pick.installed)
+    return profileApks(paths, 'installed' in pick ? { source: 'installed on the phone' } : {})
+  }
+
   private get accountFile(): string {
     return join(this.host.dataDir, 'account.json')
   }
@@ -715,6 +748,17 @@ export function parseVersionDiffRequest(input: unknown): VersionDiffRequest {
   if ('id' in before && 'id' in after && before.id === after.id) throw new Error('Pick two different versions.')
   const session = (id: unknown) => (typeof id === 'string' && id ? id : undefined)
   return { before, after, beforeSession: session(value.beforeSession), afterSession: session(value.afterSession) }
+}
+
+/** The profile the window exports. Only its shape is checked: it is written to a folder the user picks, nothing else reads it. */
+export function parseProfile(input: unknown): AppProfile {
+  const value = (input ?? {}) as Record<string, unknown>
+  const lists = ['files', 'permissions', 'declaredPermissions', 'components', 'deepLinks', 'sdks', 'nativeLibraries', 'splitMismatch']
+  const signature = value.signature as Record<string, unknown> | undefined
+  if (typeof value.app !== 'string' || typeof value.version !== 'string' || lists.some((key) => !Array.isArray(value[key])) || !signature || !Array.isArray(signature.schemes) || !Array.isArray(signature.signers) || !Array.isArray(signature.lineage) || !Array.isArray(signature.warnings)) {
+    throw new Error('Open an app profile first.')
+  }
+  return value as unknown as AppProfile
 }
 
 /** A path for a new folder inside `dir` that does not clash with anything already there. Not created. */

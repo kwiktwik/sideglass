@@ -18,6 +18,7 @@ import type { SaveFormat, SaveLayout } from './main/export-calls'
 import type { AccountCapacity, AccountSnapshot, DeviceSignIn } from './main/account'
 import type { SessionCompare } from './main/compare-sessions'
 import type { VersionDiff } from './main/version-diff'
+import type { AppProfile } from './main/app-profile'
 import type { SavedVersion } from './main/versions'
 import type { UpgradePromptId } from './main/prompts'
 import type { IntervalUnit, WatchCreated, WatchOptions } from './main/watcher'
@@ -26,7 +27,7 @@ import type { CaptureActivity, InstallDecision, InstallOptions, InstallResult, U
 import type { Feature } from './main/analytics-schema'
 
 export type { AccountCapacity, AccountSnapshot, DeviceSignIn, SessionCompare, UpgradePromptId }
-export type { SavedVersion, VersionDiff }
+export type { AppProfile, SavedVersion, VersionDiff }
 
 /** Two saved versions to diff, by id, and optionally the same flow captured on each (two saved session ids). */
 export interface VersionDiffPick {
@@ -277,6 +278,12 @@ export interface Api {
   diffVersions(pick: VersionDiffPick): Promise<VersionDiff>
   /** Save the diff as JSON and Markdown in a new folder. Null when the dialog is cancelled. */
   exportVersionDiff(pick: VersionDiffPick): Promise<{ path: string } | null>
+  /** Permissions, components, deep links, SDKs and signing certificate of the app installed on the phone. */
+  profileInstalled(pkg: string): Promise<AppProfile>
+  /** Pick an APK file and profile it. Null when the dialog is cancelled. */
+  profileApk(given?: unknown): Promise<AppProfile | null>
+  /** Save this profile (the one the window shows) as JSON and Markdown in a new folder. Null when the dialog is cancelled. */
+  exportProfile(profile: AppProfile): Promise<{ path: string } | null>
   /** A cloud share link for these calls. The server refuses it when the plan does not include one. */
   shareCalls(title: string, calls: { method: string; host: string; path: string }[]): Promise<{ url: string }>
   /** Extract an installed app and send the facts to Sideglass Cloud. confirmed must be true. */

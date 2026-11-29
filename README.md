@@ -106,6 +106,17 @@ left; the phone is on the right, and you click and drag on it to use it.
   writes both reports into a new folder, labelled with the source app. Only the APK files are read:
   no jadx, no Java, and nothing leaves the computer. The same engine (`src/main/version-diff.ts`)
   makes Sideglass Cloud's app diffs.
+- **Profile:** one page per app, from the installed copy (**Profile installed**) or an APK file
+  (**Open APK file…**): permissions (dangerous and special ones marked), every component and whether
+  it is exported (and why: `android:exported`, an intent filter on apps that target Android 11 or
+  lower, or the old provider default) with the permissions a caller needs (a provider's read and
+  write permissions too), deep links as a route map (URI → screen, browsable, and whether the app
+  claims it with `autoVerify`; the site's `assetlinks.json` is not checked), SDKs and libraries
+  found in the dex class names, native libraries, and the signing certificate: schemes (v1, v2, v3,
+  v3.1), subject, SHA-256/SHA-1/MD5, validity and the v3 key-rotation lineage. An official build
+  and a re-signed copy show different certificates. Certificates are read, not verified
+  (`apksigner verify` does that). **Export JSON + Markdown** saves the profile on screen, labelled
+  with the source app. A 12 MB APK takes under a second.
 - **Storage:** databases and shared preferences of the launched app, on a rooted phone or a
   debuggable app.
 - **Launch hooks** (the **Hooks** switch on the virtual phone, on by default): Sideglass watches
@@ -241,6 +252,7 @@ An agent can then drive the phone and read what it sent:
 | Record | `start_recording`, `stop_recording`, `export_har` (saved to `exports/` in the user-data folder) |
 | Code | `decompile`, `search_code`, `read_code`, `export_code` (`.tar.gz`), `read_storage`, `send_sms` |
 | Versions | `list_versions`, `diff_versions` (each side a saved `version_id`, `apk_paths` or the `installed_package`; optional `before_session`/`after_session`; `format` markdown or json; `export` saves both) |
+| Profile | `app_profile` (`apk_paths` or the `installed_package`; permissions, exported components, deep links, SDKs, signing certificate and rotation lineage; `format` markdown or json; `export` saves both) |
 | Watch | `watch_request` (needs a signed-in Sideglass Cloud account) |
 
 Files an agent hands over (`install_apk`, `load_proto`) are absolute paths on the desktop. On the

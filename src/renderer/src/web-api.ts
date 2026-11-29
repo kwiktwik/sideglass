@@ -84,6 +84,8 @@ const CHANNELS: Record<string, string> = {
   removeVersion: 'versions:remove',
   diffVersions: 'versions:diff',
   exportVersionDiff: 'versions:export',
+  profileInstalled: 'profile:installed',
+  exportProfile: 'profile:export',
   shareCalls: 'calls:share',
   analyseApp: 'cloud:analyse',
   recordingState: 'record:state',
@@ -219,6 +221,10 @@ export function installWebApi(): void {
     saveApkVersion: async () => {
       const file = await pick('.apk')
       return file ? invoke('versions:save-apk', await upload(file)) : null
+    },
+    profileApk: async () => {
+      const file = await pick('.apk')
+      return file ? invoke('profile:apk', await upload(file)) : null
     },
     copyText: (text: string) => navigator.clipboard.writeText(text),
     // The lab server is updated on the server, not from the browser: auto-update is desktop only.
