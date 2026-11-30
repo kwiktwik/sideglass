@@ -292,3 +292,39 @@ test('a proxy that is not listening is an error, and a listening proxy stays up 
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('a country exit routes through its proxy, records the country, and refuses a country with no exit', async () => {
+  const listener = createServer((socket) => socket.destroy())
+  await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', () => resolve()))
+  const port = (listener.address() as AddressInfo).port
+  const route = new UpstreamRoute({ probe: async () => ({ ip: '198.51.100.7', country: 'DE', city: 'Frankfurt', org: 'Test' }), geoExits: { DE: `socks5h://127.0.0.1:${port}` } })
+  try {
+    assert.equal(route.exitUsed(), undefined)
+    await route.apply({ kind: 'geo', country: 'de' })
+    assert.equal(route.state.state, 'up')
+    assert.equal(route.proxyUrl(), `socks5h://127.0.0.1:${port}`)
+    assert.deepEqual(route.exitUsed(), { country: 'DE', ip: '198.51.100.7' })
+
+    // No exit in Japan: it fails closed on port 9 instead of leaving directly.
+    await route.apply({ kind: 'geo', country: 'JP' })
+    assert.equal(route.state.state, 'error')
+    assert.match(route.state.message ?? '', /no exit in Japan/i)
+    assert.equal(route.proxyUrl(), 'socks5h://127.0.0.1:9')
+
+    await route.apply({ kind: 'direct' })
+    assert.equal(route.exitUsed(), undefined)
+  } finally {
+    route.stop()
+    await new Promise<void>((resolve) => listener.close(() => resolve()))
+  }
+})
+
+test('geo settings: only a listed country is accepted, and an unknown one is not stored', () => {
+  assert.equal(upstreamProblem({ kind: 'geo', country: 'DE' }), null)
+  assert.match(upstreamProblem({ kind: 'geo', country: 'XX' }) ?? '', /Pick a country/)
+  assert.match(upstreamProblem({ kind: 'geo', country: 'JP' }, { DE: 'socks5h://h:1' }) ?? '', /no exit in Japan/i)
+  const saved = { upstream: { kind: 'geo' as const, country: 'DE' } }
+  assert.equal('error' in settingsWithUpstream(saved, { kind: 'geo', country: 'ZZ' }), true)
+  const ok = settingsWithUpstream(saved, { kind: 'geo', country: 'JP' }, { JP: 'socks5h://h:1' })
+  assert.equal('error' in ok, false)
+})

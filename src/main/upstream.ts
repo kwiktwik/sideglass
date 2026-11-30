@@ -6,6 +6,7 @@ import type { Readable } from 'node:stream'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import { SocksProxyAgent } from 'socks-proxy-agent'
 import type { Upstream, UpstreamExit, UpstreamState } from '../shared'
+import { parseGeoExits, type GeoExitUsed } from '../shared-geo'
 import { parseProxyUrl, parseSshTarget, sshReason, upstreamProblem } from './upstream-parse'
 
 export { parseProxyUrl, parseSshTarget, settingsWithUpstream, sshReason, upstreamProblem } from './upstream-parse'
@@ -26,6 +27,8 @@ export interface UpstreamOptions {
   env?: NodeJS.ProcessEnv
   /** How soon to retry an exit-IP lookup that failed while the tunnel was up. */
   lookupRetryMs?: number
+  /** Country → proxy URL for `geo` exits. Defaults to SIDEGLASS_GEO_EXITS (JSON). */
+  geoExits?: Record<string, string>
 }
 
 /** Read a response body, rejecting once it passes `limit` bytes. */
@@ -146,12 +149,16 @@ export class UpstreamRoute extends EventEmitter {
   private readonly probe: ExitProbe
   private readonly commandEnv: NodeJS.ProcessEnv | undefined
   private readonly lookupRetryMs: number
+  readonly geoExits: Record<string, string>
+  /** The country asked for when the exit was chosen by country. */
+  private geoCountry: string | null = null
 
   constructor(options: UpstreamOptions = {}) {
     super()
     this.probe = options.probe ?? ((url) => lookupExit(url))
     this.commandEnv = options.env
     this.lookupRetryMs = options.lookupRetryMs ?? LOOKUP_RETRY_MS
+    this.geoExits = options.geoExits ?? parseGeoExits(process.env.SIDEGLASS_GEO_EXITS)
   }
 
   override on<E extends keyof UpstreamEvents>(event: E, listener: UpstreamEvents[E]): this {
@@ -170,10 +177,33 @@ export class UpstreamRoute extends EventEmitter {
     return `socks5h://127.0.0.1:${this.localPort || 9}`
   }
 
+  /** Which exit carries a call now, for the capture to record. Undefined when traffic goes out directly. */
+  exitUsed(): GeoExitUsed | undefined {
+    if (this.config.kind === 'direct') return undefined
+    const exit = this.current.exit
+    // The country the lookup saw wins: a proxy catalogued as DE that leaves elsewhere is recorded as where it left.
+    const country = exit?.country || this.geoCountry
+    return country ? { country, ip: exit?.ip ?? null } : undefined
+  }
+
   async apply(config: Upstream | undefined): Promise<void> {
     const generation = ++this.generation
     this.stopTunnel()
-    const next = config ?? { kind: 'direct' }
+    this.geoCountry = null
+    let next: Upstream = config ?? { kind: 'direct' }
+    if (next.kind === 'geo') {
+      const problem = upstreamProblem(next, this.geoExits)
+      // A country with no exit fails closed like a proxy that is down: port 9 is never a proxy.
+      const url = problem ? undefined : this.geoExits[next.country.trim().toUpperCase()]
+      if (!url) {
+        this.config = { kind: 'proxy', url: 'socks5h://127.0.0.1:9' }
+        this.localPort = 0
+        if (generation === this.generation) this.set({ state: 'error', message: problem ?? 'Pick a country from the list.' })
+        return
+      }
+      this.geoCountry = next.country.trim().toUpperCase()
+      next = { kind: 'proxy', url }
+    }
     // Point at a closed port until the new tunnel is listening, so nothing leaves directly in the gap.
     this.config = next
     this.localPort = 0

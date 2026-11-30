@@ -36,6 +36,13 @@
       "when": 1796000000000,
       "tag": "0004_watch_exit",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796000001000,
+      "tag": "0005_geo_exits",
+      "breakpoints": true
     }
   ]
 }

@@ -10,6 +10,8 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Managed geo exits (P4-27, P4-28): pick a country for the phone (Settings, or `set_network_exit` with kind `country`) or for a cloud watch; every capture and watch run records the exit used, and a watch can be compared across countries with differences (prices first) highlighted.
+
 - App profile (T-6, **Profile** tab, MCP `app_profile`): one page per app with permissions, exported components and why, deep links as a route map, SDKs and libraries, native libraries, and the signing certificate (v1/v2/v3/v3.1 schemes, SHA-256/SHA-1/MD5, key-rotation lineage) read from the APK Signing Block. Exports JSON and Markdown.
 - Analytics and remote-config decoders (T-5): an **Analytics** tab lists the events Firebase / GA4 (protobuf `app-measurement` batches), AppsFlyer, Adjust and Amplitude sent, with properties and user properties, and a **Config** tab lists Firebase Remote Config and Amplitude Experiment values (latest per key) plus the experiment, rollout and flag variants assigned. Both read the live session or a saved one. One decoder per SDK in a small registry. New MCP tools `analytics_events` and `remote_config`.
 - Native code in the Code tab (T-7): decompile lists an app's `.so` libraries, Unity IL2CPP metadata, .NET assemblies, Dart AOT snapshot and Hermes bundle under `native/`. With [REA](https://github.com/morluto/rea) installed (optional, not bundled), a library shows its functions and each one as pseudocode (Ghidra, Hopper, IDA or Kuna), IL2CPP shows type and method names, .NET shows method signatures and Dart shows its `package:` URIs. Results are labelled static and link to the Timeline. New MCP tool `read_native_code`.

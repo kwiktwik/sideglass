@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { Settings, Upstream } from '../shared'
+import { geoCountry } from '../shared-geo'
 
 /** The user's choices, kept as JSON in the app's data folder. Missing `phone` means "ask". */
 export function loadSettings(file: string): Settings {
@@ -30,5 +31,6 @@ function readUpstream(value: unknown): Upstream | undefined {
   const v = value as Record<string, unknown>
   if (v.kind === 'ssh' && typeof v.target === 'string') return { kind: 'ssh', target: v.target }
   if (v.kind === 'proxy' && typeof v.url === 'string') return { kind: 'proxy', url: v.url }
+  if (v.kind === 'geo' && geoCountry(v.country)) return { kind: 'geo', country: geoCountry(v.country)! }
   return undefined
 }
