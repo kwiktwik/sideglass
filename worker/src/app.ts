@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
 import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
-import { adminSignInPage, adminWorkspacePage, appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, watchesPage, welcomePage } from './pages'
+import { adminSignInPage, adminWorkspacePage, appPage, comparePage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, watchesPage, welcomePage } from './pages'
 import { safeNext, type CloudService, type Principal } from './service'
 
 /** HTTP API and the small dashboard. JSON under /v1. HTML everywhere else. */
@@ -74,6 +74,7 @@ const bodies = {
   legal: z.object({ legal: anything }),
   link: z.object({ link: text }),
   analysis: z.object({ packageName: anything, fileNames: anything, confirmedRight: anything, facts: anything }),
+  baseline: z.object({ snapshotId: anything }),
   channel: z.object({ kind: anything, target: anything }),
   share: z.object({ title: anything, calls: anything }),
   reason: z.object({ reason: text }),
@@ -355,6 +356,22 @@ app.get('/dashboard/apps/:id', async (c) => {
   return html(appPage(timeline.app, timeline.snapshots, timeline.changes))
 })
 
+app.get('/dashboard/watches/:id/compare', async (c) => {
+  const cookie = sessionOf(c)
+  if (!cookie) return redirect(`/login?next=${encodeURIComponent(`/dashboard/watches/${c.req.param('id')}/compare`)}`)
+  const cloud = cloudOf(c)
+  const principal = await cloud.principalFromToken(cookie)
+  const watch = await cloud.getWatch(principal, c.req.param('id'))
+  const list = await cloud.listSnapshots(principal, watch.id)
+  const compared = list.snapshots.length ? await cloud.compareSnapshots(principal, watch.id, c.req.query('from'), c.req.query('to')) : null
+  return html(comparePage({ watch, list, compared, done: c.req.query('done') === 'baseline' }))
+})
+app.post('/dashboard/watches/baseline', async (c) => {
+  const form = await formOf(c.req.raw)
+  const result = await cloudOf(c).setBaseline(await browser(c), form.id ?? '', form.snapshot)
+  return redirect(`/dashboard/watches/${encodeURIComponent(form.id ?? '')}/compare?done=baseline&to=${encodeURIComponent(result.baselineSnapshotId)}`)
+})
+
 app.get('/s/:id', async (c) => {
   const share = await cloudOf(c).getShare(c.req.param('id'))
   return html(sharePage(share.title, share.calls))
@@ -422,6 +439,9 @@ app.get(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).getWatch(who(c),
 app.delete(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).removeWatch(who(c), c.req.param('id'))))
 app.post(`${ws}/watches/:id/resume`, async (c) => json(await cloudOf(c).resumeWatch(who(c), c.req.param('id'))))
 app.get(`${ws}/watches/:id/runs`, async (c) => json({ runs: await cloudOf(c).listRuns(who(c), c.req.param('id')) }))
+app.get(`${ws}/watches/:id/snapshots`, async (c) => json(await cloudOf(c).listSnapshots(who(c), c.req.param('id'))))
+app.get(`${ws}/watches/:id/compare`, async (c) => json(await cloudOf(c).compareSnapshots(who(c), c.req.param('id'), c.req.query('from'), c.req.query('to'))))
+app.post(`${ws}/watches/:id/baseline`, async (c) => json(await cloudOf(c).setBaseline(who(c), c.req.param('id'), (await body(c, bodies.baseline)).snapshotId)))
 app.get(`${ws}/changes`, async (c) => json({ changes: await cloudOf(c).listChanges(who(c), Number(c.req.query('since') ?? 0)) }))
 app.get(`${ws}/channels`, async (c) => json({ channels: await cloudOf(c).listChannels(who(c)) }))
 app.delete(`${ws}/channels/:id`, async (c) => json(await cloudOf(c).removeChannel(who(c), c.req.param('id'))))

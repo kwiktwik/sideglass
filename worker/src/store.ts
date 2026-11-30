@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, gt, gte, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1'
 import type { SQLiteTable } from 'drizzle-orm/sqlite-core'
 import type {
@@ -24,6 +24,7 @@ import type {
   User,
   Watch,
   WatchRun,
+  WatchSnapshot,
   Workspace,
 } from './model'
 import type { PlanRecord } from './plans'
@@ -139,6 +140,8 @@ export interface Store {
     /** Scheduled: unpaused watches whose next run is due, oldest first. */
     due(now: number, limit: number): Promise<Watch[]>
     put(watch: Watch): Promise<void>
+    /** Moves the baseline without rewriting the rest of the row. */
+    setBaseline(workspaceId: string, id: string, snapshotId: string): Promise<void>
     remove(workspaceId: string, id: string): Promise<boolean>
   }
   runs: {
@@ -148,6 +151,19 @@ export interface Store {
     add(run: WatchRun): Promise<void>
     /** Deletes runs older than `before`. */
     prune(workspaceId: string, before: number): Promise<void>
+  }
+  watchSnapshots: {
+    /** Oldest first. */
+    list(workspaceId: string, watchId: string): Promise<WatchSnapshot[]>
+    get(workspaceId: string, watchId: string, id: string): Promise<WatchSnapshot | null>
+    latest(workspaceId: string, watchId: string): Promise<WatchSnapshot | null>
+    add(snapshot: WatchSnapshot): Promise<void>
+    /** Deletes the named snapshots of one watch. */
+    remove(workspaceId: string, watchId: string, ids: string[]): Promise<void>
+    /** Scheduled prune: snapshots taken before `before`, with their r2 keys, for the service to filter. */
+    olderThan(workspaceId: string, before: number): Promise<WatchSnapshot[]>
+    /** How many snapshots of the watch still point at this object, so a shared key is deleted once. */
+    countKey(workspaceId: string, watchId: string, r2Key: string): Promise<number>
   }
   hosts: {
     backoff(host: string): Promise<HostBackoff | null>
@@ -451,6 +467,9 @@ export function d1Store(binding: D1Database): Store {
       get: async (workspaceId, id) => first(await db.select().from(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))),
       due: (now, limit) => db.select().from(t.watches).where(and(eq(t.watches.paused, false), lte(t.watches.nextRunAt, now))).orderBy(asc(sql`rowid`)).limit(limit),
       put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId)),
+      setBaseline: async (workspaceId, id, snapshotId) => {
+        await db.update(t.watches).set({ baselineSnapshotId: snapshotId }).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))
+      },
       remove: async (workspaceId, id) => {
         const gone = await db.delete(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id))).returning({ id: t.watches.id })
         return gone.length > 0
@@ -477,6 +496,29 @@ export function d1Store(binding: D1Database): Store {
       },
       prune: async (workspaceId, before) => {
         await db.delete(t.watchRuns).where(and(eq(t.watchRuns.workspaceId, workspaceId), lt(t.watchRuns.at, before)))
+      },
+    },
+
+    watchSnapshots: {
+      list: (workspaceId, watchId) =>
+        db.select().from(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), eq(t.watchSnapshots.watchId, watchId))).orderBy(asc(t.watchSnapshots.at), asc(sql`rowid`)),
+      get: async (workspaceId, watchId, id) =>
+        first(await db.select().from(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), eq(t.watchSnapshots.watchId, watchId), eq(t.watchSnapshots.id, id)))),
+      latest: async (workspaceId, watchId) =>
+        first(await db.select().from(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), eq(t.watchSnapshots.watchId, watchId))).orderBy(desc(t.watchSnapshots.at), desc(sql`rowid`)).limit(1)),
+      add: async (snapshot) => {
+        await db.insert(t.watchSnapshots).values(rowFor(t.watchSnapshots, snapshot))
+      },
+      remove: async (workspaceId, watchId, ids) => {
+        // Chunked: D1 allows 100 bound parameters a statement.
+        for (let i = 0; i < ids.length; i += 50) {
+          await db.delete(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), eq(t.watchSnapshots.watchId, watchId), inArray(t.watchSnapshots.id, ids.slice(i, i + 50))))
+        }
+      },
+      olderThan: (workspaceId, before) => db.select().from(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), lt(t.watchSnapshots.at, before))).orderBy(asc(sql`rowid`)),
+      countKey: async (workspaceId, watchId, r2Key) => {
+        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), eq(t.watchSnapshots.watchId, watchId), eq(t.watchSnapshots.r2Key, r2Key)))
+        return Number(row?.n ?? 0)
       },
     },
 
@@ -596,6 +638,7 @@ export function d1Store(binding: D1Database): Store {
         db.delete(t.analyses).where(eq(t.analyses.workspaceId, workspaceId)),
         db.delete(t.watches).where(eq(t.watches.workspaceId, workspaceId)),
         db.delete(t.watchRuns).where(eq(t.watchRuns.workspaceId, workspaceId)),
+        db.delete(t.watchSnapshots).where(eq(t.watchSnapshots.workspaceId, workspaceId)),
         db.delete(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)),
         db.delete(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)),
         db.delete(t.alertSends).where(eq(t.alertSends.workspaceId, workspaceId)),

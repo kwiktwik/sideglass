@@ -289,6 +289,7 @@ function watchCard(watch: WatchCard): string {
     <p class="muted">Every ${escapeHtml(everyLabel(watch.everySeconds))} · ${last}</p>
     ${watch.paused ? `<p class="error">Paused. ${escapeHtml(watch.pauseDetail ?? '')}</p>` : ''}
     <ul>${changes || '<li class="muted">No changes yet.</li>'}</ul>
+    <p><a href="/dashboard/watches/${escapeHtml(watch.id)}/compare">Compare responses</a></p>
   </div>`
 }
 
@@ -374,5 +375,43 @@ export function adminWorkspacePage(found: AdminWorkspace, signedIn: { token: str
     <h2>Admin actions</h2>
     ${actions ? `<ul>${actions}</ul>` : '<p class="muted">None yet.</p>'}
     <form method="post" action="/admin/lookup">${adminHidden(signedIn)}<label>Look up another <input name="q" required></label><button>Look up</button></form>`,
+  )
+}
+
+
+interface SnapshotView {
+  id: string
+  at: number
+  sha256: string
+  bytes: number
+  status: number | null
+}
+
+/** The Compare tab: two stored responses side by side, with pickers, the field diff, and Set as baseline. */
+export function comparePage(input: {
+  watch: { id: string; name: string; method: string; url: string }
+  list: { baselineSnapshotId: string | null; latestSnapshotId: string | null; snapshots: SnapshotView[] }
+  compared: { from: SnapshotView & { body: string }; to: SnapshotView & { body: string }; diff: { kind: 'json'; changes: JsonChange[] } | { kind: 'text'; lines: string[] } | null } | null
+  done?: boolean
+}): string {
+  const { watch, list, compared } = input
+  const label = (snapshot: SnapshotView) =>
+    `${new Date(snapshot.at).toISOString()} · ${snapshot.bytes} bytes${snapshot.id === list.baselineSnapshotId ? ' · baseline' : ''}${snapshot.id === list.latestSnapshotId ? ' · latest' : ''}`
+  const picker = (name: string, selected: string) =>
+    `<select name="${name}">${list.snapshots.map((snapshot) => `<option value="${escapeHtml(snapshot.id)}"${snapshot.id === selected ? ' selected' : ''}>${escapeHtml(label(snapshot))}</option>`).join('')}</select>`
+  const head = `<h1>${escapeHtml(watch.name)}</h1><p><code>${escapeHtml(watch.method)} ${escapeHtml(watch.url)}</code></p><p><a href="/dashboard/watches">Back to watches</a></p>`
+  if (!compared) return page('Compare', `${head}<p class="muted">No responses stored yet. The first check saves the baseline.</p>`)
+  const side = (title: string, snapshot: SnapshotView & { body: string }) => `<div class="card"><h3>${title}</h3>
+    <p class="muted">${escapeHtml(label(snapshot))}${snapshot.status ? ` · HTTP ${snapshot.status}` : ''}</p>
+    <pre>${escapeHtml(snapshot.body)}</pre>
+    ${snapshot.id === list.baselineSnapshotId ? '<p class="muted">This is the baseline.</p>' : `<form method="post" action="/dashboard/watches/baseline"><input type="hidden" name="id" value="${escapeHtml(watch.id)}"><input type="hidden" name="snapshot" value="${escapeHtml(snapshot.id)}"><button>Set as baseline</button></form>`}</div>`
+  const diff = !compared.diff ? '<p class="muted">No differences, ignored keys aside.</p>' : changeBody({ json: compared.diff.kind === 'json' ? compared.diff.changes : null, lines: compared.diff.kind === 'text' ? compared.diff.lines : null })
+  return page(
+    'Compare',
+    `${head}
+    ${input.done ? '<p class="card">Baseline moved.</p>' : ''}
+    <form method="get" class="row"><label>Compare ${picker('from', compared.from.id)}</label><label>with ${picker('to', compared.to.id)}</label><button>Compare</button></form>
+    <div class="row">${side('Before', compared.from)}${side('After', compared.to)}</div>
+    <h2>Changed fields</h2>${diff}`,
   )
 }

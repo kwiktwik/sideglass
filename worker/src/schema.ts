@@ -180,6 +180,7 @@ export const watches = sqliteTable('watches', {
   suggestIgnoreKeys: json<string[]>('suggest_ignore_keys'),
   suggestionSent: bool('suggestion_sent').notNull(),
   lastBodyCipher: text('last_body_cipher'),
+  baselineSnapshotId: text('baseline_snapshot_id'),
 }, (t) => [index('watches_workspace').on(t.workspaceId, t.createdAt), index('watches_due').on(t.paused, t.nextRunAt)])
 
 export const watchRuns = sqliteTable('watch_runs', {
@@ -191,7 +192,21 @@ export const watchRuns = sqliteTable('watch_runs', {
   bytes: integer('bytes').notNull(),
   error: text('error'),
   diff: json<RunDiff>('diff'),
+  snapshotId: text('snapshot_id'),
 }, (t) => [index('watch_runs_watch').on(t.workspaceId, t.watchId, t.at), index('watch_runs_at').on(t.workspaceId, t.at)])
+
+/** Distinct responses of a watch, oldest first by `at`. Not the app listing snapshots above. */
+export const watchSnapshots = sqliteTable('watch_snapshots', {
+  id: text('id').primaryKey(),
+  watchId: text('watch_id').notNull(),
+  workspaceId: text('workspace_id').notNull(),
+  at: integer('at').notNull(),
+  sha256: text('sha256').notNull(),
+  bytes: integer('bytes').notNull(),
+  status: integer('status'),
+  r2Key: text('r2_key'),
+  bodyCipher: text('body_cipher'),
+}, (t) => [index('watch_snapshots_watch').on(t.workspaceId, t.watchId, t.at)])
 
 export const hostHits = sqliteTable('host_hits', {
   id: integer('id').primaryKey({ autoIncrement: true }),

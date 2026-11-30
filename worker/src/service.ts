@@ -4,6 +4,7 @@ import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
+import { maskBody, maskChange, maskText, snapshotKey } from './snapshots'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
@@ -23,6 +24,7 @@ import type {
   TrackedApp,
   User,
   Watch,
+  WatchSnapshot,
   Workspace,
 } from './model'
 import type { AuthApi, AuthCredential } from './auth'
@@ -772,6 +774,7 @@ export class CloudService {
     await this.endSubscriptions(workspaces)
     for (const workspace of workspaces) {
       await this.deleteObjects(`exports/${workspace.id}/`)
+      await this.deleteObjects(`snapshots/${workspace.id}/`)
       await this.store.eraseWorkspace(workspace.id)
     }
     await this.store.sessions.removeForUser(user.id)
@@ -1160,6 +1163,7 @@ export class CloudService {
       suggestIgnoreKeys: null,
       suggestionSent: false,
       lastBodyCipher: null,
+      baselineSnapshotId: null,
     }
     await this.store.watches.put(watch)
     // Created under the limit, so it is wanted: a saved choice would otherwise plan-pause it on the next read.
@@ -1180,6 +1184,8 @@ export class CloudService {
   async removeWatch(principal: Principal, watchId: string): Promise<{ removed: true }> {
     await this.mustWatch(principal, watchId)
     await this.store.watches.remove(principal.workspace.id, watchId)
+    await this.deleteObjects(`snapshots/${principal.workspace.id}/${watchId}/`)
+    await this.store.watchSnapshots.remove(principal.workspace.id, watchId, (await this.store.watchSnapshots.list(principal.workspace.id, watchId)).map((snapshot) => snapshot.id))
     return { removed: true }
   }
 
@@ -1201,7 +1207,7 @@ export class CloudService {
     await this.mustWatch(principal, watchId)
     const view = await this.reconcile(principal.workspace)
     const cutoff = this.now() - (await this.limitsOf(view.plan)).historyDays * 86_400_000
-    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff }) => ({ id, at, status, bytes, error, diff }))
+    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff, snapshotId }) => ({ id, at, status, bytes, error, diff, snapshotId }))
   }
 
   async listChanges(principal: Principal, since: number) {
@@ -1259,12 +1265,15 @@ export class CloudService {
       await this.store.watches.put(watch)
       return false
     }
+    const baselineBefore = watch.baselineSnapshotId
     try {
       await this.runOne(workspace, watch, now)
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
     }
+    // A baseline the owner moved while the run was out wins over this copy of the row.
+    if (watch.baselineSnapshotId === baselineBefore) watch.baselineSnapshotId = (await this.store.watches.get(workspace.id, watch.id))?.baselineSnapshotId ?? watch.baselineSnapshotId
     await this.store.watches.put(watch)
     return true
   }
@@ -1726,6 +1735,7 @@ export class CloudService {
       suggestIgnoreKeys: watch.suggestIgnoreKeys,
       createdAt: watch.createdAt,
       nextRunAt: watch.nextRunAt,
+      baselineSnapshotId: watch.baselineSnapshotId,
     }
   }
 
@@ -1796,18 +1806,25 @@ export class CloudService {
     }
     watch.authFails = 0
     const kept = text.length > MAX_BODY ? text.slice(0, MAX_BODY) : text
+    let latest = await this.store.watchSnapshots.latest(workspace.id, watch.id)
+    // A watch from before snapshots: its last body becomes the baseline, so nothing is lost.
+    if (!latest && watch.lastBodyCipher) {
+      latest = await this.saveSnapshot(workspace, watch, await decryptText(this.masterKey, workspace.wrappedKey, watch.lastBodyCipher), null, now)
+      watch.lastBodyCipher = null
+    }
     // The first response is the baseline. A diff starts on the next run.
-    if (!watch.lastBodyCipher) {
-      watch.lastBodyCipher = await encryptText(this.masterKey, workspace.wrappedKey, kept)
-      await this.finishRun(watch, now, response.status, bytes, null, null)
+    if (!latest) {
+      const first = await this.saveSnapshot(workspace, watch, kept, response.status, now)
+      await this.finishRun(watch, now, response.status, bytes, null, null, first.id)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
-    const previous = await decryptText(this.masterKey, workspace.wrappedKey, watch.lastBodyCipher)
+    const previous = await this.snapshotBody(workspace, latest)
     const diff = diffBody(previous, kept, watch.ignoreKeys)
     await this.noteDiff(workspace, watch, diff, now)
-    watch.lastBodyCipher = await encryptText(this.masterKey, workspace.wrappedKey, kept)
-    await this.finishRun(watch, now, response.status, bytes, null, diff)
+    // A new snapshot only when the response differs from the last one, ignore keys aside.
+    const current = diff ? await this.saveSnapshot(workspace, watch, kept, response.status, now) : latest
+    await this.finishRun(watch, now, response.status, bytes, null, diff, current.id)
     watch.nextRunAt = now + watch.everySeconds * 1000
   }
 
@@ -1840,8 +1857,76 @@ export class CloudService {
     await this.deliver(workspace, 'watch', watch.id, 'response', change.summary, watch.id)
   }
 
-  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff): Promise<void> {
-    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff })
+  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff, snapshotId: string | null = null): Promise<void> {
+    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff, snapshotId })
+  }
+
+  /** Stores a body encrypted (R2 when bound, else in the row) and records it. The first one becomes the baseline. */
+  private async saveSnapshot(workspace: Workspace, watch: Watch, body: string, status: number | null, at: number): Promise<WatchSnapshot> {
+    const sha = await sha256(body)
+    const cipher = await encryptText(this.masterKey, workspace.wrappedKey, body)
+    const r2Key = this.bucket ? snapshotKey(workspace.id, watch.id, sha) : null
+    if (this.bucket && r2Key) await this.bucket.put(r2Key, cipher, { httpMetadata: { contentType: 'text/plain' } })
+    const snapshot: WatchSnapshot = { id: randomId('snap'), watchId: watch.id, workspaceId: workspace.id, at, sha256: sha, bytes: body.length, status, r2Key, bodyCipher: r2Key ? null : cipher }
+    await this.store.watchSnapshots.add(snapshot)
+    if (!watch.baselineSnapshotId) watch.baselineSnapshotId = snapshot.id
+    return snapshot
+  }
+
+  private async snapshotBody(workspace: Workspace, snapshot: WatchSnapshot): Promise<string> {
+    let cipher = snapshot.bodyCipher
+    if (snapshot.r2Key) {
+      const object = this.bucket ? await this.bucket.get(snapshot.r2Key) : null
+      if (!object) throw new CloudError(410, 'snapshot', 'This snapshot is no longer stored.')
+      cipher = await new Response(object.body).text()
+    }
+    if (!cipher) throw new CloudError(410, 'snapshot', 'This snapshot is no longer stored.')
+    return decryptText(this.masterKey, workspace.wrappedKey, cipher)
+  }
+
+  async listSnapshots(principal: Principal, watchId: string) {
+    const watch = await this.mustWatch(principal, watchId)
+    const snapshots = await this.store.watchSnapshots.list(principal.workspace.id, watchId)
+    const latest = snapshots[snapshots.length - 1]
+    return {
+      baselineSnapshotId: watch.baselineSnapshotId,
+      latestSnapshotId: latest?.id ?? null,
+      snapshots: snapshots.map(({ id, at, sha256: sha, bytes, status }) => ({ id, at, sha256: sha, bytes, status })).reverse(),
+    }
+  }
+
+  /** Two snapshots of one watch: both bodies with credentials masked, and the diff. Defaults: baseline against latest. */
+  async compareSnapshots(principal: Principal, watchId: string, fromId?: string, toId?: string) {
+    const watch = await this.mustWatch(principal, watchId)
+    const workspace = principal.workspace
+    const latest = await this.store.watchSnapshots.latest(workspace.id, watchId)
+    const pick = async (id: string | undefined, fallback: string | null) => {
+      const wanted = id || fallback
+      if (!wanted) throw new CloudError(404, 'snapshot', 'This watch has no snapshots yet. The first check makes one.')
+      const found = await this.store.watchSnapshots.get(workspace.id, watchId, wanted)
+      if (!found) throw new CloudError(404, 'snapshot', 'No such snapshot on this watch. It may have aged out of the plan history.')
+      return found
+    }
+    const from = await pick(fromId, watch.baselineSnapshotId)
+    const to = await pick(toId, latest?.id ?? null)
+    const [before, after] = [await this.snapshotBody(workspace, from), await this.snapshotBody(workspace, to)]
+    const diff = diffBody(before, after, watch.ignoreKeys)
+    const view = (snapshot: WatchSnapshot, body: string) => ({ id: snapshot.id, at: snapshot.at, sha256: snapshot.sha256, bytes: snapshot.bytes, status: snapshot.status, body: maskBody(body) })
+    return {
+      baselineSnapshotId: watch.baselineSnapshotId,
+      from: view(from, before),
+      to: view(to, after),
+      diff: !diff ? null : diff.kind === 'json' ? { kind: 'json' as const, changes: diff.changes.map(maskChange) } : { kind: 'text' as const, lines: diff.lines.map(maskText) },
+    }
+  }
+
+  async setBaseline(principal: Principal, watchId: string, snapshotId: unknown) {
+    const watch = await this.mustWatch(principal, watchId)
+    const snapshot = typeof snapshotId === 'string' ? await this.store.watchSnapshots.get(principal.workspace.id, watchId, snapshotId) : null
+    if (!snapshot) throw new CloudError(404, 'snapshot', 'No such snapshot on this watch.')
+    // A targeted write: the watch row is also written by its runs, and a whole-row put could undo this.
+    await this.store.watches.setBaseline(principal.workspace.id, watchId, snapshot.id)
+    return { baselineSnapshotId: snapshot.id, name: watch.name }
   }
 
   private async addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown): Promise<ChangeEvent> {
@@ -1965,7 +2050,27 @@ export class CloudService {
   private async pruneRuns(now: number): Promise<void> {
     for (const workspace of await this.store.workspaces.all()) {
       const view = foldBilling(await this.store.notices.list(workspace.id), now)
-      await this.store.runs.prune(workspace.id, now - (await this.limitsOf(view.plan)).historyDays * 86_400_000)
+      const cutoff = now - (await this.limitsOf(view.plan)).historyDays * 86_400_000
+      await this.store.runs.prune(workspace.id, cutoff)
+      await this.pruneSnapshots(workspace.id, cutoff)
+    }
+  }
+
+  /** Snapshots past the plan's history go, except each watch's baseline and latest. Their R2 objects go with them. */
+  private async pruneSnapshots(workspaceId: string, cutoff: number): Promise<void> {
+    const old = await this.store.watchSnapshots.olderThan(workspaceId, cutoff)
+    const byWatch = new Map<string, WatchSnapshot[]>()
+    for (const snapshot of old) byWatch.set(snapshot.watchId, [...(byWatch.get(snapshot.watchId) ?? []), snapshot])
+    for (const [watchId, snapshots] of byWatch) {
+      const watch = await this.store.watches.get(workspaceId, watchId)
+      const latest = await this.store.watchSnapshots.latest(workspaceId, watchId)
+      const doomed = snapshots.filter((snapshot) => snapshot.id !== watch?.baselineSnapshotId && snapshot.id !== latest?.id)
+      if (!doomed.length) continue
+      await this.store.watchSnapshots.remove(workspaceId, watchId, doomed.map((snapshot) => snapshot.id))
+      for (const key of new Set(doomed.map((snapshot) => snapshot.r2Key).filter((key): key is string => !!key))) {
+        // The same body can come back (A, B, A): the object stays while a kept snapshot points at it.
+        if (this.bucket && !(await this.store.watchSnapshots.countKey(workspaceId, watchId, key))) await this.bucket.delete(key)
+      }
     }
   }
 }
