@@ -79,11 +79,12 @@ export function isPlan(value: unknown): value is PlanId {
   return value === 'free' || value === 'pro' || value === 'team'
 }
 
-/** "60 minutes", "1 hour", "10 seconds". */
-export function callsFrom(exit: string): string {
-  return exit === 'cloud' ? 'Sideglass Cloud (Cloudflare)' : 'Same exit as the phone'
+/** Where a watch runs from. Stays Cloud until a run actually leaves through a relay (runWatch ignores `exit` today). */
+export function callsFrom(_exit: string): string {
+  return 'Sideglass Cloud (Cloudflare)'
 }
 
+/** "60 minutes", "1 hour", "10 seconds". */
 export function everyLabel(seconds: number): string {
   if (seconds % 86_400 === 0) {
     const days = seconds / 86_400
