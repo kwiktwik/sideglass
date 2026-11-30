@@ -1,20 +1,29 @@
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
+import { DASHBOARD_CSP } from './csp'
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
 import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
-import { adminSignInPage, adminWorkspacePage, appPage, checkEmailPage, dashboardPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, watchesPage, welcomePage } from './pages'
+import { adminSignInPage, adminWorkspacePage, checkEmailPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, welcomePage } from './pages'
 import { safeNext, type CloudService, type Principal } from './service'
 
-/** HTTP API and the small dashboard. JSON under /v1. HTML everywhere else. */
+/**
+ * HTTP API, the server-rendered sign-in and policy pages, and the dashboard shell. JSON under /v1. The
+ * dashboard (worker/dashboard, React) is static assets; every /dashboard page answers with its index.html.
+ */
 
-type Env = { Bindings: { cloud: CloudService }; Variables: { principal: Principal | null } }
+/** The Workers static assets binding (`ASSETS`), or a stand-in in tests. */
+export interface Assets {
+  fetch(request: Request): Promise<Response>
+}
+
+type Env = { Bindings: { cloud: CloudService; assets?: Assets }; Variables: { principal: Principal | null } }
 type C = Context<Env>
 
 export const app = new Hono<Env>({ strict: false })
 
-export async function handle(request: Request, cloud: CloudService): Promise<Response> {
-  return app.fetch(request, { cloud })
+export async function handle(request: Request, cloud: CloudService, assets?: Assets): Promise<Response> {
+  return app.fetch(request, { cloud, assets })
 }
 
 app.onError((error, c) => {
@@ -185,13 +194,49 @@ app.post('/v1/cron/tick', async (c) => {
 app.get('/v1/exports/:workspace/:file', async (c) => cloudOf(c).readExport(`${c.req.param('workspace')}/${c.req.param('file')}`, c.req.query('expires') ?? '', c.req.query('sig') ?? ''))
 app.post('/v1/block-requests', async (c) => json(await cloudOf(c).requestBlock(await body(c, bodies.blockRequest))))
 
-app.get('/dashboard/watches', async (c) => {
-  // No cookie, or one that expired: send the browser to sign in rather than to an error page.
+// The checkout return lands here before the dashboard shell below would take the path.
+app.get('/dashboard/billing/return', async (c) => {
   const cookie = sessionOf(c)
-  const who = cookie ? await cloudOf(c).principalFromToken(cookie).catch(() => null) : null
-  if (!who) return redirect(`/login?next=${encodeURIComponent('/dashboard/watches')}`)
-  return html(await watchesBoard(cloudOf(c), who, { notice: NOTICES[c.req.query('done') ?? ''] }))
+  if (!cookie) return redirect('/login')
+  let confirmed = false
+  try {
+    confirmed = (await cloudOf(c).confirmCheckout(await browser(c), c.req.query('session_id') ?? '')).confirmed
+  } catch (error) {
+    // The webhook still applies the plan. The return page never strands the buyer on an error.
+    if (!isCloudError(error) || error.status === 404) throw error
+  }
+  // "Updated" only once the provider confirmed payment; otherwise say it is on its way.
+  return redirect(`/dashboard/account?billing=${confirmed ? 'return' : 'pending'}`)
 })
+
+// The old tracked-app page moved to the changes feed, filtered to that app. Only the app's own workspace is sent on.
+app.get('/dashboard/apps/:id', async (c) => {
+  const cloud = cloudOf(c)
+  const signedIn = await signedInBrowser(c)
+  if (signedIn instanceof Response) return signedIn
+  const { app: tracked } = await cloud.appTimeline(signedIn.principal, c.req.param('id'))
+  return redirect(`/dashboard/changes?subject=app&id=${encodeURIComponent(tracked.id)}`, signedIn.cookie ?? undefined)
+})
+
+// Every dashboard page is the same index.html; the React app reads the path. Signed out, the browser goes to sign in.
+const dashboardShell = async (c: C) => {
+  const signedIn = await signedInBrowser(c)
+  if (signedIn instanceof Response) return signedIn
+  const assets = c.env.assets
+  const shell = assets ? await assets.fetch(new Request(new URL('/dashboard/', c.req.url))) : null
+  if (!shell || !shell.ok) throw new CloudError(503, 'assets', 'The dashboard is not built on this server. Run pnpm --dir worker/dashboard build.')
+  const headers = new Headers({
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-cache',
+    'content-security-policy': DASHBOARD_CSP,
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'same-origin',
+  })
+  if (signedIn.cookie) headers.append('set-cookie', signedIn.cookie)
+  return new Response(shell.body, { status: 200, headers })
+}
+app.get('/dashboard', dashboardShell)
+app.get('/dashboard/*', dashboardShell)
 
 // --- admin: its own token, never a principal. Every action goes to the audit log (P2-12) ---
 
@@ -268,31 +313,6 @@ const who = (c: C): Principal => {
 /** Pages a browser posts with its session cookie. */
 const browser = (c: C) => cloudOf(c).principalFromToken(sessionOf(c) || '')
 
-app.get('/dashboard', async (c) => {
-  const cookie = sessionOf(c)
-  if (!cookie) return redirect('/login')
-  const cloud = cloudOf(c)
-  const me = await cloud.me(cookie)
-  const tokens = await cloud.listTokens(await cloud.principalFromToken(cookie))
-  return html(dashboardPage({
-    email: me.email,
-    plan: me.entitlements.plan,
-    planName: me.entitlements.planName,
-    status: me.entitlements.status,
-    periodEnd: me.entitlements.periodEnd,
-    graceUntil: me.entitlements.graceUntil,
-    billingConfigured: Boolean(cloud.billing),
-    billingReturn: c.req.query('billing') ?? '',
-    usage: { watches: me.entitlements.usage.watches, trackedApps: me.entitlements.usage.trackedApps },
-    limits: { watches: me.entitlements.limits.watches, trackedApps: me.entitlements.limits.trackedApps },
-    pausedWatches: me.entitlements.paused.watches,
-    pausedApps: me.entitlements.paused.apps,
-    tokens,
-    billingEnabled: me.entitlements.billingEnabled,
-    legalOutdated: me.legalOutdated,
-    deletionDueAt: me.deletionDueAt,
-  }))
-})
 // Hosted billing pages. Each button makes a fresh provider session (they expire), then redirects to it.
 app.post('/dashboard/billing/checkout', async (c) => {
   const form = await formOf(c.req.raw)
@@ -301,19 +321,6 @@ app.post('/dashboard/billing/checkout', async (c) => {
 app.post('/dashboard/billing', async (c) => {
   const form = await formOf(c.req.raw)
   return redirect((await cloudOf(c).portal(await browser(c), form.flow)).url)
-})
-app.get('/dashboard/billing/return', async (c) => {
-  const cookie = sessionOf(c)
-  if (!cookie) return redirect('/login')
-  let confirmed = false
-  try {
-    confirmed = (await cloudOf(c).confirmCheckout(await browser(c), c.req.query('session_id') ?? '')).confirmed
-  } catch (error) {
-    // The webhook still applies the plan. The return page never strands the buyer on an error.
-    if (!isCloudError(error) || error.status === 404) throw error
-  }
-  // "Updated" only once the provider confirmed payment; otherwise say it is on its way.
-  return redirect(`/dashboard?billing=${confirmed ? 'return' : 'pending'}`)
 })
 app.post('/dashboard/legal', async (c) => {
   const form = await formOf(c.req.raw)
@@ -328,9 +335,9 @@ app.post('/dashboard/channels', async (c) => {
     await cloudOf(c).addChannel(principal, { kind: form.kind, target: form.target })
   } catch (error) {
     if (!isCloudError(error)) throw error
-    return html(await watchesBoard(cloudOf(c), principal, { error: error.message }), error.status)
+    return html(alertsError(error.message), error.status)
   }
-  return redirect('/dashboard/watches?done=added')
+  return redirect('/dashboard/alerts?done=added')
 })
 app.post('/dashboard/channels/test', async (c) => {
   const form = await formOf(c.req.raw)
@@ -339,22 +346,14 @@ app.post('/dashboard/channels/test', async (c) => {
     await cloudOf(c).testChannel(principal, form.id ?? '')
   } catch (error) {
     if (!isCloudError(error)) throw error
-    return html(await watchesBoard(cloudOf(c), principal, { error: error.message }), error.status)
+    return html(alertsError(error.message), error.status)
   }
-  return redirect('/dashboard/watches?done=tested')
+  return redirect('/dashboard/alerts?done=tested')
 })
 app.post('/dashboard/channels/remove', async (c) => {
   const form = await formOf(c.req.raw)
   await cloudOf(c).removeChannel(await browser(c), form.id ?? '')
-  return redirect('/dashboard/watches')
-})
-
-app.get('/dashboard/apps/:id', async (c) => {
-  const cookie = sessionOf(c)
-  if (!cookie) return redirect('/login')
-  const cloud = cloudOf(c)
-  const timeline = await cloud.appTimeline(await cloud.principalFromToken(cookie), c.req.param('id'))
-  return html(appPage(timeline.app, timeline.snapshots, timeline.changes))
+  return redirect('/dashboard/alerts')
 })
 
 app.get('/s/:id', async (c) => {
@@ -365,7 +364,7 @@ app.get('/s/:id', async (c) => {
 app.post('/dashboard/tokens', async (c) => {
   const form = await formOf(c.req.raw)
   const created = await cloudOf(c).createToken(await browser(c), form.name ?? '')
-  return html(page('Token', `<h1>Copy this token</h1><p><code>${escape(created.token)}</code></p><p>It is shown once. Revoking it refuses the token on the next request.</p><p><a href="/dashboard">Back</a></p>`))
+  return html(page('Token', `<h1>Copy this token</h1><p><code>${escape(created.token)}</code></p><p>It is shown once. Revoking it refuses the token on the next request.</p><p><a href="/dashboard/account">Back</a></p>`))
 })
 app.post('/dashboard/tokens/revoke', async (c) => {
   const form = await formOf(c.req.raw)
@@ -390,7 +389,7 @@ app.post('/account/delete', async (c) => {
 })
 app.post('/account/delete/cancel', async (c) => {
   await cloudOf(c).cancelDeletion(await browser(c))
-  return redirect('/dashboard')
+  return redirect('/dashboard/account')
 })
 
 // --- workspace API ---
@@ -428,6 +427,10 @@ app.put(`${ws}/watches/:id/country`, async (c) => json(await cloudOf(c).setWatch
 app.post(`${ws}/watches/:id/compare`, async (c) => json(await cloudOf(c).compareWatch(who(c), c.req.param('id'), (await body(c, bodies.countries)).countries)))
 app.post(`${ws}/watches/:id/resume`, async (c) => json(await cloudOf(c).resumeWatch(who(c), c.req.param('id'))))
 app.get(`${ws}/watches/:id/runs`, async (c) => json({ runs: await cloudOf(c).listRuns(who(c), c.req.param('id')) }))
+app.get(`${ws}/overview`, async (c) => json(await cloudOf(c).overview(who(c))))
+app.get(`${ws}/board`, async (c) => json({ watches: await cloudOf(c).watchSummaries(who(c)) }))
+app.get(`${ws}/feed`, async (c) => json(await cloudOf(c).feed(who(c), { subject: c.req.query('subject'), id: c.req.query('id'), before: c.req.query('before'), limit: Number(c.req.query('limit') ?? 50) })))
+app.get(`${ws}/alerts`, async (c) => json(await cloudOf(c).alertsView(who(c))))
 app.get(`${ws}/changes`, async (c) => json({ changes: await cloudOf(c).listChanges(who(c), Number(c.req.query('since') ?? 0)) }))
 app.get(`${ws}/channels`, async (c) => json({ channels: await cloudOf(c).listChannels(who(c)) }))
 app.delete(`${ws}/channels/:id`, async (c) => json(await cloudOf(c).removeChannel(who(c), c.req.param('id'))))
@@ -437,11 +440,28 @@ app.get(`${ws}/rules`, async (c) => json({ rules: await cloudOf(c).listRules(who
 app.put(`${ws}/rules`, async (c) => json(await cloudOf(c).putRule(who(c), await body(c, bodies.object))))
 app.post(`${ws}/shares`, async (c) => json(await cloudOf(c).createShare(who(c), await body(c, bodies.share)), 201))
 
-/** Fixed messages, so a crafted link cannot put its own text on the page. */
-const NOTICES: Record<string, string> = { added: 'Channel added. Send a test to check it.', tested: 'Test sent.' }
+/** A channel form that failed, for a browser without the dashboard script. */
+function alertsError(message: string): string {
+  return page('Alerts', `<h1>That did not work</h1><p class="error">${escape(message)}</p><p><a href="/dashboard/alerts">Back to alerts</a></p>`)
+}
 
-async function watchesBoard(cloud: CloudService, principal: Principal, extra: { notice?: string; error?: string }): Promise<string> {
-  return watchesPage({ watches: await cloud.watchBoard(principal), channels: await cloud.listChannels(principal), emailAvailable: Boolean(cloud.mailer), ...extra })
+/**
+ * The signed-in browser, or the redirect it needs: to sign in with no or an expired session, to /welcome
+ * with a session but no account yet.
+ */
+async function signedInBrowser(c: C): Promise<{ principal: Principal; cookie: string | null } | Response> {
+  const cookie = sessionOf(c)
+  const back = safeNext(c.req.path + (new URL(c.req.url).search || ''))
+  if (!cookie) return redirect(`/login?next=${encodeURIComponent(back)}`)
+  try {
+    // thecurio-auth's session, slid when it is close to expiry, as the /v1 calls do.
+    const session = await cloudOf(c).browserSession(cookie)
+    return { principal: session.principal, cookie: session.refreshed ? sessionCookie(session.refreshed.token, session.refreshed.expiresAt, isHttps(c)) : null }
+  } catch (error) {
+    if (isCloudError(error) && error.code === 'signup') return redirect(`/welcome?next=${encodeURIComponent(back)}`)
+    if (isCloudError(error) && error.status === 401) return redirect(`/login?next=${encodeURIComponent(back)}`)
+    throw error
+  }
 }
 
 function wantsHtml(request: Request, url: URL): boolean {
@@ -454,7 +474,7 @@ function json(value: unknown, status = 200): Response {
 }
 
 function html(value: string, status = 200, extra?: string): Response {
-  const headers = new Headers({ 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; img-src https:" })
+  const headers = new Headers({ 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src https:" })
   if (extra) headers.append('set-cookie', extra)
   return new Response(value, { status, headers })
 }

@@ -14,6 +14,7 @@ import type {
   AdminActionKind,
   AlertChannel,
   AlertRule,
+  AlertSend,
   Analysis,
   BillingNotice,
   ChangeEvent,
@@ -1389,6 +1390,121 @@ export class CloudService {
     return board
   }
 
+  /** The dashboard's watches list: each watch with its last run and its changes inside the plan's history. */
+  async watchSummaries(principal: Principal) {
+    const watches = await this.listWatches(principal)
+    const changes = await this.store.changes.list(principal.workspace.id, { subject: 'watch', from: await this.historyFrom(principal.workspace) })
+    const summaries = []
+    for (const watch of watches) {
+      const last = await this.store.runs.latest(principal.workspace.id, watch.id)
+      const own = changes.filter((change) => change.subjectId === watch.id)
+      summaries.push({
+        ...watch,
+        lastRun: last ? { at: last.at, status: last.status, error: last.error } : null,
+        changes: own.length,
+        lastChangeAt: own.length ? Math.max(...own.map((change) => change.at)) : null,
+      })
+    }
+    return summaries
+  }
+
+  /** The dashboard's overview: counts the workspace's own records, nothing estimated. */
+  async overview(principal: Principal) {
+    this.assertOwner(principal)
+    const workspace = principal.workspace
+    const now = this.now()
+    const watches = await this.store.watches.list(workspace.id)
+    const apps = await this.store.apps.list(workspace.id)
+    const channels = await this.store.channels.list(workspace.id)
+    // Failing means an active watch whose last check failed. A paused one counts as paused only, as the dashboard lists it.
+    let failing = 0
+    for (const watch of watches) {
+      if (watch.paused || workspace.suspendedAt) continue
+      const last = await this.store.runs.latest(workspace.id, watch.id)
+      if (last && (last.error || (last.status !== null && last.status >= 400))) failing++
+    }
+    const week = await this.store.changes.list(workspace.id, { from: now - 7 * DAY_MS })
+    const sends = await this.store.alertSends.list(workspace.id, { from: now - DAY_MS, limit: 1000 })
+    const paused = watches.filter((watch) => watch.paused || workspace.suspendedAt).length
+    return {
+      watches: { total: watches.length, active: watches.length - paused, paused, failing },
+      apps: { total: apps.length, paused: apps.filter((app) => app.paused).length },
+      changes: { day: week.filter((change) => change.at >= now - DAY_MS).length, week: week.length },
+      alerts: { channels: channels.length, failing: channels.filter((channel) => channel.lastError).length, sentDay: sends.filter((send) => !isTestSend(send)).length },
+      lastChangeAt: week.length ? Math.max(...week.map((change) => change.at)) : null,
+      asOf: now,
+    }
+  }
+
+  /**
+   * Changes across watches and apps, newest first, inside the plan's history. `before` is the `next`
+   * cursor of the page before (`<at>_<id>`), so changes made in the same millisecond are not skipped.
+   */
+  async feed(principal: Principal, input: { subject?: string; id?: string; before?: string; limit?: number }) {
+    this.assertOwner(principal)
+    const workspaceId = principal.workspace.id
+    const subject = input.subject === 'watch' || input.subject === 'app' ? input.subject : undefined
+    const limit = Number.isInteger(input.limit) && input.limit! > 0 ? Math.min(input.limit!, 100) : 50
+    const cursor = /^(\d+)_(.+)$/.exec(input.before ?? '')
+    const all = (await this.store.changes.list(workspaceId, {
+      subject,
+      subjectId: subject && input.id ? input.id : undefined,
+      from: await this.historyFrom(principal.workspace),
+      to: cursor ? Number(cursor[1]) : undefined,
+    }))
+      .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .filter((change) => !cursor || change.at < Number(cursor[1]) || change.id < cursor[2])
+    const page = all.slice(0, limit)
+    const names = new Map<string, { name: string; where: string }>()
+    // `where` is the line under the name: the watch's request without its scheme, or the listing an app change came from.
+    for (const watch of await this.store.watches.list(workspaceId)) names.set(`watch:${watch.id}`, { name: watch.name, where: `${watch.method} ${watch.url.replace(/^https?:\/\//, '')}` })
+    for (const app of await this.store.apps.list(workspaceId)) names.set(`app:${app.id}`, { name: app.packageName, where: 'Play Store listing' })
+    const last = page.at(-1)
+    return {
+      changes: page.map((change) => ({
+        id: change.id,
+        subject: change.subject,
+        subjectId: change.subjectId,
+        name: names.get(`${change.subject}:${change.subjectId}`)?.name ?? null,
+        where: names.get(`${change.subject}:${change.subjectId}`)?.where ?? null,
+        at: change.at,
+        type: change.type,
+        summary: change.summary,
+        // A watch change keeps its JSON diff in `before` and its text diff in `after`; an app change, the two listing values.
+        ...(change.subject === 'watch'
+          ? { json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null, lines: Array.isArray(change.after) ? (change.after as string[]) : null }
+          : { before: change.before, after: change.after }),
+      })),
+      next: last && all.length > limit ? `${last.at}_${last.id}` : null,
+    }
+  }
+
+  /** The alerts screen: each channel with its last send and last test, and the week's sends. Webhook URLs are masked. */
+  async alertsView(principal: Principal) {
+    this.assertOwner(principal)
+    const workspaceId = principal.workspace.id
+    const now = this.now()
+    const channels = await this.store.channels.list(workspaceId)
+    const sends = await this.store.alertSends.list(workspaceId, { from: now - 7 * DAY_MS, limit: 500 })
+    return {
+      channels: channels.map((channel) => {
+        const own = sends.filter((send) => send.channelId === channel.id)
+        return {
+          id: channel.id,
+          kind: channel.kind,
+          target: maskedTarget(channel),
+          createdAt: channel.createdAt,
+          lastError: channel.lastError ?? null,
+          lastErrorAt: channel.lastErrorAt ?? null,
+          lastSentAt: own.find((send) => !isTestSend(send))?.at ?? null,
+          lastTestAt: own.find(isTestSend)?.at ?? null,
+          sentLastHour: own.filter((send) => send.at > now - 3600_000).length,
+        }
+      }),
+      sends: sends.slice(0, 50).map((send) => ({ id: send.id, at: send.at, channelId: send.channelId, test: isTestSend(send), text: send.text })),
+    }
+  }
+
   async testChannel(principal: Principal, channelId: string): Promise<{ sent: true }> {
     const channel = await this.store.channels.get(principal.workspace.id, channelId)
     if (!channel) throw new CloudError(404, 'channel', 'No such alert channel.')
@@ -1398,7 +1514,15 @@ export class CloudService {
     const recent = await this.store.alertSends.countForChannel(principal.workspace.id, channel.id, this.now() - 3600_000)
     if (recent >= max) throw new CloudError(429, 'limit', `This channel already sent ${recent} alerts in the last hour. Try the test again later.`)
     const text = 'Sideglass Cloud test. If you can read this, the channel works.'
-    await this.sendChannel(channel, text)
+    try {
+      await this.sendChannel(channel, text)
+    } catch (error) {
+      // A failed test shows on the alerts screen like any failed send.
+      channel.lastError = (error as Error).message
+      channel.lastErrorAt = this.now()
+      await this.store.channels.put(channel)
+      throw error
+    }
     await this.store.alertSends.add({ id: randomId('al'), workspaceId: principal.workspace.id, channelId: channel.id, watchId: null, subjectId: `test:${channel.id}`, at: this.now(), text })
     return { sent: true }
   }
@@ -1736,6 +1860,12 @@ export class CloudService {
   private pauseText(watch: Watch, workspace: Workspace): string {
     if (workspace.suspendedAt) return `Suspended${workspace.suspendReason ? `: ${workspace.suspendReason}` : ''}. Watches resume when the suspension is lifted.`
     return watch.pauseDetail ?? watch.pauseReason ?? 'Paused'
+  }
+
+  /** The oldest time the workspace's plan keeps history for. */
+  private async historyFrom(workspace: Workspace): Promise<number> {
+    const view = await this.reconcile(workspace)
+    return this.now() - (await this.limitsOf(view.plan)).historyDays * DAY_MS
   }
 
   /** The ISO code for a watch's country, or null for none. A country with no relay is refused. */
@@ -2184,6 +2314,23 @@ function latest<T>(rows: T[], time: (row: T) => number): T | undefined {
     }
   }
   return best
+}
+
+const DAY_MS = 86_400_000
+
+function isTestSend(send: AlertSend): boolean {
+  return send.subjectId === `test:${send.channelId}`
+}
+
+/** A webhook URL is a credential. Show its host and the start of the path only. */
+export function maskedTarget(channel: Pick<AlertChannel, 'kind' | 'target'>): string {
+  if (channel.kind === 'email') return channel.target
+  try {
+    const url = new URL(channel.target)
+    return `${url.host}${url.pathname.slice(0, 12)}…`
+  } catch {
+    return '…'
+  }
 }
 
 function newestFirst<T>(rows: T[], time: (row: T) => number): T[] {
