@@ -1,6 +1,7 @@
 import { handle } from './app'
 import { HmacBilling, type BillingProvider } from './billing'
 import { enforcePlanLimits } from './billing-flag'
+import { exitsFromEnv } from './exits'
 import { mailerFromEnv } from './mail'
 import { authClient, type AuthBinding } from './auth'
 import type { PlanId } from './plans'
@@ -23,6 +24,9 @@ export interface Env {
   SIDEGLASS_BILLING?: string
   SIDEGLASS_CLOUD_ADMIN_TOKEN?: string
   SIDEGLASS_CLOUD_CRON_SECRET?: string
+  /** JSON `{ "DE": "https://relay-de.example" }`: relays that let a watch call from another country. */
+  SIDEGLASS_GEO_EXITS?: string
+  SIDEGLASS_GEO_SECRET?: string
   RESEND_API_KEY?: string
   SIDEGLASS_CLOUD_MAIL_FROM?: string
   BILLING_WEBHOOK_SECRET?: string
@@ -58,6 +62,7 @@ export function cloudFromEnv(env: Env, origin: string, options: { alarms?: boole
     origin,
     enforcePlans: enforcePlanLimits({ SIDEGLASS_BILLING: env.SIDEGLASS_BILLING }),
     scheduler: options.alarms === false ? undefined : durableScheduler(env.WATCH_ALARM),
+    exits: exitsFromEnv(env),
     deletionQueue: env.DELETION_QUEUE,
     bucket: env.BUCKET,
     auth: env.AUTH ? authClient(env.AUTH) : undefined,

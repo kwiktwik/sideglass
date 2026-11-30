@@ -14,6 +14,7 @@ const CHANNELS: Record<string, string> = {
   setUpstream: 'upstream:set',
   upstreamState: 'upstream:state',
   checkUpstream: 'upstream:check',
+  upstreamCountries: 'upstream:countries',
   getExchange: 'exchange:get',
   clear: 'capture:clear',
   tap: 'screen:tap',

@@ -5,6 +5,7 @@ import type { CaFiles } from './certificate'
 import { presentBody } from './protobody'
 import { findRule, type ProxyRule } from './rules'
 import { needsBytes } from './sdk-events'
+import type { GeoExitUsed } from '../shared-geo'
 import { makeFrame, pushFrame, type WsFrame } from './ws-frames'
 
 /** One HTTP exchange as the UI shows it. Bodies are kept as text when they decode as UTF-8. */
@@ -31,6 +32,8 @@ export interface Exchange {
   app?: string
   /** Input this request followed, when it started within two seconds. */
   inputId?: string
+  /** The exit the call left from (country and IP) when traffic goes through one. Absent for direct. */
+  exit?: GeoExitUsed
   /** Raw body when it is protobuf or gRPC, so a loaded .proto can decode it. Not sent to the window. */
   requestBytes?: Buffer
   responseBytes?: Buffer
@@ -138,6 +141,8 @@ export class CaptureProxy extends EventEmitter {
   persist?: (exchange: Exchange) => void
   /** The proxy URL to forward the phone's traffic through, or undefined to go direct. */
   upstream: () => string | undefined = () => undefined
+  /** Which managed exit carries a call right now. Stamped on every exchange as it starts. */
+  exitUsed: () => GeoExitUsed | undefined = () => undefined
   private rules: ProxyRule[] = []
 
   get port(): number {
@@ -208,6 +213,7 @@ export class CaptureProxy extends EventEmitter {
         state: 'pending',
         app,
         inputId: this.inputFor?.(req.timingEvents.startTime),
+        exit: this.exitUsed(),
       }
       this.exchanges.set(e.id, e)
       this.trim()

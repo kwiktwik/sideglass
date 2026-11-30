@@ -149,6 +149,8 @@ export interface Watch {
   bodyCipher: string | null
   everySeconds: number
   ignoreKeys: string[]
+  /** Managed exit country (ISO code) the watch calls from, or null for the Worker's own network. */
+  country: string | null
   createdAt: number
   paused: boolean
   pauseReason: 'plan' | 'auth' | 'host' | 'user' | null
@@ -181,6 +183,8 @@ export interface WatchRun {
   bytes: number
   error: string | null
   diff: RunDiff
+  /** The exit the run left from: country, and the IP the relay saw. Null when it went out directly. */
+  exit: { country: string; ip: string | null } | null
 }
 
 export interface AlertChannel {
