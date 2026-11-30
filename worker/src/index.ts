@@ -1,4 +1,4 @@
-import { handle } from './app'
+import { handle, type Assets } from './app'
 import { HmacBilling, type BillingProvider } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { mailerFromEnv } from './mail'
@@ -31,6 +31,8 @@ export interface Env {
   STRIPE_PRICE_PRO?: string
   STRIPE_PRICE_TEAM?: string
   STRIPE_PORTAL_CONFIGURATION?: string
+  /** Static assets: the built dashboard (worker/dashboard/dist). Unset when it was not built. */
+  ASSETS?: Assets
   /** thecurio-auth, entrypoint `SideglassAuth` (app `sideglass`): the person, sign-in and browser sessions. */
   AUTH?: AuthBinding
 }
@@ -74,7 +76,7 @@ export default {
       url.protocol = 'https:'
       request = new Request(url, request)
     }
-    return handle(request, cloudFromEnv(env, origin))
+    return handle(request, cloudFromEnv(env, origin), env.ASSETS)
   },
 
   /** Cron Triggers: CRONS in tick.ts says which jobs each one runs. */

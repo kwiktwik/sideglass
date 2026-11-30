@@ -30,7 +30,7 @@ export async function stripeCheckout(
     mode: 'subscription',
     // Stripe fills in the session id, so the return page can apply the plan before the webhook lands.
     success_url: `${config.origin}/dashboard/billing/return?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${config.origin}/dashboard?billing=cancel`,
+    cancel_url: `${config.origin}/dashboard/account?billing=cancel`,
     client_reference_id: input.workspaceId,
     'metadata[workspace_id]': input.workspaceId,
     'metadata[plan]': input.plan,
@@ -57,7 +57,7 @@ export async function stripePortal(
   fetcher: typeof fetch = fetch,
 ): Promise<{ url: string }> {
   if (!config.secretKey) throw new CloudError(503, 'billing', 'Billing is not configured.')
-  const returnUrl = `${config.origin}/dashboard`
+  const returnUrl = `${config.origin}/dashboard/account`
   const body = new URLSearchParams({ customer: input.customerId, return_url: returnUrl })
   if (config.portalConfiguration) body.set('configuration', config.portalConfiguration)
   // Deep links: the portal opens straight on the job asked for, and comes back to the dashboard after it.

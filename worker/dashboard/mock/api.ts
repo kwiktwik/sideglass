@@ -1,0 +1,154 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Plugin } from 'vite'
+
+/**
+ * `vite --mode mock`: the /v1 API from fixtures, so every screen and state can be opened and screenshotted
+ * without an account. Never part of the build. Add `?mock=empty`, `?mock=error` or `?mock=loading` to a
+ * dashboard URL to switch every region into that state (kept in a cookie until `?mock=full`).
+ */
+
+type State = 'full' | 'empty' | 'error' | 'loading'
+
+const NOW = Date.now()
+const MIN = 60_000
+const HOUR = 60 * MIN
+const DAY = 24 * HOUR
+
+const watches = [
+  { id: 'w_prices', name: 'Prices', method: 'GET', url: 'https://api.example.com/v2/prices?region=in', host: 'api.example.com', everySeconds: 300, ignoreKeys: ['requestId'], headers: [{ name: 'authorization', value: 'Bearer eyJh…' }, { name: 'accept', value: 'application/json' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: ['serverTime'], createdAt: NOW - 20 * DAY, nextRunAt: NOW + 3 * MIN },
+  { id: 'w_feature', name: 'Feature flags', method: 'GET', url: 'https://config.example.com/flags/android', host: 'config.example.com', everySeconds: 3600, ignoreKeys: [], headers: [], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 12 * DAY, nextRunAt: NOW + 40 * MIN },
+  { id: 'w_login', name: 'Login config', method: 'POST', url: 'https://auth.example.com/v1/login/config', host: 'auth.example.com', everySeconds: 900, ignoreKeys: [], headers: [{ name: 'cookie', value: 'sid=8f…' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 6 * DAY, nextRunAt: NOW + 9 * MIN },
+  { id: 'w_offers', name: 'Offers banner', method: 'GET', url: 'https://cdn.example.com/offers/home.json', host: 'cdn.example.com', everySeconds: 86_400, ignoreKeys: [], headers: [], paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers. Capture the request again with a fresh token.', suggestIgnoreKeys: null, createdAt: NOW - 30 * DAY, nextRunAt: NOW },
+]
+
+const summaries = [
+  { ...watches[0], lastRun: { at: NOW - 2 * MIN, status: 200, error: null }, changes: 14, lastChangeAt: NOW - 38 * MIN },
+  { ...watches[1], lastRun: { at: NOW - 20 * MIN, status: 200, error: null }, changes: 3, lastChangeAt: NOW - 26 * HOUR },
+  { ...watches[2], lastRun: { at: NOW - 6 * MIN, status: 503, error: null }, changes: 0, lastChangeAt: null },
+  { ...watches[3], lastRun: { at: NOW - 2 * DAY, status: 401, error: null }, changes: 1, lastChangeAt: NOW - 9 * DAY },
+]
+
+const priceDiff = [
+  { path: 'plans[0].price', old: 199, new: 249 },
+  { path: 'plans[0].currency', old: 'INR', new: 'INR' },
+  { path: 'plans[1].trialDays', old: 7, new: 3 },
+  { path: 'banner.text', old: 'Try Pro free for 7 days', new: 'Pro is now ₹249 a month' },
+]
+
+const feed = [
+  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', at: NOW - 38 * MIN, type: 'body', summary: 'Prices: 4 fields changed', json: priceDiff, lines: null },
+  { id: 'c2', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', at: NOW - 5 * HOUR, type: 'version', summary: 'com.example.shop: version 4.12.0 → 4.13.1', before: '4.12.0', after: '4.13.1' },
+  { id: 'c3', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', at: NOW - 5 * HOUR, type: 'changelog', summary: 'com.example.shop: changelog edited', before: 'Bug fixes.', after: 'New checkout. Pay later with UPI.' },
+  { id: 'c4', subject: 'watch', subjectId: 'w_feature', name: 'Feature flags', at: NOW - 26 * HOUR, type: 'body', summary: 'Feature flags: 2 fields changed', json: [{ path: 'flags.newCheckout', old: false, new: true }, { path: 'flags.payLater.rollout', old: 10, new: 50 }], lines: null },
+  { id: 'c5', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', at: NOW - 3 * DAY, type: 'endpoints', summary: 'com.example.shop: endpoints changed', before: ['GET /v1/cart'], after: ['GET /v2/cart', 'POST /v2/paylater/eligibility'] },
+  { id: 'c6', subject: 'watch', subjectId: 'w_offers', name: 'Offers banner', at: NOW - 9 * DAY, type: 'body', summary: 'Offers banner: text changed', json: null, lines: ['- "title": "Diwali sale"', '+ "title": "Winter sale"'] },
+]
+
+const runs = [
+  { id: 'r1', at: NOW - 2 * MIN, status: 200, bytes: 4821, error: null, diff: null },
+  { id: 'r2', at: NOW - 7 * MIN, status: 200, bytes: 4821, error: null, diff: null },
+  { id: 'r3', at: NOW - 38 * MIN, status: 200, bytes: 4821, error: null, diff: { kind: 'json', changes: priceDiff } },
+  { id: 'r4', at: NOW - 43 * MIN, status: 502, bytes: 0, error: 'The server answered 502.', diff: null },
+  { id: 'r5', at: NOW - 48 * MIN, status: 200, bytes: 4790, error: null, diff: null },
+]
+
+const channels = [
+  { id: 'ch_mail', kind: 'email', target: 'alerts@example.com', createdAt: NOW - 10 * DAY, lastError: null, lastErrorAt: null, lastSentAt: NOW - 38 * MIN, lastTestAt: NOW - 10 * DAY, sentLastHour: 1 },
+  { id: 'ch_slack', kind: 'slack', target: 'hooks.slack.com/services/…', createdAt: NOW - 4 * DAY, lastError: 'The channel answered 404.', lastErrorAt: NOW - 38 * MIN, lastSentAt: NOW - 26 * HOUR, lastTestAt: null, sentLastHour: 0 },
+]
+
+const sends = [
+  { id: 's1', at: NOW - 38 * MIN, channelId: 'ch_mail', test: false, text: 'Prices: 4 fields changed\nhttps://sideglass.kwiktwik.com/dashboard/watches/w_prices' },
+  { id: 's2', at: NOW - 26 * HOUR, channelId: 'ch_mail', test: false, text: 'Feature flags: 2 fields changed' },
+  { id: 's3', at: NOW - 26 * HOUR, channelId: 'ch_slack', test: false, text: 'Feature flags: 2 fields changed' },
+]
+
+const entitlements = {
+  plan: 'pro', planName: 'Pro', billingEnabled: true, status: 'active', periodEnd: NOW + 18 * DAY, graceUntil: null, suspended: false,
+  limits: { watches: 25, trackedApps: 10, historyDays: 30, alertsPerHour: 20, minIntervalSeconds: 60 },
+  usage: { watches: 4, activeWatches: 3, trackedApps: 1, activeApps: 1 },
+  paused: { watches: [{ id: 'w_offers', name: 'Offers banner', reason: 'Paused after three 401 answers.' }], apps: [] },
+}
+
+const me = { email: 'dev@example.com', name: null, workspaceId: 'ws_demo', legalOutdated: [], deletionDueAt: null, entitlements }
+
+const tokens = [{ id: 'tok_ci', name: 'CI', prefix: 'sg_live_3f9a', createdAt: NOW - 8 * DAY, revokedAt: null, lastUsedAt: NOW - 3 * HOUR }]
+
+const app = {
+  app: { id: 'app_demo', packageName: 'com.example.shop', playUrl: 'https://play.google.com/store/apps/details?id=com.example.shop', paused: false, pauseReason: null, lastFetchedAt: NOW - HOUR, lastError: null },
+  snapshots: [
+    { id: 'sn2', fetchedAt: NOW - 5 * HOUR, listing: { version: '4.13.1', rating: 4.3, price: null } },
+    { id: 'sn1', fetchedAt: NOW - 12 * DAY, listing: { version: '4.12.0', rating: 4.3, price: null } },
+  ],
+}
+
+function empty(path: string): unknown {
+  if (path.endsWith('/overview')) return { watches: { total: 0, active: 0, paused: 0, failing: 0 }, apps: { total: 0, paused: 0 }, changes: { day: 0, week: 0 }, alerts: { channels: 0, failing: 0, sentDay: 0 }, lastChangeAt: null, asOf: NOW }
+  if (path.endsWith('/board')) return { watches: [] }
+  if (path.includes('/feed')) return { changes: [], next: null }
+  if (path.endsWith('/alerts')) return { channels: [], sends: [] }
+  if (path.endsWith('/tokens')) return { tokens: [] }
+  if (path.endsWith('/runs')) return { runs: [] }
+  return full(path)
+}
+
+function full(path: string): unknown {
+  if (path === '/v1/me') return me
+  if (path.endsWith('/overview')) return { watches: { total: 4, active: 3, paused: 1, failing: 1 }, apps: { total: 1, paused: 0 }, changes: { day: 3, week: 5 }, alerts: { channels: 2, failing: 1, sentDay: 1 }, lastChangeAt: NOW - 38 * MIN, asOf: NOW }
+  if (path.endsWith('/board')) return { watches: summaries }
+  if (path.includes('/feed')) {
+    const query = new URLSearchParams(path.split('?')[1] ?? '')
+    const subject = query.get('subject')
+    const id = query.get('id')
+    const limit = Number(query.get('limit') ?? 50)
+    const shown = feed.filter((change) => (!subject || change.subject === subject) && (!id || change.subjectId === id))
+    return { changes: shown.slice(0, limit), next: null }
+  }
+  if (path.endsWith('/alerts')) return { channels, sends }
+  if (path.endsWith('/tokens')) return { tokens }
+  if (/\/watches\/[^/]+\/runs$/.test(path)) return { runs }
+  const watch = /\/watches\/([^/?]+)$/.exec(path)
+  if (watch) return watches.find((item) => item.id === watch[1]) ?? null
+  if (/\/apps\/[^/?]+$/.test(path)) return app
+  return null
+}
+
+function stateOf(request: IncomingMessage): State {
+  const cookie = /(?:^|;\s*)sg_mock=(\w+)/.exec(request.headers.cookie ?? '')?.[1]
+  return cookie === 'empty' || cookie === 'error' || cookie === 'loading' ? cookie : 'full'
+}
+
+function send(response: ServerResponse, status: number, body: unknown): void {
+  response.statusCode = status
+  response.setHeader('content-type', 'application/json')
+  response.end(JSON.stringify(body))
+}
+
+export function mockApi(): Plugin {
+  const handler = (request: IncomingMessage, response: ServerResponse, next: () => void) => {
+    const url = request.url ?? ''
+    // ?mock=<state> on a dashboard page sets the state for its API calls.
+    const asked = /[?&]mock=(full|empty|error|loading)/.exec(url)?.[1]
+    if (asked && url.startsWith('/dashboard')) response.setHeader('set-cookie', `sg_mock=${asked}; Path=/`)
+    if (url.startsWith('/logout') || url.startsWith('/login') || url.startsWith('/account/export') || url.startsWith('/legal/')) {
+      response.setHeader('content-type', 'text/plain')
+      response.end('Served by the worker. In mock mode this link goes nowhere.')
+      return
+    }
+    if (!url.startsWith('/v1/')) return next()
+    const state = stateOf(request)
+    if (request.method !== 'GET') return send(response, 200, { ok: true, sent: true, removed: true, token: 'sg_live_mock_token_shown_once', id: 'mock', legalOutdated: [] })
+    // The shell's own account read stays full, so each state shows the screens' regions, not a broken shell.
+    if (url === '/v1/me') return send(response, 200, me)
+    if (state === 'loading') return setTimeout(() => send(response, 200, full(url)), 120_000)
+    if (state === 'error') return send(response, 503, { error: 'Sideglass Cloud is not answering right now.', code: 'unavailable' })
+    const body = state === 'empty' ? empty(url) : full(url)
+    if (body === null) return send(response, 404, { error: 'No such watch.', code: 'watch' })
+    return send(response, 200, body)
+  }
+  return {
+    name: 'sideglass-mock-api',
+    configureServer: (server) => void server.middlewares.use(handler),
+    configurePreviewServer: (server) => void server.middlewares.use(handler),
+  }
+}

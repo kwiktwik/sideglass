@@ -9,6 +9,14 @@
   "preview_urls": false,
   "routes": [{ "pattern": "sideglass.kwiktwik.com", "custom_domain": true }],
   "observability": { "enabled": true },
+  // The dashboard (worker/dashboard, React), built to dashboard/dist by `pnpm --dir worker/dashboard build`.
+  // Its files under /dashboard/assets and /dashboard/static are served as they are. Every other /dashboard
+  // path runs the Worker first, which checks the session and answers with index.html (src/app.ts).
+  "assets": {
+    "directory": "./dashboard/dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/dashboard", "/dashboard/*", "!/dashboard/assets/*", "!/dashboard/static/*"]
+  },
   "vars": {
     // Public origin in emails and links. Unset, it is the request's own origin.
     "SIDEGLASS_CLOUD_ORIGIN": "https://sideglass.kwiktwik.com"

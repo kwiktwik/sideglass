@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { ago, bytes, every, runOutcome, short } from './format'
+import { changesPath, matchRoute, section, watchPath } from './routes'
+
+test('every dashboard URL, old and new, lands on a screen', () => {
+  assert.deepEqual(matchRoute('/dashboard'), { screen: 'overview' })
+  assert.deepEqual(matchRoute('/dashboard/'), { screen: 'overview' })
+  // The old server-rendered watches page keeps its URL.
+  assert.deepEqual(matchRoute('/dashboard/watches'), { screen: 'watches' })
+  assert.deepEqual(matchRoute('/dashboard/watches/w_1'), { screen: 'watch', id: 'w_1' })
+  assert.deepEqual(matchRoute('/dashboard/watches/w%201'), { screen: 'watch', id: 'w 1' })
+  assert.deepEqual(matchRoute('/dashboard/changes'), { screen: 'changes' })
+  assert.deepEqual(matchRoute('/dashboard/alerts'), { screen: 'alerts' })
+  assert.deepEqual(matchRoute('/dashboard/account'), { screen: 'account' })
+  assert.deepEqual(matchRoute('/dashboard/nope'), { screen: 'missing' })
+  assert.deepEqual(matchRoute('/dashboard/watches/w_1/extra'), { screen: 'missing' })
+  assert.equal(section({ screen: 'watch', id: 'w_1' }), 'watches')
+  assert.equal(watchPath('w 1', 'history'), '/dashboard/watches/w%201?tab=history')
+  assert.equal(changesPath('app', 'app_1'), '/dashboard/changes?subject=app&id=app_1')
+  assert.equal(changesPath(), '/dashboard/changes')
+})
+
+test('times, intervals and run outcomes read as the screens say them', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  assert.equal(ago(now - 20_000, now), 'just now')
+  assert.equal(ago(now - 4 * 60_000, now), '4 min ago')
+  assert.equal(ago(now - 3 * 3600_000, now), '3 h ago')
+  assert.equal(ago(now - 2 * 86_400_000, now), '2 days ago')
+  assert.equal(ago(now + 5 * 60_000, now), 'in 5 min')
+  assert.match(ago(now - 30 * 86_400_000, now), /Oct 2026/)
+  assert.equal(every(10), 'every 10 seconds')
+  assert.equal(every(60), 'every minute')
+  assert.equal(every(300), 'every 5 minutes')
+  assert.equal(every(3600), 'every hour')
+  assert.equal(every(172_800), 'every 2 days')
+  assert.equal(bytes(900), '900 B')
+  assert.equal(bytes(4821), '4.7 KB')
+  assert.equal(short(undefined), '(missing)')
+  assert.equal(short('x'.repeat(200), 10), `"${'x'.repeat(9)}…`)
+  assert.deepEqual(runOutcome(null), { label: 'Not run yet', tone: 'none' })
+  assert.deepEqual(runOutcome({ status: 200, error: null }), { label: 'HTTP 200', tone: 'ok' })
+  assert.deepEqual(runOutcome({ status: 503, error: null }), { label: 'HTTP 503', tone: 'bad' })
+  assert.deepEqual(runOutcome({ status: null, error: 'Timed out' }), { label: 'Failed', tone: 'bad' })
+})

@@ -1,0 +1,33 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Coral (by request) · scope: app
+ * nav: a wordmark only · footer: the three policy links · signature: the sign-in sheet laid on the desk
+ * states: the server pages have one state each; errors are a line in the sheet · axes: light/grotesk-sans/warm · posture: restrained · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P3 H3 E3 S3 R3 V3 · weakest: S, server pages share one sheet so sign-in, policies and admin read as one place */
+/* Hallmark · dismissed F4 · checked page by page: only the sign-in sheet shows both, and there the ink board is the one primary (email link) while btn--card is Coral's cotton secondary control for Google, not a second filled primary */
+
+/* The server-rendered pages (worker/src/pages.ts): sign-in, policies, device approval, share links, admin. tokens.css comes first. */
+.sheet-page { min-height: 100vh; display: flex; flex-direction: column; background-color: var(--color-desk); background-image: radial-gradient(90% 120% at 0% 30%, var(--color-cotton), transparent 62%), var(--tex-desk); }
+.sheet-top { width: 100%; max-width: var(--app-container); margin-inline: auto; padding: var(--space-lg) var(--app-gutter); }
+.wordmark { font-weight: 600; letter-spacing: -0.02em; text-decoration: none; }
+.sheet { width: calc(100% - 2 * var(--app-gutter)); max-width: 34rem; margin: var(--space-xl) auto; padding: var(--space-xl); display: grid; gap: var(--space-md); border-radius: var(--radius-card); background-color: var(--color-cotton); background-image: linear-gradient(100deg, var(--color-cotton), transparent 45%), var(--tex-cotton); color: var(--color-print); box-shadow: var(--edge-stock), var(--cast-stock-lift); }
+.sheet--wide { max-width: 52rem; }
+.sheet h1 { font-size: var(--text-xl); }
+.sheet h2 { font-size: var(--text-lg); margin-top: var(--space-md); }
+.sheet p, .sheet li { max-width: 65ch; }
+.sheet form { display: grid; gap: var(--space-sm); margin: 0; padding-top: var(--space-sm); }
+.sheet form + form { border-top: 1px solid var(--color-rule); padding-top: var(--space-md); }
+.sheet label { display: grid; gap: var(--space-2xs); font-size: var(--text-sm); font-weight: 500; }
+.sheet label.check { display: flex; gap: var(--space-xs); align-items: flex-start; font-weight: 400; }
+.sheet label.check input { margin-top: 0.3em; width: 18px; height: 18px; accent-color: var(--color-ink); }
+.sheet input:not([type="checkbox"]):not([type="hidden"]) { min-height: 44px; padding: 0 var(--space-sm); border: 1px solid var(--color-muted); border-radius: var(--radius-input); background: var(--color-cotton); font-size: var(--text-md); }
+.sheet input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 0; }
+.sheet button { min-height: 44px; padding: 0 var(--space-lg); border: 0; border-radius: var(--radius-stock); background: var(--color-board); color: var(--color-board-type); font-weight: 500; cursor: pointer; justify-self: start; box-shadow: var(--cast-stock); transition: transform var(--dur-micro) var(--ease-out), box-shadow var(--dur-micro) var(--ease-out); }
+.sheet button.btn--card { background-color: var(--color-cotton); background-image: var(--tex-cotton); color: var(--color-print); box-shadow: var(--edge-stock), var(--cast-stock); }
+.sheet button:hover { transform: translateY(-1px); box-shadow: var(--edge-stock), var(--cast-stock-lift); }
+.sheet button:active { transform: translateY(1px); }
+.sheet button:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.sheet .or { color: var(--color-muted); font-size: var(--text-sm); }
+.sheet code { font-family: var(--font-outlier); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.sheet .card { padding: var(--space-md); border: 1px solid var(--color-rule); border-radius: var(--radius-card); }
+.sheet ul { padding-left: var(--space-md); }
+.sheet .meter { width: 100%; height: 8px; }
+.sheet-foot { display: flex; flex-wrap: wrap; gap: var(--space-lg); justify-content: center; margin-top: auto; padding: var(--space-lg) var(--app-gutter); font-size: var(--text-sm); color: var(--color-muted); }

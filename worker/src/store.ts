@@ -175,6 +175,8 @@ export interface Store {
     /** Sends about one watch or app (subjectId, else watchId) after `since`. */
     countForSubject(workspaceId: string, key: string, since: number): Promise<number>
     countForChannel(workspaceId: string, channelId: string, since: number): Promise<number>
+    /** Newest first, at or after `from`, at most `limit`. */
+    list(workspaceId: string, filter: { from: number; limit: number }): Promise<AlertSend[]>
     add(send: AlertSend): Promise<void>
   }
   held: {
@@ -524,6 +526,8 @@ export function d1Store(binding: D1Database): Store {
         const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.alertSends).where(and(eq(t.alertSends.workspaceId, workspaceId), eq(t.alertSends.channelId, channelId), gt(t.alertSends.at, since)))
         return Number(row?.n ?? 0)
       },
+      list: (workspaceId, filter) =>
+        db.select().from(t.alertSends).where(and(eq(t.alertSends.workspaceId, workspaceId), gte(t.alertSends.at, filter.from))).orderBy(desc(t.alertSends.at), desc(sql`rowid`)).limit(filter.limit),
       add: async (send) => {
         await db.insert(t.alertSends).values(rowFor(t.alertSends, send))
       },

@@ -25,6 +25,10 @@ import { DEFAULT_FINGERPRINTS } from './sdk'
 import { DEFAULT_PLANS, validPlans } from './plans'
 
 const legal = { ...LEGAL }
+
+/** The dashboard's index.html, as the ASSETS binding serves it from worker/dashboard/dist. */
+const SHELL = '<!doctype html><title>Sideglass Cloud</title><div id="root"></div>'
+const assets = { fetch: async (request: Request) => (new URL(request.url).pathname === '/dashboard/' ? new Response(SHELL, { headers: { 'content-type': 'text/html' } }) : new Response('Not found', { status: 404 })) }
 const SECRET = 'billing-test-secret'
 
 class Inbox {
@@ -522,11 +526,11 @@ test('the HTML sign-up refuses without acceptance, and the dashboard asks for a 
   const cookie = opened.cookie
   const signedUp = (await cloud.store.users.byEmail('html@example.com'))!
   assert.equal(signedUp.legal.terms, LEGAL.terms)
-  assert.doesNotMatch(await (await call('/dashboard', { headers: { cookie } })).text(), /action="\/dashboard\/legal"/)
+  // The dashboard asks for the policies /v1/me lists as out of date.
+  const me = async () => (await (await call('/v1/me', { headers: { cookie } })).json()) as { legalOutdated: string[] }
+  assert.deepEqual((await me()).legalOutdated, [])
   await cloud.store.users.put({ ...signedUp, legal: { ...signedUp.legal, privacy: '2025-01-01' } })
-  const asked = await (await call('/dashboard', { headers: { cookie } })).text()
-  assert.match(asked, /action="\/dashboard\/legal"/)
-  assert.match(asked, /privacy policy/)
+  assert.deepEqual((await me()).legalOutdated, ['privacy'])
   const accepted = await call('/dashboard/legal', { ...form({ accept: 'yes', ...legal }), headers: { ...form({}).headers, cookie } })
   assert.equal(accepted.status, 303)
   assert.equal((await cloud.store.users.byEmail('html@example.com'))!.legal.privacy, LEGAL.privacy)
@@ -557,11 +561,12 @@ test('HTML sign-in lands on a dashboard that shows the email', async () => {
   const welcomed = await call('/welcome', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test', cookie }, body: new URLSearchParams({ accept: 'yes', ...legal, next: '/dashboard' }).toString() })
   assert.equal(welcomed.status, 303)
   assert.equal(welcomed.headers.get('location'), '/dashboard')
-  const dashboard = await call('/dashboard', { headers: { cookie } })
-  const html = await dashboard.text()
+  const dashboard = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud, assets)
   assert.equal(dashboard.status, 200)
-  assert.match(html, /page@example.com/)
-  assert.match(html, /Upgrade to Pro/)
+  assert.equal(await dashboard.text(), SHELL)
+  const me = (await (await call('/v1/me', { headers: { cookie } })).json()) as { email: string; entitlements: { plan: string } }
+  assert.equal(me.email, 'page@example.com')
+  assert.equal(me.entitlements.plan, 'free')
   const terms = await call('/legal/terms')
   assert.match(await terms.text(), new RegExp(LEGAL.terms))
 })
@@ -1216,16 +1221,29 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   assert.match(cookie, /^__Host-sg_session=/)
   assert.equal((await openLink(call, link.toString())).status, 400, 'the link works once')
 
-  const page = await call('/dashboard/watches', { headers: { cookie } })
-  const html = await page.text()
+  const page = await handle(new Request('https://cloud.test/dashboard/watches', { headers: { cookie } }), cloud, assets)
   assert.equal(page.status, 200)
-  assert.match(html, /Prices/)
-  assert.match(html, /GET https:\/\/api\.example\.com\/prices/)
-  assert.match(html, /<code>price<\/code>: <code>1<\/code> → <code>2<\/code>/)
-  assert.match(html, /No alert channels yet/)
+  assert.equal(await page.text(), SHELL)
+  // The Watches screen: each watch with its last run and its kept changes.
+  const read = async <T>(path: string): Promise<T> => (await (await call(path, { headers: { cookie } })).json()) as T
+  const board = await read<{ watches: { id: string; name: string; method: string; url: string; lastRun: { status: number } | null; changes: number; lastChangeAt: number | null }[] }>('/v1/workspaces/current/board')
+  assert.equal(board.watches.length, 1)
+  assert.equal(board.watches[0].name, 'Prices')
+  assert.equal(`${board.watches[0].method} ${board.watches[0].url}`, 'GET https://api.example.com/prices')
+  assert.equal(board.watches[0].lastRun?.status, 200)
+  assert.equal(board.watches[0].changes, 1)
+  // The Changes screen and the watch's Compare tab: the field-level diff.
+  const feed = await read<{ changes: { subject: string; name: string; json: { path: string; old: unknown; new: unknown }[] }[]; next: string | null }>(`/v1/workspaces/current/feed?subject=watch&id=${board.watches[0].id}`)
+  assert.equal(feed.changes.length, 1)
+  assert.equal(feed.changes[0].name, 'Prices')
+  assert.deepEqual(feed.changes[0].json.find((change) => change.path === 'price'), { path: 'price', old: 1, new: 2 })
+  const runs = await read<{ runs: { diff: { kind: string } | null }[] }>(`/v1/workspaces/current/watches/${board.watches[0].id}/runs`)
+  assert.equal(runs.runs.find((run) => run.diff)?.diff?.kind, 'json')
+  assert.deepEqual((await read<{ channels: unknown[] }>('/v1/workspaces/current/alerts')).channels, [])
 
   const added = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=email&target=alerts%40example.com' })
   assert.equal(added.status, 303)
+  assert.equal(added.headers.get('location'), '/dashboard/alerts?done=added')
   assert.deepEqual((await cloud.listChannels(who)).map((channel) => channel.target), ['alerts@example.com'])
   const bad = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=webhook&target=http%3A%2F%2Fexample.com' })
   assert.equal(bad.status, 400)
@@ -1235,9 +1253,13 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   const tested = await call('/dashboard/channels/test', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(tested.status, 303)
   assert.equal(mailer.sent.at(-1)?.to, 'alerts@example.com')
-  const after = await (await call('/dashboard/watches?done=tested', { headers: { cookie } })).text()
-  assert.match(after, /alerts@example.com/)
-  assert.match(after, /Test sent\./)
+  assert.equal(tested.headers.get('location'), '/dashboard/alerts?done=tested')
+  // The Alerts screen: the channel, its last test, and the test in the week's sends.
+  const alerts = await read<{ channels: { target: string; lastTestAt: number | null; lastSentAt: number | null; lastError: string | null }[]; sends: { test: boolean }[] }>('/v1/workspaces/current/alerts')
+  assert.equal(alerts.channels[0].target, 'alerts@example.com')
+  assert.equal(alerts.channels[0].lastTestAt, clock.t)
+  assert.equal(alerts.channels[0].lastSentAt, null)
+  assert.deepEqual(alerts.sends.map((send) => send.test), [true])
 
   // The next change goes to the new channel.
   body = JSON.stringify({ price: 3, at: 'c' })
@@ -1245,12 +1267,74 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   const sentBefore = mailer.sent.length
   await cloud.runDue(clock.t)
   assert.ok(mailer.sent.slice(sentBefore).some((mail) => mail.to === 'alerts@example.com' && /Prices/.test(mail.text)))
+  assert.equal((await read<{ channels: { lastSentAt: number | null }[] }>('/v1/workspaces/current/alerts')).channels[0].lastSentAt, clock.t)
+  const overview = await read<{ watches: { total: number; active: number; failing: number }; changes: { day: number; week: number }; alerts: { channels: number; sentDay: number } }>('/v1/workspaces/current/overview')
+  assert.deepEqual(overview.watches, { total: 1, active: 1, paused: 0, failing: 0 })
+  assert.equal(overview.changes.day, 2)
+  assert.equal(overview.changes.week, 2)
+  assert.deepEqual({ channels: overview.alerts.channels, sentDay: overview.alerts.sentDay }, { channels: 1, sentDay: 1 })
 
   const removed = await call('/dashboard/channels/remove', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(removed.status, 303)
+  assert.equal(removed.headers.get('location'), '/dashboard/alerts')
   assert.equal((await cloud.listChannels(who)).length, 0)
-  const dashboard = await (await call('/dashboard', { headers: { cookie } })).text()
-  assert.match(dashboard, /href="\/dashboard\/watches"/)
+})
+
+test('the dashboard: its shell, the changes feed in pages, masked webhooks, and a failed test on the alerts screen', async () => {
+  const { cloud, mailer, clock } = setup(async (url) => {
+    if (String(url).includes('play.google.com')) return new Response(listing('1.0.0'), { status: 200 })
+    return new Response('nope', { status: 404 })
+  })
+  const session = await signUp(cloud, mailer, 'feed@example.com')
+  const cookie = `__Host-sg_session=${session.token}`
+  const who = await cloud.principalFromToken(session.token)
+  const call = (path: string) => handle(new Request(`https://cloud.test${path}`, { headers: { cookie } }), cloud, assets)
+
+  // Every dashboard path is the same index.html, never cached as a page of data; without a build it says so.
+  const shell = await call('/dashboard/watches/w_anything?tab=history')
+  assert.equal(shell.status, 200)
+  assert.equal(await shell.text(), SHELL)
+  assert.equal(shell.headers.get('cache-control'), 'no-cache')
+  assert.match(shell.headers.get('content-security-policy') ?? '', /default-src 'self'/)
+  const unbuilt = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud)
+  assert.equal(unbuilt.status, 503)
+  // The old app page moved to the changes feed filtered to that app.
+  const tracked = await cloud.addApp(who, 'com.demo.app')
+  const moved = await call(`/dashboard/apps/${tracked.id}`)
+  assert.equal(moved.status, 303)
+  assert.equal(moved.headers.get('location'), `/dashboard/changes?subject=app&id=${tracked.id}`)
+
+  // Five changes in one millisecond and one older: pages of two never skip or repeat one.
+  for (let index = 0; index < 5; index++) {
+    await cloud.store.changes.add({ id: `chg_${index}`, workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t, type: 'version', summary: `change ${index}`, before: '1', after: '2' })
+  }
+  await cloud.store.changes.add({ id: 'chg_old', workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t - 1000, type: 'version', summary: 'older', before: '0', after: '1' })
+  const seen: string[] = []
+  let before: string | undefined
+  do {
+    const page = (await (await call(`/v1/workspaces/current/feed?limit=2${before ? `&before=${before}` : ''}`)).json()) as { changes: { id: string; name: string; before: unknown }[]; next: string | null }
+    assert.ok(page.changes.length <= 2)
+    for (const change of page.changes) assert.equal(change.name, 'com.demo.app')
+    seen.push(...page.changes.map((change) => change.id))
+    before = page.next ?? undefined
+  } while (before)
+  assert.deepEqual(seen, ['chg_4', 'chg_3', 'chg_2', 'chg_1', 'chg_0', 'chg_old'])
+  // Outside the plan's history the feed has nothing.
+  const later = clock.t
+  clock.t += 400 * 86_400_000
+  assert.deepEqual((await cloud.feed(who, {})).changes, [])
+  clock.t = later
+
+  // A webhook URL is a credential: the alerts screen shows its host and the start of the path.
+  const hook = await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/services/T000/B000/secretsecret' })
+  await assert.rejects(() => cloud.testChannel(who, hook.id), /answered 404/)
+  const alerts = (await (await call('/v1/workspaces/current/alerts')).json()) as { channels: { target: string; lastError: string | null; lastErrorAt: number | null; lastTestAt: number | null }[] }
+  assert.equal(alerts.channels[0].target, 'hooks.example.com/services/T0…')
+  assert.ok(!JSON.stringify(alerts).includes('secretsecret'))
+  // A failed test shows on the channel like any failed send.
+  assert.equal(alerts.channels[0].lastError, 'The channel answered 404.')
+  assert.equal(alerts.channels[0].lastErrorAt, clock.t)
+  assert.equal(alerts.channels[0].lastTestAt, null)
 })
 
 // --- single-use credentials when D1 round trips overlap (review round 1) ---
@@ -1865,14 +1949,13 @@ test('the dashboard schedules a deletion, shows it, and Keep my account cancels 
   const scheduled = await call('/account/delete', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(scheduled.status, 200)
   assert.match(await scheduled.text(), /Keep my account/)
-  const pendingPage = await (await call('/dashboard', { headers: { cookie } })).text()
-  assert.match(pendingPage, /will be deleted by 2026-07-01/)
-  assert.ok(!pendingPage.includes('Create token'))
-  assert.ok(!pendingPage.includes('Manage plan'))
+  const pending = (await (await call('/v1/me', { headers: { cookie } })).json()) as { deletionDueAt: number | null }
+  assert.equal(new Date(pending.deletionDueAt!).toISOString().slice(0, 10), '2026-07-01')
   const kept = await call('/account/delete/cancel', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(kept.status, 303)
+  assert.equal(kept.headers.get('location'), '/dashboard/account')
   assert.equal((await cloud.principalFromToken(session.token)).user.deletion, null)
-  assert.match(await (await call('/dashboard', { headers: { cookie } })).text(), /Delete account/)
+  assert.equal(((await (await call('/v1/me', { headers: { cookie } })).json()) as { deletionDueAt: number | null }).deletionDueAt, null)
 })
 
 test('a deletion request that stopped part way is finished by asking again, with the same date and no second email', async () => {
@@ -1979,7 +2062,7 @@ test('Stripe checkout returns to a page that confirms it, and the portal opens o
     assert.equal(sent.get('configuration'), 'bpc_1')
     assert.equal(sent.get('flow_data[type]'), type, String(flow))
     if (type === 'subscription_update' || type === 'subscription_cancel') assert.equal(sent.get(`flow_data[${type}][subscription]`), 'sub_1')
-    if (type) assert.equal(sent.get('flow_data[after_completion][redirect][return_url]'), 'https://cloud.test/dashboard')
+    if (type) assert.equal(sent.get('flow_data[after_completion][redirect][return_url]'), 'https://cloud.test/dashboard/account')
   }
   // Without a subscription there is nothing to change or cancel: the portal home page opens instead.
   calls.length = 0
@@ -2037,18 +2120,15 @@ test('returning from checkout applies the plan at once, only for the workspace t
   // The browser comes back from Stripe: the plan is in force before any webhook.
   const back = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_b', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)
   assert.equal(back.status, 303)
-  assert.equal(back.headers.get('location'), '/dashboard?billing=return')
+  // The Account screen says "updated" for billing=return and "not confirmed yet" for pending (dashboard/src/screens/Account.tsx).
+  assert.equal(back.headers.get('location'), '/dashboard/account?billing=return')
   let view = await cloud.entitlements(who)
   assert.equal(view.plan, 'team')
   assert.equal(view.status, 'active')
-  const thanks = await (await handle(new Request('https://cloud.test/dashboard?billing=return', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).text()
-  assert.match(thanks, /Your plan is updated/)
   // A session Stripe has not confirmed as paid (or a Stripe error) is "pending", never "updated".
   const unpaid = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_unpaid', { headers: { cookie: `__Host-sg_session=${other.token}` } }), cloud)
-  assert.equal(unpaid.headers.get('location'), '/dashboard?billing=pending')
-  const pending = await (await handle(new Request('https://cloud.test/dashboard?billing=pending', { headers: { cookie: `__Host-sg_session=${other.token}` } }), cloud)).text()
-  assert.match(pending, /Payment is not confirmed yet/)
-  assert.doesNotMatch(pending, /Your plan is updated/)
+  assert.equal(unpaid.headers.get('location'), '/dashboard/account?billing=pending')
+  assert.equal((await cloud.entitlements(stranger)).plan, 'free')
   // Coming back twice, and the webhook for the same checkout, leave it as it is.
   assert.deepEqual(await cloud.confirmCheckout(who, 'cs_test_b'), { confirmed: true, plan: 'team', status: 'active' })
   const t = Math.floor(clock.t / 1000)
@@ -2081,9 +2161,10 @@ test('returning from checkout applies the plan at once, only for the workspace t
   assert.equal(view.plan, 'pro')
   assert.equal(view.status, 'canceled')
   assert.equal(view.periodEnd, end * 1000)
-  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).text()
-  assert.match(page, /Canceled\. The plan stays until/)
-  assert.match(page, /Renew plan/)
+  // The Account screen reads this from /v1/me: "Ends <date>" and a Renew plan button.
+  const me = (await (await handle(new Request('https://cloud.test/v1/me', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).json()) as { entitlements: { status: string; periodEnd: number } }
+  assert.equal(me.entitlements.status, 'canceled')
+  assert.equal(me.entitlements.periodEnd, end * 1000)
   // A plan change while the cancel is still scheduled lands, and the cancel date stays.
   const changedWhileEnding = await sub('evt_switch_ending', t + 90, 'price_team', { cancel_at_period_end: true, cancel_at: end })
   await cloud.ingestWebhook(changedWhileEnding.body, changedWhileEnding.signature)
@@ -2108,9 +2189,9 @@ test('the dashboard buttons open a fresh hosted page each time', async () => {
   const { cloud, mailer } = stripeSetup()
   const session = await signUp(cloud, mailer, 'buttons@example.com')
   const post = (path: string, form: string) => handle(new Request(`https://cloud.test${path}`, { method: 'POST', headers: { cookie: `__Host-sg_session=${session.token}`, 'content-type': 'application/x-www-form-urlencoded' }, body: form }), cloud)
-  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `__Host-sg_session=${session.token}` } }), cloud)).text()
-  assert.match(page, /Upgrade to Pro/)
-  assert.match(page, /Upgrade to Team/)
+  // A free workspace sees Upgrade to Pro and Upgrade to Team, which post here.
+  const me = (await (await handle(new Request('https://cloud.test/v1/me', { headers: { cookie: `__Host-sg_session=${session.token}` } }), cloud)).json()) as { entitlements: { plan: string } }
+  assert.equal(me.entitlements.plan, 'free')
   const upgrade = await post('/dashboard/billing/checkout', 'plan=team')
   assert.equal(upgrade.status, 303)
   assert.equal(upgrade.headers.get('location'), 'https://stripe.test/checkout')
@@ -2288,11 +2369,11 @@ test('a new user goes from the sign-in page to the dashboard in a few requests',
   assert.match(linkIn(mailer.sent[0]), /^https:\/\/cloud\.test\/auth\/magic#token=[0-9a-f]+$/)
   const opened = await openLink(call, linkIn(mailer.sent[0]), { cookie: (sent.headers.get('set-cookie') ?? '').split(';')[0] })
   assert.equal(opened.next, '/dashboard')
-  const dashboard = await call(opened.next ?? '', { headers: { cookie: opened.cookie } })
+  const dashboard = await handle(new Request(`https://cloud.test${opened.next}`, { headers: { cookie: opened.cookie } }), cloud, assets)
   assert.equal(dashboard.status, 200)
-  assert.match(await dashboard.text(), /new@example\.com/)
   assert.ok(Date.now() - started < 60_000, 'well inside the one-minute target')
-  const me = (await (await call('/v1/me', { headers: { cookie: opened.cookie } })).json()) as { workspaceId: string }
+  const me = (await (await call('/v1/me', { headers: { cookie: opened.cookie } })).json()) as { email: string; workspaceId: string }
+  assert.equal(me.email, 'new@example.com')
   assert.equal((await cloud.store.workspaces.byId(me.workspaceId))?.name, 'Personal')
 })
 
@@ -2329,7 +2410,7 @@ test('sign-out revokes the thecurio-auth session; a near-expiry session is slid'
   assert.equal((await call('/v1/me', { headers: { cookie } })).status, 200)
   assert.equal(auth.calls.includes('refreshSession'), false, 'a fresh session is not refreshed')
   clock.t += 20 * 86_400_000
-  const slid = await call('/dashboard', { headers: { cookie } })
+  const slid = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud, assets)
   assert.equal(slid.status, 200)
   assert.match(slid.headers.get('set-cookie') ?? '', /^__Host-sg_session=.*Max-Age=\d+/)
   assert.ok(auth.calls.includes('refreshSession'))
@@ -2460,8 +2541,9 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/exports/:workspace/:file': 'system',
   'GET /v1/me': 'signed-in',
   'POST /v1/auth/web-link': 'signed-in',
+  // The dashboard shell (index.html from ASSETS) for every /dashboard page; the data comes from /v1.
   'GET /dashboard': 'signed-in',
-  'GET /dashboard/watches': 'signed-in',
+  'GET /dashboard/*': 'signed-in',
   'POST /dashboard/legal': 'signed-in',
   'POST /dashboard/channels': 'signed-in',
   'POST /dashboard/tokens': 'signed-in',
@@ -2491,6 +2573,11 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/watches': 'signed-in',
   'POST /v1/workspaces/current/watches': 'signed-in',
   'GET /v1/workspaces/current/changes': 'signed-in',
+  'GET /v1/workspaces/current/overview': 'signed-in',
+  'GET /v1/workspaces/current/board': 'signed-in',
+  // ?subject=watch|app&id= filters inside the caller's workspace; another workspace's id finds nothing (below).
+  'GET /v1/workspaces/current/feed': 'signed-in',
+  'GET /v1/workspaces/current/alerts': 'signed-in',
   'GET /v1/workspaces/current/channels': 'signed-in',
   'POST /v1/workspaces/current/channels': 'signed-in',
   'GET /v1/workspaces/current/rules': 'signed-in',
@@ -2553,6 +2640,15 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     if (!rule.form) assert.ok(res.status >= 400, `${route} as B on A's ${rule.byId} answered ${res.status}`)
     for (const secret of ['alice-watch', 'alice-token', 'alice-alerts', 'com.demo.app']) assert.ok(!text.includes(secret), `${route} showed A's ${secret} to B`)
   }
+
+  // The dashboard's reads, as B with A's ids: the feed filter finds nothing, the summaries hold only B's own.
+  const asB = async (path: string) => (await call(path, { headers: { cookie: cookieB } })).text()
+  for (const path of [`/v1/workspaces/current/feed?subject=watch&id=${ids.watch}`, `/v1/workspaces/current/feed?subject=app&id=${ids.app}`, '/v1/workspaces/current/feed', '/v1/workspaces/current/board', '/v1/workspaces/current/overview', '/v1/workspaces/current/alerts']) {
+    const text = await asB(path)
+    for (const secret of ['alice-watch', 'alice-alerts', 'com.demo.app']) assert.ok(!text.includes(secret), `${path} showed A's ${secret} to B`)
+  }
+  assert.deepEqual(JSON.parse(await asB(`/v1/workspaces/current/feed?subject=app&id=${ids.app}`)), { changes: [], next: null })
+  assert.equal((await call(`/dashboard/apps/${ids.app}`, { headers: { cookie: cookieB } })).status, 404)
 
   assert.equal((await cloud.getWatch(whoA, ids.watch)).name, 'alice-watch')
   assert.ok((await cloud.listTokens(whoA)).some((token) => token.id === ids.token))

@@ -1,0 +1,48 @@
+/** The dashboard's screens and the paths they live at. Pure, so it is tested without a browser. */
+
+export type Route =
+  | { screen: 'overview' }
+  | { screen: 'watches' }
+  | { screen: 'watch'; id: string }
+  | { screen: 'changes' }
+  | { screen: 'alerts' }
+  | { screen: 'account' }
+  | { screen: 'missing' }
+
+export const BASE = '/dashboard'
+
+/** The top bar, in order. */
+export const NAV: { screen: Route['screen']; label: string; to: string }[] = [
+  { screen: 'overview', label: 'Overview', to: BASE },
+  { screen: 'watches', label: 'Watches', to: `${BASE}/watches` },
+  { screen: 'changes', label: 'Changes', to: `${BASE}/changes` },
+  { screen: 'alerts', label: 'Alerts', to: `${BASE}/alerts` },
+  { screen: 'account', label: 'Account', to: `${BASE}/account` },
+]
+
+export function matchRoute(pathname: string): Route {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  if (path === BASE) return { screen: 'overview' }
+  if (!path.startsWith(`${BASE}/`)) return { screen: 'missing' }
+  const parts = path.slice(BASE.length + 1).split('/').map(decodeURIComponent)
+  if (parts.length === 1 && parts[0] === 'watches') return { screen: 'watches' }
+  if (parts.length === 2 && parts[0] === 'watches' && parts[1]) return { screen: 'watch', id: parts[1] }
+  if (parts.length === 1 && parts[0] === 'changes') return { screen: 'changes' }
+  if (parts.length === 1 && parts[0] === 'alerts') return { screen: 'alerts' }
+  if (parts.length === 1 && parts[0] === 'account') return { screen: 'account' }
+  return { screen: 'missing' }
+}
+
+/** The nav item a screen sits under: a watch's page is under Watches. */
+export function section(route: Route): Route['screen'] {
+  return route.screen === 'watch' ? 'watches' : route.screen
+}
+
+export const watchPath = (id: string, tab?: string) => `${BASE}/watches/${encodeURIComponent(id)}${tab ? `?tab=${tab}` : ''}`
+export const changesPath = (subject?: 'watch' | 'app', id?: string) => {
+  const params = new URLSearchParams()
+  if (subject) params.set('subject', subject)
+  if (id) params.set('id', id)
+  const query = params.toString()
+  return `${BASE}/changes${query ? `?${query}` : ''}`
+}
