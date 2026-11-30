@@ -54,7 +54,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Changed
 
-- Plain cloud wording in the desktop app: Settings, Watch… and Watchers say that watches run in Sideglass Cloud around the clock (this computer can be off) and point to one **Open dashboard** button. Network exit is now **Phone network (advanced)**, with **Direct (default)**, and says it does not affect cloud watches. **Manage plan** shows only once billing is on. The default cloud address is the live `sideglass-worker.kwiktwik-ai.workers.dev` until the custom domain exists.
+- Plain cloud wording in the desktop app: Settings, Watch… and Watchers say that watches run in Sideglass Cloud around the clock (this computer can be off) and point to one **Open dashboard** button. Network exit is now **Phone network (advanced)**, with **Direct (default)**, and says it does not affect cloud watches. **Manage plan** shows only once billing is on. The default cloud address is `https://sideglass.kwiktwik.com`.
 - `TODO.md` brought up to date with what has shipped.
 - Add app → APK file has its own drop area and a **Choose APK files** button, and shows the result
   in the dialog. `docs/manual-tests.md` lists the hand-tested paths and their results.

@@ -7,10 +7,11 @@
   // No nodejs_compat: worker/src uses Web APIs only (fetch, Web Crypto, D1).
   "workers_dev": true,
   "preview_urls": false,
+  "routes": [{ "pattern": "sideglass.kwiktwik.com", "custom_domain": true }],
   "observability": { "enabled": true },
   "vars": {
     // Public origin in emails and links. Unset, it is the request's own origin.
-    "SIDEGLASS_CLOUD_ORIGIN": "https://sideglass-worker.kwiktwik-ai.workers.dev"
+    "SIDEGLASS_CLOUD_ORIGIN": "https://sideglass.kwiktwik.com"
   },
   "d1_databases": [
     {
