@@ -15,6 +15,18 @@ const LINE = '#d3ccc5'
 const ACCENT = '#3a332e'
 const CARD_FILL = '#efebe6'
 const PAPER = '#fcfaf7'
+/**
+ * On screen the graph follows the window's tokens, so it turns dark with the rest. A saved PNG renders the SVG on
+ * its own, where the variables are undefined, so it falls back to the light literals above.
+ */
+const tone = (token: string, literal: string) => `var(${token}, ${literal})`
+const SM = {
+  paper: tone('--color-cotton', PAPER),
+  card: tone('--color-paper-2', CARD_FILL),
+  ink: tone('--color-ink', INK),
+  line: tone('--color-rule-2', LINE),
+  accent: tone('--color-ink-2', ACCENT),
+}
 
 /** The screens this session visited as a graph. Click a screen for its screenshot, UI tree and calls. */
 export function ScreenMap({ requestCount }: { requestCount: number }) {
@@ -142,19 +154,19 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
         <div className="sm-body">
           <div className="sm-graph">
             <svg ref={svgRef} width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} fontFamily="Geist Variable, Geist, ui-sans-serif, system-ui, sans-serif">
-              <rect width={layout.width} height={layout.height} fill={PAPER} />
+              <rect width={layout.width} height={layout.height} style={{ fill: SM.paper }} />
               <defs>
                 <marker id="sm-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-                  <path d="M0,0 L8,4 L0,8 z" fill={ACCENT} />
+                  <path d="M0,0 L8,4 L0,8 z" style={{ fill: SM.accent }} />
                 </marker>
               </defs>
               {layout.edges.map((e) => (
                 <g key={e.seq}>
-                  <path d={e.path} fill="none" stroke={ACCENT} strokeWidth={2} markerEnd="url(#sm-arrow)">
+                  <path d={e.path} fill="none" style={{ stroke: SM.accent }} strokeWidth={2} markerEnd="url(#sm-arrow)">
                     <title>{e.label}</title>
                   </path>
-                  <circle cx={e.mid.x} cy={e.mid.y} r={10} fill={ACCENT} />
-                  <text x={e.mid.x} y={e.mid.y + 4} textAnchor="middle" fontSize={11} fontWeight={700} fill={PAPER}>
+                  <circle cx={e.mid.x} cy={e.mid.y} r={10} style={{ fill: SM.accent }} />
+                  <text x={e.mid.x} y={e.mid.y + 4} textAnchor="middle" fontSize={11} fontWeight={700} style={{ fill: SM.paper }}>
                     {e.seq + 1}
                   </text>
                 </g>
@@ -169,12 +181,11 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
                       width={CARD.w}
                       height={CARD.h}
                       rx={8}
-                      fill={CARD_FILL}
-                      stroke={open === n.id ? ACCENT : LINE}
+                      style={{ fill: SM.card, stroke: open === n.id ? SM.accent : SM.line }}
                       strokeWidth={open === n.id ? 3 : 1.5}
                     />
                     {shot && <image href={`data:image/png;base64,${shot}`} x={n.x + 6} y={n.y + 6} width={CARD.w - 12} height={CARD.h - 38} preserveAspectRatio="xMidYMid meet" />}
-                    <text x={n.x + CARD.w / 2} y={n.y + CARD.h - 12} textAnchor="middle" fontSize={12} fontWeight={600} fill={INK}>
+                    <text x={n.x + CARD.w / 2} y={n.y + CARD.h - 12} textAnchor="middle" fontSize={12} fontWeight={600} style={{ fill: SM.ink }}>
                       {n.label.length > 20 ? `${n.label.slice(0, 19)}…` : n.label}
                     </text>
                   </g>

@@ -183,12 +183,13 @@ button.recording { color: var(--color-error); font-variant-numeric: tabular-nums
 .compare ul { flex-basis: 100%; margin: var(--space-2xs) 0 0; padding-left: var(--space-md); font-family: var(--font-mono); }
 
 /* The detail panel under the table. */
-.detail { flex: 0 1 42%; min-height: 200px; border-top: 1px solid var(--color-rule); display: flex; flex-direction: column; overflow: auto; background: var(--color-paper); }
-/* Only the body gives up height; the title, actions and Watch… panel keep theirs. */
-.detail > :not(.scroll) { flex-shrink: 0; }
-.detail > .scroll { min-height: 120px; }
+.detail { flex: 0 1 42%; min-height: 200px; border-top: 1px solid var(--color-rule); display: flex; flex-direction: column; overflow: hidden; background: var(--color-paper); }
+/* The title and the actions never give up height. The body shrinks first, then the Watch… panel scrolls inside itself. */
+.detail > :not(.scroll):not(.watch-panel) { flex-shrink: 0; }
+.detail > .watch-panel { flex-shrink: 1; min-height: 0; overflow: auto; }
 .detail-title { display: flex; align-items: center; gap: var(--space-xs); padding: var(--space-xs) var(--space-sm) 0; font-family: var(--font-mono); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; }
 .detail-title b { flex: none; }
+.detail-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .detail-title .close { margin-left: auto; flex: none; }
 .detail-actions { display: flex; gap: var(--space-xs); padding: var(--space-xs) var(--space-sm); flex-wrap: wrap; align-items: center; }
 .detail-actions input, .detail-actions textarea, .detail-actions select { min-width: 0; flex: 1 1 120px; }
@@ -389,7 +390,7 @@ details.advanced > .settings-section:first-of-type { border-top: 0; padding-top:
 .code-bar select { max-width: 260px; }
 .code-progress { display: inline-flex; gap: var(--space-xs); align-items: center; font-size: var(--text-sm); }
 .code-progress progress { width: 140px; accent-color: var(--color-ink-2); }
-.code-error { margin: var(--space-xs) var(--space-sm); color: var(--color-error); }
+.code-error { margin: var(--space-xs) var(--space-sm); }
 .code-intro { max-width: 560px; margin: var(--space-xl) auto; padding: 0 var(--space-lg); line-height: 1.55; display: flex; flex-direction: column; gap: var(--space-sm); }
 .code-body { display: grid; grid-template-columns: minmax(220px, 34%) minmax(0, 1fr); flex: 1; min-height: 0; }
 .code-side { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--color-rule); }

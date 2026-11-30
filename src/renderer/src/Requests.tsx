@@ -519,7 +519,10 @@ export function Requests({
       {detail && (
         <div className="detail">
           <div className="detail-title">
-            <b>{detail.method}</b> {detail.url}
+            <b>{detail.method}</b>
+            <span className="detail-url" title={detail.url}>
+              {detail.url}
+            </span>
             <button className="close" onClick={() => setSelected(null)}>
               ×
             </button>

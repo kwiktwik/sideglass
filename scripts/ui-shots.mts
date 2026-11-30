@@ -116,6 +116,7 @@ const CALLS: [string, string, number, number, number, string?][] = [
   ['POST', 'https://api.demo-shop.test/v2/checkout/quote', 200, 2_330, 312, '{"cartId":"c_51f","pincode":"411001"}'],
   ['GET', 'https://firebaseremoteconfig.googleapis.com/v1/projects/demo-shop/namespaces/firebase:fetch', 200, 1_210, 203],
   ['POST', 'https://api.demo-shop.test/v2/payments/intent', 500, 96, 1_204, '{"amount":44900,"currency":"INR"}'],
+  ['GET', 'https://api.demo-shop.test/v2/search/suggestions?q=assam%20breakfast%20tea%20loose%20leaf&sort=relevance&filters=category%3Atea%2Corigin%3Aassam%2Cweight%3A250g&session=7f2a91c4-11e2-4b7e-9a1d-5c0e3b8f2d61&page=1', 200, 4_812, 141],
 ]
 
 const JSON_BODY = (url: string) =>
@@ -345,6 +346,10 @@ async function main(): Promise<void> {
       await sleep(300)
       await shot('watch')
 
+      // A URL wider than the panel, with Watch… open: the title keeps its close button and the actions stay in view.
+      await page.eval(click('.rows .row', '/search/suggestions'))
+      await sleep(300)
+      await shot('request-long-url')
       await page.eval(click('.detail-actions button', 'Watch'))
       await page.eval(click('.rows .row', '/payments/intent'))
       await sleep(300)
