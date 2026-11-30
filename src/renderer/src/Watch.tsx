@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AccountSnapshot, Exchange, IntervalUnit, WatchCreated } from '../../shared'
 import { UpgradeNote } from './Account'
+import { captureVia, useUpstreamState } from './NetworkExit'
 
 const UNITS: { id: IntervalUnit; label: string }[] = [
   { id: 'sec', label: 'seconds' },
@@ -24,6 +25,9 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
   const [ignore, setIgnore] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [changing, setChanging] = useState(false)
+  const captured = useUpstreamState()
+  const via = captured ? captureVia(captured) : null
   const [created, setCreated] = useState<WatchCreated | null>(null)
 
   useEffect(() => {
@@ -72,15 +76,15 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
           }}
         />
       )}
-      {!ready && <p className="muted small">Watches run in Sideglass Cloud. Sign in from Settings to watch a request.</p>}
+      {!ready && <p className="muted small">Sideglass Cloud re-sends this request on a schedule and tells you when the answer changes, even when this computer is off. Sign in from Settings to start.</p>}
       {ready && created && (
         <div className="watch-done">
           <span>
-            Watching <b>{created.name}</b>. The first response is the baseline. Add an email, Slack, or webhook alert on the watches page to hear
-            about changes.
+            Watching <b>{created.name}</b> in Sideglass Cloud. The first answer is the baseline. Add an email, Slack, or webhook alert in the
+            dashboard to hear about changes.
           </span>
           <button type="button" className="primary" onClick={() => void window.api.openWatcher()}>
-            Open watches and alerts
+            Open dashboard
           </button>
           <button type="button" onClick={() => setCreated(null)}>
             Watch again
@@ -111,9 +115,23 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
             <input value={ignore} placeholder="timestamp, requestId" spellCheck={false} onChange={(e) => setIgnore(e.target.value)} />
           </label>
           <p className="muted small">
-            Sideglass Cloud sends this request on the schedule with its captured headers, including any login token or cookie. Your plan sets the
-            fastest check and how many watches you can have.
+            Sideglass Cloud sends this request exactly as the phone did, on this schedule, around the clock. This computer can be off. You see every
+            change in your dashboard.
           </p>
+          <p className="small" data-testid="watch-exit">
+            Calls from: <b>Sideglass Cloud (Cloudflare)</b>{' '}
+            <a href="#" onClick={(e) => { e.preventDefault(); setChanging(!changing) }}>Change</a>
+            {via && <span className="muted"> · captured via {via.via}</span>}
+          </p>
+          {changing && (
+            <div className="watch-exits muted small">
+              <label><input type="radio" checked readOnly /> Sideglass Cloud (default): runs on Cloudflare, works with the computer off.</label>
+              <label title="Needs a relay we run, because Cloudflare Workers cannot use a SOCKS or HTTP proxy. Waiting for approval."><input type="radio" disabled /> Same exit as the phone (coming soon)</label>
+            </div>
+          )}
+          {via?.differs && (
+            <p className="muted small">The phone went out through a different exit, so responses may differ by location.</p>
+          )}
           {error && <p className="save-error">{error}</p>}
           <div className="save-actions">
             <button type="button" className="primary" disabled={busy || !name.trim()} onClick={() => void submit()}>
@@ -134,7 +152,7 @@ export function WatchersButton() {
   const [error, setError] = useState('')
   return (
     <button
-      title={error || 'Open your watches, their changes, and alert channels in Sideglass Cloud'}
+      title={error || 'Open your Sideglass Cloud dashboard: watches, changes, and alerts'}
       onClick={() => void window.api.openWatcher().then(() => setError(''), (e: Error) => setError(e.message))}
     >
       Watchers

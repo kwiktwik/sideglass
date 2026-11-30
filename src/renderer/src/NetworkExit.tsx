@@ -39,6 +39,17 @@ export function exitLabel(state: UpstreamState): string {
   return `${flag(exit.country)} ${exit.ip}${exit.city ? ` · ${exit.city}` : ''}`.trim()
 }
 
+/**
+ * How the phone's traffic leaves, for the Watch panel. A cloud watch always calls from Cloudflare, so it
+ * differs from every phone path: Direct, an exit that is up (even before the IP lookup), or one still connecting.
+ */
+export function captureVia(state: UpstreamState): { via: string; differs: boolean } {
+  if (state.state === 'off') return { via: 'Direct', differs: true }
+  if (state.state === 'up') return { via: exitLabel(state) || 'exit (IP unknown)', differs: true }
+  if (state.state === 'connecting') return { via: 'exit (connecting)', differs: true }
+  return { via: 'exit (down)', differs: true }
+}
+
 /** Top-bar text. An open exit with no IP lookup yet is not "down". */
 export function badgeText(state: UpstreamState): string | null {
   if (state.state === 'off') return null
@@ -127,13 +138,13 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
   return (
     <div className="network-exit">
       <p className="muted">
-        Where the phone’s traffic leaves this computer. Servers see this IP and country, so use it to test an app as if
-        the phone were somewhere else. Applies at once; the phone keeps running.
+        Optional, and most people leave it on Direct. It sets where the phone’s own traffic goes out, to test an app as
+        if the phone were in another country. Cloud watches are not affected. Applies at once; the phone keeps running.
       </p>
       <div className="exit-kinds">
         <label className="check">
           <input type="radio" name="network-exit" checked={kind === 'direct'} onChange={() => setKind('direct')} />{' '}
-          Directly from this computer
+          Direct (default)
         </label>
         <label className="check">
           <input type="radio" name="network-exit" checked={kind === 'ssh'} onChange={() => setKind('ssh')} /> Through

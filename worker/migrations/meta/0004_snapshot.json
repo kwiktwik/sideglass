@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "8b3ee506-54bd-4a91-808f-3bdb561e084b",
+  "id": "0905b12e-add7-49cc-9631-27708132f484",
   "prevId": "db49a5fc-01ea-4bbf-99f3-24038d8329a5",
   "tables": {
     "admin_actions": {
@@ -1509,13 +1509,6 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
-        },
-        "exit": {
-          "name": "exit",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
         }
       },
       "indexes": {
@@ -1692,12 +1685,13 @@
           "notNull": false,
           "autoincrement": false
         },
-        "country": {
-          "name": "country",
+        "exit": {
+          "name": "exit",
           "type": "text",
           "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
+          "notNull": true,
+          "autoincrement": false,
+          "default": "'cloud'"
         }
       },
       "indexes": {

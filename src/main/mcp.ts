@@ -25,6 +25,7 @@ import type { Adb } from './adb'
 import type { VersionPick } from './controller'
 import { versionDiffJson, versionDiffMarkdown, versionDiffName } from './version-diff'
 import { profileJson, profileMarkdown, profileName } from './app-profile'
+import { reportMarkdown, reportName, reportPdf } from './report-export'
 import { describeMap } from './screen-map'
 import { parseUiDump, type UiNode } from './ui-dump'
 
@@ -1141,6 +1142,44 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         const json = await artifacts.save(`${name}.json`, (path) => writeFileSync(path, profileJson(profile, at)))
         const markdown = await artifacts.save(`${name}.md`, (path) => writeFileSync(path, profileMarkdown(profile, at)))
         return { content: [{ type: 'text' as const, text: JSON.stringify({ json, markdown }, null, 2) }, { type: 'text' as const, text: body }] }
+      }),
+  )
+
+  server.registerTool(
+    'report',
+    {
+      description:
+        'A privacy or security report built from this session\'s captured requests and, when given, the app\'s APK. privacy: every third-party host, ' +
+        'the SDK it belongs to, and the personal data (email, phone, advertising ID, location, device IDs) found in requests, each finding linking to the request ' +
+        'that shows it. security: cleartext HTTP calls, hosts that accept the Sideglass CA without pinning, secret-shaped strings in the APK, exported components, ' +
+        'debuggable and backup flags, each with a severity and a one-line fix. Findings come only from the evidence; `summary` is text you write about them, ' +
+        'shown apart and never adding a finding. export saves Markdown and PDF. client_name and logo_path (JPEG or PNG) brand the PDF and need the Team plan.',
+      inputSchema: {
+        kind: z.enum(['privacy', 'security']),
+        apk_paths: z.array(z.string()).optional().describe('The APK set (desktop: absolute paths; lab: upload ids)'),
+        installed_package: z.string().optional().describe('The copy installed on the phone now'),
+        first_party_hosts: z.array(z.string()).optional().describe('Host suffixes that are the app\'s own servers, e.g. api.example.com'),
+        summary: z.string().optional(),
+        format: z.enum(['markdown', 'json']).optional().describe('Default markdown'),
+        export: z.boolean().optional(),
+        client_name: z.string().optional(),
+        logo_path: z.string().optional(),
+      },
+    },
+    ({ kind, apk_paths, installed_package, first_party_hosts, summary, format, export: save, client_name, logo_path }) =>
+      guarded(async () => {
+        if (apk_paths?.length && installed_package) throw new Error('Give at most one of apk_paths, installed_package.')
+        const apk = apk_paths?.length ? { apks: artifacts.localFiles(apk_paths) } : installed_package ? { installed: installed_package } : undefined
+        const branding = await controller.reportBranding(
+          client_name || logo_path ? { ...(client_name ? { clientName: client_name } : {}), ...(logo_path ? { logo: { bytes: readFileSync(artifacts.localFiles([logo_path])[0]!) } } : {}) } : undefined,
+        )
+        const report = await controller.report({ kind, ...(apk ? { apk } : {}), ...(first_party_hosts ? { firstPartyHosts: first_party_hosts } : {}), ...(summary ? { summary } : {}) })
+        const body = format === 'json' ? JSON.stringify(report, null, 2) : reportMarkdown(report, branding)
+        if (!save) return text(body)
+        const name = reportName(report)
+        const markdown = await artifacts.save(`${name}.md`, (path) => writeFileSync(path, reportMarkdown(report, branding)))
+        const pdf = await artifacts.save(`${name}.pdf`, (path) => writeFileSync(path, reportPdf(report, branding)))
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ markdown, pdf }, null, 2) }, { type: 'text' as const, text: body }] }
       }),
   )
 

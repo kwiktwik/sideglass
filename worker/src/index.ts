@@ -43,7 +43,7 @@ interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void
 }
 
-const DEFAULT_ORIGIN = 'https://sideglass-worker.kwiktwik-ai.workers.dev'
+const DEFAULT_ORIGIN = 'https://sideglass.kwiktwik.com'
 
 /**
  * One service per request or cron run. It holds no state between them; D1 does. Watch writes

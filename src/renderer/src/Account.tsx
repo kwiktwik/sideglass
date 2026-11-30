@@ -150,8 +150,9 @@ export function AccountSettings() {
       <h3>Sideglass Cloud</h3>
       {!account.signedIn && (
         <div className="account">
-          <p className="muted">The app keeps working with no account. Sign in to use Sideglass Cloud watches, tracked apps, and share links.</p>
-          {!account.billingEnabled && <p className="muted">Every Sideglass Cloud feature is included for now.</p>}
+          <p>Watch any API your phone calls, and hear when it changes. Watches run in Sideglass Cloud around the clock, so this computer and the phone can be off.</p>
+          <p className="muted">Everything is in one dashboard: your watches, what changed, and your alerts. Sign in to start. The app works without an account.</p>
+          {!account.billingEnabled && <p className="muted">Free during early access.</p>}
           {device ? (
             <p>
               Approve <b>{device.userCode}</b> in the browser. This page updates when you do.
@@ -169,7 +170,8 @@ export function AccountSettings() {
             <b>{account.email}</b> · {account.planName}
             {account.billingStatus && account.billingStatus !== 'active' ? ` (${account.billingStatus})` : ''}
           </p>
-          {!account.billingEnabled && <p className="muted">Every Sideglass Cloud feature is included for now.</p>}
+          <p className="muted">Your watches run in Sideglass Cloud around the clock, even when this computer is off.</p>
+          {!account.billingEnabled && <p className="muted">Free during early access.</p>}
           <Bar label="Watches" used={account.usage.watches} limit={account.limits.watches} />
           <Bar label="Tracked apps" used={account.usage.trackedApps} limit={account.limits.trackedApps} />
           {account.offline && <p className="muted">Offline. Last updated {when(account.fetchedAt)}.</p>}
@@ -215,9 +217,14 @@ export function AccountSettings() {
             </>
           )}
           <div className="save-actions">
-            <button type="button" onClick={() => void window.api.accountPortal().catch((reason: Error) => setError(reason.message))}>
-              Manage plan
+            <button type="button" className="primary" onClick={() => void window.api.openWatcher().catch((reason: Error) => setError(reason.message))}>
+              Open dashboard
             </button>
+            {account.billingEnabled && (
+              <button type="button" onClick={() => void window.api.accountPortal().catch((reason: Error) => setError(reason.message))}>
+                Manage plan
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>

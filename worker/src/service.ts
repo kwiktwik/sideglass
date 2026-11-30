@@ -29,7 +29,7 @@ import type {
   Workspace,
 } from './model'
 import type { AuthApi, AuthCredential } from './auth'
-import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
+import { DEFAULT_PLANS, callsFrom, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
 import { alarmFor, scheduledStore, type WatchScheduler } from './scheduler'
 import type { Store } from './store'
@@ -1165,6 +1165,7 @@ export class CloudService {
       pauseDetail: null,
       authFails: 0,
       nextRunAt: this.now(),
+      exit: this.parseExit(body.exit),
       streakPaths: null,
       streak: 0,
       suggestIgnoreKeys: null,
@@ -1181,6 +1182,23 @@ export class CloudService {
   async listWatches(principal: Principal) {
     this.assertOwner(principal)
     return (await this.store.watches.list(principal.workspace.id)).map((watch) => this.publicWatch(watch, principal.workspace))
+  }
+
+  /** Only `cloud` is runnable today. `relay:<id>` is a valid shape but refused until a relay exists (KWIK-1130 proposal). */
+  private parseExit(input: unknown): string {
+    if (input === undefined || input === null || input === 'cloud') return 'cloud'
+    if (typeof input === 'string' && /^relay:[A-Za-z0-9_-]{1,64}$/.test(input)) {
+      throw new CloudError(400, 'exit', 'Calling through the same exit as the phone is not available yet. The watch can call from Sideglass Cloud.')
+    }
+    throw new CloudError(400, 'exit', 'Pick where the watch calls from: Sideglass Cloud.')
+  }
+
+  async setWatchExit(principal: Principal, watchId: string, input: unknown) {
+    this.assertOwner(principal)
+    const watch = await this.mustWatch(principal, watchId)
+    watch.exit = this.parseExit((input as { exit?: unknown } | null)?.exit)
+    await this.store.watches.put(watch)
+    return this.publicWatch(watch, principal.workspace)
   }
 
   async getWatch(principal: Principal, watchId: string) {
@@ -1805,6 +1823,8 @@ export class CloudService {
       url: watch.url,
       host: watch.host,
       everySeconds: watch.everySeconds,
+      exit: watch.exit,
+      callsFrom: callsFrom(watch.exit),
       ignoreKeys: watch.ignoreKeys,
       country: watch.country,
       headers: watch.headers.map((header) => ({ name: header.name, value: header.preview })),

@@ -44,6 +44,8 @@ const ATTR_IDS: Record<number, string> = {
   0x01010009: 'protectionLevel',
   0x0101000e: 'enabled',
   0x0101000f: 'debuggable',
+  0x01010280: 'allowBackup',
+  0x010104ec: 'usesCleartextTraffic',
   0x01010026: 'mimeType',
   0x01010027: 'scheme',
   0x01010028: 'host',

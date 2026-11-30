@@ -157,6 +157,8 @@ export interface Watch {
   pauseDetail: string | null
   authFails: number
   nextRunAt: number
+  /** Where the watch calls from: `cloud` (Cloudflare) or `relay:<id>` (a relay that forwards through the phone's exit). */
+  exit: string
   /** Diff paths that repeated. Three in a row means we suggest them as ignore keys. */
   streakPaths: string[] | null
   streak: number
