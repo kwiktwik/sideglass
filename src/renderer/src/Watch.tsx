@@ -72,15 +72,15 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
           }}
         />
       )}
-      {!ready && <p className="muted small">Watches run in Sideglass Cloud. Sign in from Settings to watch a request.</p>}
+      {!ready && <p className="muted small">Sideglass Cloud re-sends this request on a schedule and tells you when the answer changes, even when this computer is off. Sign in from Settings to start.</p>}
       {ready && created && (
         <div className="watch-done">
           <span>
-            Watching <b>{created.name}</b>. The first response is the baseline. Add an email, Slack, or webhook alert on the watches page to hear
-            about changes.
+            Watching <b>{created.name}</b> in Sideglass Cloud. The first answer is the baseline. Add an email, Slack, or webhook alert in the
+            dashboard to hear about changes.
           </span>
           <button type="button" className="primary" onClick={() => void window.api.openWatcher()}>
-            Open watches and alerts
+            Open dashboard
           </button>
           <button type="button" onClick={() => setCreated(null)}>
             Watch again
@@ -111,8 +111,8 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
             <input value={ignore} placeholder="timestamp, requestId" spellCheck={false} onChange={(e) => setIgnore(e.target.value)} />
           </label>
           <p className="muted small">
-            Sideglass Cloud sends this request on the schedule with its captured headers, including any login token or cookie. Your plan sets the
-            fastest check and how many watches you can have.
+            Sideglass Cloud sends this request exactly as the phone did, on this schedule, around the clock. This computer can be off. You see every
+            change in your dashboard.
           </p>
           {error && <p className="save-error">{error}</p>}
           <div className="save-actions">
@@ -134,7 +134,7 @@ export function WatchersButton() {
   const [error, setError] = useState('')
   return (
     <button
-      title={error || 'Open your watches, their changes, and alert channels in Sideglass Cloud'}
+      title={error || 'Open your Sideglass Cloud dashboard: watches, changes, and alerts'}
       onClick={() => void window.api.openWatcher().then(() => setError(''), (e: Error) => setError(e.message))}
     >
       Watchers

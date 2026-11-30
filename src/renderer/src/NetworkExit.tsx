@@ -123,13 +123,13 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
   return (
     <div className="network-exit">
       <p className="muted">
-        Where the phone’s traffic leaves this computer. Servers see this IP and country, so use it to test an app as if
-        the phone were somewhere else. Applies at once; the phone keeps running.
+        Optional, and most people leave it on Direct. It sets where the phone’s own traffic goes out, to test an app as
+        if the phone were in another country. Cloud watches are not affected. Applies at once; the phone keeps running.
       </p>
       <div className="exit-kinds">
         <label className="check">
           <input type="radio" name="network-exit" checked={kind === 'direct'} onChange={() => setKind('direct')} />{' '}
-          Directly from this computer
+          Direct (default)
         </label>
         <label className="check">
           <input type="radio" name="network-exit" checked={kind === 'ssh'} onChange={() => setKind('ssh')} /> Through
