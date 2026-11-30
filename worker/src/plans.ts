@@ -22,10 +22,13 @@ export interface PlanRecord {
   alertsPerHour: number
   /** Cloud phones. Zero means the desktop prompt stays until they upgrade. */
   phones: number
+  /** Phone minutes a workspace may use per calendar month (UTC). Plans saved before this field read as 0. */
+  phoneMinutes?: number
   shareLinks: boolean
 }
 
 export interface PlanLimits extends PlanRecord {
+  phoneMinutes: number
   listingEveryMs: number
 }
 
@@ -36,7 +39,7 @@ const COUNTS = ['priceUsdMonthPerUser', 'watches', 'minIntervalSeconds', 'tracke
 export const DEFAULT_PLANS = validPlans(defaults)
 
 export function limitsFrom(record: PlanRecord): PlanLimits {
-  return { ...record, listingEveryMs: record.listing === 'daily' ? DAY : 7 * DAY }
+  return { ...record, phoneMinutes: record.phoneMinutes ?? 0, listingEveryMs: record.listing === 'daily' ? DAY : 7 * DAY }
 }
 
 /** Free, Pro and Team, once each, with whole non-negative numbers. Throws a sentence naming the bad field. */
@@ -51,6 +54,8 @@ export function validPlans(input: unknown): PlanRecord[] {
       const value = plan[key]
       if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) throw new Error(`Plan ${id}: ${key} must be a whole number, 0 or more.`)
     }
+    const minutes = plan.phoneMinutes ?? 0
+    if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 0) throw new Error(`Plan ${id}: phoneMinutes must be a whole number, 0 or more.`)
     if ((plan.minIntervalSeconds as number) < 10) throw new Error(`Plan ${id}: minIntervalSeconds cannot be under 10.`)
     if (plan.listing !== 'daily' && plan.listing !== 'weekly') throw new Error(`Plan ${id}: listing must be daily or weekly.`)
     if (typeof plan.shareLinks !== 'boolean') throw new Error(`Plan ${id}: shareLinks must be true or false.`)
@@ -65,6 +70,7 @@ export function validPlans(input: unknown): PlanRecord[] {
       historyDays: plan.historyDays as number,
       alertsPerHour: plan.alertsPerHour as number,
       phones: plan.phones as number,
+      phoneMinutes: minutes,
       shareLinks: plan.shareLinks,
     }
   })

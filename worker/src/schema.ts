@@ -301,3 +301,17 @@ export const adminActions = sqliteTable('admin_actions', {
   workspaceId: text('workspace_id'),
   detail: text('detail').notNull(),
 }, (t) => [index('admin_actions_workspace').on(t.workspaceId, t.at), index('admin_actions_at').on(t.at)])
+
+/** Cloud phone sessions: what a workspace rented, and the heartbeats that meter its minutes (P4-03, P4-04). */
+export const phoneSessions = sqliteTable('phone_sessions', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  host: text('host').notNull(),
+  slot: integer('slot').notNull(),
+  openedAt: integer('opened_at').notNull(),
+  lastBeatAt: integer('last_beat_at').notNull(),
+  endedAt: integer('ended_at'),
+  endReason: text('end_reason'),
+  leaseUntil: integer('lease_until').notNull(),
+  releasedAt: integer('released_at'),
+}, (t) => [index('phone_sessions_workspace').on(t.workspaceId, t.openedAt), index('phone_sessions_open').on(t.endedAt)])

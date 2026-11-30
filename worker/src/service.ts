@@ -8,6 +8,7 @@ import { EXIT_IP_HEADER, type GeoExits } from './exits'
 import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from '../../src/shared-geo'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
+import { Phones, type Allowance, type HeartbeatReply, type PhoneHost, type PhoneTokens } from './phones'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
   AdminAction,
@@ -137,6 +138,10 @@ export interface CloudDeps {
   deletionQueue?: DeletionQueue
   /** R2: account exports. Without one, an export is returned in the response. */
   bucket?: ExportBucket
+  /** Ed25519 JWK (d and x) that signs cloud phone tokens. The Worker secret SIDEGLASS_PHONE_SIGNING_KEY. */
+  phoneKey?: string
+  /** Lab hosts that run cloud phones. Without them no phone can be opened. */
+  phoneHosts?: PhoneHost[]
 }
 
 export interface DeletionQueue {
@@ -151,7 +156,7 @@ export interface ExportBucket {
   list(options: { prefix: string; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>
 }
 
-type Job = 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest'
+type Job = 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest' | 'phones'
 
 export class CloudService {
   readonly store: Store
@@ -176,6 +181,7 @@ export class CloudService {
   readonly exits: GeoExits | null
   readonly deletionQueue: DeletionQueue | null
   readonly bucket: ExportBucket | null
+  readonly phones: Phones
 
   constructor(deps: CloudDeps) {
     if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
@@ -184,6 +190,7 @@ export class CloudService {
     this.store = deps.scheduler ? scheduledStore(deps.store, deps.scheduler) : deps.store
     this.deletionQueue = deps.deletionQueue ?? null
     this.bucket = deps.bucket ?? null
+    this.phones = new Phones(this.store, () => this.now(), deps.phoneKey, deps.phoneHosts ?? [])
     this.mailer = deps.mailer ?? null
     this.auth = deps.auth ?? null
     this.billing = deps.billing ?? null
@@ -520,6 +527,7 @@ export class CloudService {
         historyDays: limits.historyDays,
         alertsPerHour: limits.alertsPerHour,
         phones: limits.phones,
+        phoneMinutes: limits.phoneMinutes,
         shareLinks: limits.shareLinks,
       },
       usage: {
@@ -527,6 +535,7 @@ export class CloudService {
         activeWatches: watches.filter((watch) => !watch.paused && !principal.workspace.suspendedAt).length,
         trackedApps: apps.length,
         activeApps: apps.filter((app) => !app.paused && !principal.workspace.suspendedAt).length,
+        phoneMinutes: await this.phones.usedMinutes(principal.workspace.id),
       },
       paused: {
         watches: watches.filter((watch) => watch.paused || principal.workspace.suspendedAt).map((watch) => ({ id: watch.id, name: watch.name, reason: this.pauseText(watch, principal.workspace) })),
@@ -535,6 +544,45 @@ export class CloudService {
       phonesRunning: await this.phonesRunning(principal.workspace, view.plan),
       asOf: this.now(),
     }
+  }
+
+  // --- cloud phones (P4-01 to P4-04) ---
+
+  private async phoneAllowance(workspace: Workspace): Promise<Allowance> {
+    const view = await this.reconcile(workspace)
+    const limits = await this.limitsOf(view.plan)
+    return { phones: limits.phones, minutes: limits.phoneMinutes, running: await this.phonesRunning(workspace, view.plan) }
+  }
+
+  /** Rents a phone: checks the plan and the month's minutes, picks a free slot, and returns tokens for the lab. */
+  async openPhone(principal: Principal): Promise<PhoneTokens> {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    return this.phones.open(principal.workspace, await this.phoneAllowance(principal.workspace))
+  }
+
+  /** Fresh tokens for a phone in use. The 15-minute tokens are renewed this way while the phone is open. */
+  async refreshPhone(principal: Principal, id: string): Promise<PhoneTokens> {
+    this.assertOwner(principal)
+    return this.phones.refresh(principal.workspace, id, await this.phoneAllowance(principal.workspace))
+  }
+
+  async closePhone(principal: Principal, id: string) {
+    this.assertOwner(principal)
+    return this.phones.close(principal.workspace.id, id, 'closed by you')
+  }
+
+  /** The lab's heartbeat, authorised by the phone token alone. */
+  async phoneHeartbeat(authorization: string | null, input: Record<string, unknown>): Promise<HeartbeatReply> {
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
+    return this.phones.heartbeat(token, { host: input.host, phone: input.phone, state: input.state, reason: input.reason }, async (workspaceId) => {
+      const workspace = await this.store.workspaces.byId(workspaceId)
+      return workspace ? { workspace, allowance: await this.phoneAllowance(workspace) } : null
+    })
+  }
+
+  phoneKeys() {
+    return this.phones.publicKeys()
   }
 
   async checkout(principal: Principal, plan: unknown): Promise<{ url: string }> {
@@ -1630,7 +1678,7 @@ export class CloudService {
    */
   async cron(schedule: string, now = this.now()): Promise<{ skipped: boolean }> {
     const jobs: Job[] | undefined = {
-      [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms'] as Job[],
+      [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms', 'phones'] as Job[],
       [CRONS.hourly]: ['billing', 'purge', 'runs', 'exports'] as Job[],
       [CRONS.weekly]: ['digest'] as Job[],
     }[schedule]
@@ -1657,6 +1705,7 @@ export class CloudService {
       listings: () => this.fetchDueListings(now),
       watches: () => (this.scheduler ? this.resyncLateAlarms(now) : this.runDue(now)),
       alarms: () => this.resyncLateAlarms(now),
+      phones: () => this.phones.reap(),
       hosts: () => this.store.hosts.pruneHits(now - 60_000 + 1),
       'held alerts': () => this.flushHeld(now),
       runs: () => this.pruneRuns(now),

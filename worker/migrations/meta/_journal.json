@@ -43,6 +43,13 @@
       "when": 1796000001000,
       "tag": "0005_geo_exits",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796034673759,
+      "tag": "0006_phone_sessions",
+      "breakpoints": true
     }
   ]
 }

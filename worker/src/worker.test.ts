@@ -23,6 +23,8 @@ import { WatchAlarmCore, durableScheduler, type AlarmStorage } from './scheduler
 import type { ExportBucket } from './service'
 import { DEFAULT_FINGERPRINTS } from './sdk'
 import { DEFAULT_PLANS, validPlans } from './plans'
+import { BEAT_LIVE_MS, parsePhoneHosts } from './phones'
+import { newPhoneKey, verifyPhoneToken } from '../../src/shared-phone-token'
 
 const legal = { ...LEGAL }
 
@@ -70,7 +72,7 @@ async function patchWatch(cloud: CloudService, workspaceId: string, id: string, 
   await cloud.store.watches.put({ ...(await watchRow(cloud, workspaceId, id)), ...patch })
 }
 
-function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) => Promise<string[]> = async () => ['93.184.216.34']) {
+function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) => Promise<string[]> = async () => ['93.184.216.34'], extra: Partial<CloudDeps> = {}) {
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const billing = new HmacBilling(SECRET, 'https://billing.test')
@@ -88,6 +90,7 @@ function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) 
     hostRpm,
     enforcePlans: true,
     auth,
+    ...extra,
   })
   return { cloud, mailer, clock, billing, auth }
 }
@@ -695,8 +698,8 @@ test('entitlements and every limit come from the stored plan records, so a data 
   const first = await (await call('/v1/workspaces/current/entitlements', { headers: auth })).json()
   assert.equal(first.plan, 'free')
   assert.equal(first.priceUsdMonthPerUser, 0)
-  assert.deepEqual(first.limits, { watches: 3, minIntervalSeconds: 3600, trackedApps: 2, listing: 'weekly', historyDays: 7, alertsPerHour: 5, phones: 0, shareLinks: false })
-  assert.deepEqual(first.usage, { watches: 0, activeWatches: 0, trackedApps: 0, activeApps: 0 })
+  assert.deepEqual(first.limits, { watches: 3, minIntervalSeconds: 3600, trackedApps: 2, listing: 'weekly', historyDays: 7, alertsPerHour: 5, phones: 0, phoneMinutes: 0, shareLinks: false })
+  assert.deepEqual(first.usage, { watches: 0, activeWatches: 0, trackedApps: 0, activeApps: 0, phoneMinutes: 0 })
   await watch('one')
   await watch('two')
   assert.equal((await cloud.entitlements(who)).usage.watches, 2)
@@ -2522,6 +2525,9 @@ const ROUTES: Record<string, Isolation> = {
   'POST /device/approve': 'public',
   'POST /logout': 'public',
   'GET /legal/terms': 'public',
+  'GET /.well-known/sideglass-phone-keys.json': 'public',
+  // The lab's heartbeat: the signed phone token is the credential (see the phone heartbeat test).
+  'POST /cloud/heartbeat': 'public',
   'GET /legal/privacy': 'public',
   'GET /legal/acceptable-use': 'public',
   'GET /s/:id': 'public',
@@ -2594,6 +2600,10 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/rules': 'signed-in',
   'PUT /v1/workspaces/current/rules': 'signed-in',
   'POST /v1/workspaces/current/shares': 'signed-in',
+  // Phones are reached by session id, scoped to the caller's workspace in the store; see the phone test for B on A's id.
+  'POST /v1/workspaces/current/phones': 'signed-in',
+  'POST /v1/workspaces/current/phones/:id/refresh': 'signed-in',
+  'DELETE /v1/workspaces/current/phones/:id': 'signed-in',
   'DELETE /v1/workspaces/current/tokens/:id': { byId: 'token' },
   'GET /v1/workspaces/current/apps/:id': { byId: 'app' },
   'GET /dashboard/apps/:id': { byId: 'app' },
@@ -2827,4 +2837,200 @@ test('a watch calls from Sideglass Cloud by default; a relay exit is refused, an
   assert.equal((await cloud.setWatchExit(whoA, watch.id, { exit: 'cloud' })).exit, 'cloud')
   await assert.rejects(() => cloud.setWatchExit(whoA, watch.id, { exit: 'relay:abc' }), /not available yet/)
   await assert.rejects(() => cloud.setWatchExit(whoB, watch.id, { exit: 'cloud' }), /No such watch/)
+})
+
+const PHONE_HOSTS = parsePhoneHosts('[{"id":"https://lab1.test","slots":[1,2]}]')
+
+async function phoneSetup(plan: 'pro' | 'team' | 'free' = 'pro') {
+  const key = await newPhoneKey()
+  const env = setup(undefined, 100, undefined, { phoneKey: key.privateKey, phoneHosts: PHONE_HOSTS })
+  const session = await signUp(env.cloud, env.mailer, `phone-${plan}@example.com`)
+  const who = await env.cloud.principalFromToken(session.token)
+  if (plan !== 'free') {
+    const bought = { id: `evt_${plan}`, occurredAt: env.clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan, customerId: 'cus' }
+    await env.cloud.ingestWebhook(JSON.stringify(bought), await env.billing.sign(JSON.stringify(bought)))
+  }
+  return { ...env, who, key, session }
+}
+
+const beat = (cloud: CloudService, token: string, tokens: { host: string; slot: number }, state = 'running') =>
+  cloud.phoneHeartbeat(`Bearer ${token}`, { host: tokens.host, phone: tokens.slot, state })
+
+test('a Pro workspace opens a phone with a signed token the lab verifies with the public key only (P4-01, P4-02)', async () => {
+  const { cloud, clock, who, key } = await phoneSetup('pro')
+  const phone = await cloud.openPhone(who)
+  assert.equal(phone.host, 'https://lab1.test')
+  assert.equal(phone.url, `https://lab1.test/d/${phone.slot}/`)
+  assert.equal(phone.minutesLeft, 300)
+  const keys = (await cloud.phoneKeys()).keys.map((k) => k.x)
+  assert.deepEqual(keys, [key.publicX])
+  const ui = await verifyPhoneToken(keys, phone.uiToken, clock.t)
+  assert.ok(ui.ok && ui.claims.scope === 'ui' && ui.claims.ws === who.workspace.id && ui.claims.phone === phone.slot && ui.claims.jti === phone.id)
+  const mcp = await verifyPhoneToken(keys, phone.mcpToken, clock.t)
+  assert.ok(mcp.ok && mcp.claims.scope === 'mcp')
+  // Expiry, a tampered body and another key are all refused.
+  assert.deepEqual(await verifyPhoneToken(keys, phone.uiToken, clock.t + 16 * 60_000), { ok: false, reason: 'expired' })
+  const [head, body, sig] = phone.uiToken.split('.')
+  const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body, 'base64url').toString()), ws: 'ws_other' })).toString('base64url')
+  assert.deepEqual(await verifyPhoneToken(keys, `${head}.${forged}.${sig}`, clock.t), { ok: false, reason: 'bad signature' })
+  assert.deepEqual(await verifyPhoneToken([(await newPhoneKey()).publicX], phone.uiToken, clock.t), { ok: false, reason: 'bad signature' })
+})
+
+test('free workspaces get no phone, and a plan runs only as many as it allows (P4-07)', async () => {
+  const free = await phoneSetup('free')
+  await assert.rejects(() => free.cloud.openPhone(free.who), /no cloud phones/)
+  const pro = await phoneSetup('pro')
+  const first = await pro.cloud.openPhone(pro.who)
+  await assert.rejects(() => pro.cloud.openPhone(pro.who), /1 phone at a time/)
+  await pro.cloud.closePhone(pro.who, first.id)
+  assert.ok(await pro.cloud.openPhone(pro.who))
+})
+
+test('without a signing key or hosts, phones are not offered', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'nophones@example.com')
+  await assert.rejects(async () => cloud.openPhone(await cloud.principalFromToken(session.token)), /not set up/)
+})
+
+test('two workspaces never share a slot, and a slot is only given on after the lab lets go (P4-05)', async () => {
+  const { cloud, mailer, billing, clock, who } = await phoneSetup('team')
+  const a = await cloud.openPhone(who)
+  const b = await cloud.openPhone(who)
+  assert.notEqual(a.slot, b.slot)
+  await assert.rejects(() => cloud.openPhone(who), /Every cloud phone is busy/)
+  const other = await signUp(cloud, mailer, 'second@example.com')
+  const otherWho = await cloud.principalFromToken(other.token)
+  const bought = { id: 'evt_pro2', occurredAt: clock.t, type: 'checkout.completed', workspaceId: otherWho.workspace.id, plan: 'pro', customerId: 'cus2' }
+  await cloud.ingestWebhook(JSON.stringify(bought), await billing.sign(JSON.stringify(bought)))
+  // Going quiet does not free it: the lab may still hold the phone until its token lease runs out.
+  clock.t += BEAT_LIVE_MS + 1
+  assert.equal(await cloud.phones.reap(), 0)
+  await assert.rejects(() => cloud.openPhone(otherWho), /Every cloud phone is busy/)
+  // Closing does not free it either, until the lab reports the rebuilt phone...
+  await cloud.closePhone(who, a.id)
+  await assert.rejects(() => cloud.openPhone(otherWho), /Every cloud phone is busy/)
+  const reported = await cloud.phoneHeartbeat(`Bearer ${a.uiToken}`, { host: a.host, phone: a.slot, state: 'ended' })
+  assert.deepEqual(reported, { ok: false, stop: 'ended', revoke: [a.id] })
+  assert.equal((await cloud.openPhone(otherWho)).slot, a.slot)
+  // ...and a quiet session is released once its lease has passed.
+  clock.t += 16 * 60_000
+  assert.equal(await cloud.phones.reap(), 2)
+  assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, b.id))?.endReason, 'no heartbeat')
+  assert.ok(await cloud.openPhone(who))
+})
+
+test('an old session cannot come back next to a new one, and its end can be reported on an expired token (P4-04, P4-05)', async () => {
+  const { cloud, clock, who } = await phoneSetup('team')
+  const old = await cloud.openPhone(who)
+  const second = await cloud.openPhone(who)
+  clock.t += 20 * 60_000
+  // Tokens have expired; the lab still reports the phone ended, and the slot frees.
+  assert.deepEqual(await cloud.phoneHeartbeat(`Bearer ${old.uiToken}`, { host: old.host, phone: old.slot, state: 'ended', reason: 'token expired' }), { ok: false, stop: 'ended', revoke: [old.id] })
+  const taken = await cloud.openPhone(who)
+  assert.equal(taken.slot, old.slot)
+  // A late running heartbeat for the old session only gets "stop", and refresh is refused.
+  const live = await cloud.refreshPhone(who, second.id)
+  assert.equal((await cloud.phoneHeartbeat(`Bearer ${live.uiToken}`, { host: second.host, phone: second.slot, state: 'running' })).ok, true)
+  // The old token is expired, and with the old session ended it could only ever get "stop".
+  await assert.rejects(() => cloud.phoneHeartbeat(`Bearer ${old.uiToken}`, { host: old.host, phone: old.slot, state: 'running' }), /expired/)
+  await assert.rejects(() => cloud.refreshPhone(who, old.id), /has ended/)
+  const row = await cloud.store.phoneSessions.get(who.workspace.id, old.id)
+  assert.equal(row?.endedAt !== null && row?.releasedAt !== null, true)
+})
+
+test('two opens at once cannot go past the plan cap on two free slots (P4-07)', async () => {
+  const { cloud, who } = await phoneSetup('pro')
+  const results = await Promise.allSettled([cloud.openPhone(who), cloud.openPhone(who)])
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.equal((await cloud.store.phoneSessions.open(who.workspace.id)).length, 1)
+})
+
+test('two opens at once cannot both take the last slot (P4-05)', async () => {
+  const key = await newPhoneKey()
+  const { cloud, mailer, billing, clock } = setup(undefined, 100, undefined, { phoneKey: key.privateKey, phoneHosts: parsePhoneHosts('[{"id":"https://lab1.test","slots":[1]}]') })
+  const session = await signUp(cloud, mailer, 'race@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const bought = { id: 'evt_team_r', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan: 'team', customerId: 'cus' }
+  await cloud.ingestWebhook(JSON.stringify(bought), await billing.sign(JSON.stringify(bought)))
+  const results = await Promise.allSettled([cloud.openPhone(who), cloud.openPhone(who), cloud.openPhone(who)])
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.equal((await cloud.store.phoneSessions.open()).length, 1)
+})
+
+test('heartbeats meter whole minutes and stop the phone at the plan limit (P4-03, P4-04, P4-07)', async () => {
+  const { cloud, clock, who } = await phoneSetup('pro')
+  const phone = await cloud.openPhone(who)
+  clock.t += 60_000
+  assert.deepEqual(await beat(cloud, phone.uiToken, phone), { ok: true, minutesLeft: 299 })
+  clock.t += 30_000
+  assert.deepEqual(await beat(cloud, phone.uiToken, phone), { ok: true, minutesLeft: 298 })
+  assert.equal((await cloud.entitlements(who)).usage.phoneMinutes, 2)
+  // 298 more minutes of beats use the rest up. Tokens last 15 minutes, so the browser refreshes them on the way.
+  let token = phone.uiToken
+  let reply: Awaited<ReturnType<typeof beat>> = { ok: true, minutesLeft: 298 }
+  for (let i = 0; i < 298 && reply.ok; i += 10) {
+    clock.t += Math.min(10, 298 - i) * 60_000
+    token = (await cloud.refreshPhone(who, phone.id).catch(() => ({ uiToken: token }))).uiToken
+    reply = await beat(cloud, token, phone)
+  }
+  assert.deepEqual(reply, { ok: false, stop: 'out of minutes', revoke: [phone.id] })
+  assert.deepEqual(await beat(cloud, token, phone), { ok: false, stop: 'out of minutes', revoke: [phone.id] })
+  await assert.rejects(() => cloud.openPhone(who), /No phone minutes left/)
+  // Next month the meter starts again.
+  clock.t = Date.parse('2026-07-01T00:00:01Z')
+  assert.ok(await cloud.openPhone(who))
+})
+
+test('a heartbeat needs a valid token for that host and slot, and the right session (X-02)', async () => {
+  const { cloud, clock, who } = await phoneSetup('team')
+  const phone = await cloud.openPhone(who)
+  await assert.rejects(() => cloud.phoneHeartbeat('Bearer nope', { host: phone.host, phone: phone.slot, state: 'running' }), /refused/)
+  await assert.rejects(() => cloud.phoneHeartbeat(null, { host: phone.host, phone: phone.slot, state: 'running' }), /refused/)
+  await assert.rejects(() => beat(cloud, phone.uiToken, { host: phone.host, slot: phone.slot + 1 }), /another phone/)
+  await assert.rejects(() => beat(cloud, phone.uiToken, { host: 'https://evil.test', slot: phone.slot }), /another phone/)
+  clock.t += 16 * 60_000
+  await assert.rejects(() => beat(cloud, phone.uiToken, phone), /expired/)
+})
+
+test('closing, suspending or going quiet ends billing and tells the lab to stop (P4-03, P4-06)', async () => {
+  const { cloud, clock, who, session } = await phoneSetup('team')
+  const closed = await cloud.openPhone(who)
+  clock.t += 2 * 60_000
+  assert.deepEqual(await cloud.closePhone(who, closed.id), { closed: true, minutes: 2 })
+  assert.deepEqual(await beat(cloud, closed.uiToken, closed), { ok: false, stop: 'closed by you', revoke: [closed.id] })
+  const quiet = await cloud.openPhone(who)
+  clock.t += 20 * 60_000
+  assert.equal(await cloud.phones.reap(), 1)
+  await assert.rejects(() => beat(cloud, quiet.uiToken, quiet), /expired/)
+  assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, quiet.id))?.endReason, 'no heartbeat')
+  // A quiet session is billed to its last beat, not to when it was noticed: the minimum of one minute here.
+  const used = (await cloud.entitlements(who)).usage.phoneMinutes
+  assert.equal(used, 3)
+  const live = await cloud.openPhone(who)
+  await cloud.suspend('admin-secret', who.workspace.id, 'abuse')
+  assert.deepEqual(await beat(cloud, live.uiToken, live), { ok: false, stop: 'workspace stopped', revoke: [live.id] })
+  await assert.rejects(async () => cloud.openPhone(await cloud.principalFromToken(session.token)), /suspended/)
+})
+
+test('the public keys are served for the labs and the phone routes check the session', async () => {
+  const { cloud, who, key } = await phoneSetup('pro')
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const keys = (await (await call('/.well-known/sideglass-phone-keys.json')).json()) as { keys: { x: string }[] }
+  assert.equal(keys.keys[0].x, key.publicX)
+  assert.equal((await call('/v1/workspaces/current/phones', { method: 'POST' })).status, 401)
+  const opened = await call('/v1/workspaces/current/phones', { method: 'POST', headers: { authorization: `Bearer ${(await cloud.createToken(who, 'cli')).token}` } })
+  assert.equal(opened.status, 201)
+  const phone = (await opened.json()) as { id: string; uiToken: string; host: string; slot: number }
+  const beatRes = await call('/cloud/heartbeat', { method: 'POST', headers: { authorization: `Bearer ${phone.uiToken}`, 'content-type': 'application/json' }, body: JSON.stringify({ host: phone.host, phone: phone.slot, state: 'running' }) })
+  assert.equal(beatRes.status, 200)
+  assert.equal(((await beatRes.json()) as { ok: boolean }).ok, true)
+})
+
+test('another workspace cannot refresh or close a phone it did not open (X-01)', async () => {
+  const { cloud, mailer, who } = await phoneSetup('pro')
+  const phone = await cloud.openPhone(who)
+  const other = await cloud.principalFromToken((await signUp(cloud, mailer, 'intruder@example.com')).token)
+  await assert.rejects(() => cloud.refreshPhone(other, phone.id), /has ended/)
+  await assert.rejects(() => cloud.closePhone(other, phone.id), /No such phone session/)
+  assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, phone.id))?.endedAt, null)
 })

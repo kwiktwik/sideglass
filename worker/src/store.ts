@@ -16,6 +16,7 @@ import type {
   DeviceGrant,
   HeldAlert,
   HostBackoff,
+  PhoneSession,
   SdkRule,
   Session,
   ShareLink,
@@ -208,6 +209,18 @@ export interface Store {
     list(): Promise<BlockRequest[]>
     countByEmail(email: string): Promise<number>
     add(request: BlockRequest): Promise<void>
+  }
+  phoneSessions: {
+    /** By its id, which only the worker's signed tokens carry: knowing a verified token is the authorisation. */
+    byId(id: string): Promise<PhoneSession | null>
+    get(workspaceId: string, id: string): Promise<PhoneSession | null>
+    /** Sessions opened at or after `since` (the month's meter). */
+    listSince(workspaceId: string, since: number): Promise<PhoneSession[]>
+    /** Not yet ended. One workspace's, or (scheduled) everyone's. */
+    open(workspaceId?: string): Promise<PhoneSession[]>
+    /** Slots in use: not released, and either not ended or still inside the lab's token lease. Everyone's. */
+    held(now: number): Promise<PhoneSession[]>
+    put(session: PhoneSession): Promise<void>
   }
   /** The admin audit log. Append-only: there is no update or delete. */
   adminActions: {
@@ -578,6 +591,15 @@ export function d1Store(binding: D1Database): Store {
       },
     },
 
+    phoneSessions: {
+      byId: async (id) => first(await db.select().from(t.phoneSessions).where(eq(t.phoneSessions.id, id))) ?? null,
+      get: async (workspaceId, id) => first(await db.select().from(t.phoneSessions).where(and(eq(t.phoneSessions.workspaceId, workspaceId), eq(t.phoneSessions.id, id)))) ?? null,
+      listSince: (workspaceId, since) => db.select().from(t.phoneSessions).where(and(eq(t.phoneSessions.workspaceId, workspaceId), gte(t.phoneSessions.openedAt, since))).orderBy(asc(t.phoneSessions.openedAt)),
+      open: (workspaceId) => db.select().from(t.phoneSessions).where(workspaceId === undefined ? isNull(t.phoneSessions.endedAt) : and(eq(t.phoneSessions.workspaceId, workspaceId), isNull(t.phoneSessions.endedAt))),
+      held: (now) => db.select().from(t.phoneSessions).where(and(isNull(t.phoneSessions.releasedAt), or(isNull(t.phoneSessions.endedAt), gt(t.phoneSessions.leaseUntil, now)))),
+      put: (session) => upsert(t.phoneSessions, session, t.phoneSessions.id, eq(t.phoneSessions.workspaceId, session.workspaceId)),
+    },
+
     adminActions: {
       add: async (action) => {
         await db.insert(t.adminActions).values(rowFor(t.adminActions, action))
@@ -606,6 +628,7 @@ export function d1Store(binding: D1Database): Store {
         db.delete(t.heldAlerts).where(eq(t.heldAlerts.workspaceId, workspaceId)),
         db.delete(t.digestMarks).where(eq(t.digestMarks.workspaceId, workspaceId)),
         db.delete(t.shareLinks).where(eq(t.shareLinks.workspaceId, workspaceId)),
+        db.delete(t.phoneSessions).where(eq(t.phoneSessions.workspaceId, workspaceId)),
         db.delete(t.sessions).where(eq(t.sessions.workspaceId, workspaceId)),
         db.delete(t.workspaces).where(eq(t.workspaces.id, workspaceId)),
       ])

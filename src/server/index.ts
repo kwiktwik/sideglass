@@ -11,11 +11,16 @@
  *                    e.g. SIDEGLASS_PHONE_1=usb:127.0.0.1:5555 for a Redroid container (root is detected).
  *                    The browser can switch it later (Settings), choosing from every device adb sees.
  *   SIDEGLASS_AUTOSTART=1  start each configured phone when the server starts
+ *   SIDEGLASS_CLOUD_PUBKEYS / SIDEGLASS_CLOUD_JWKS_URL  turn on Sideglass Cloud: accept per-phone tokens signed by
+ *                    sideglass-worker (Ed25519 public keys, comma-separated, or the worker's key list URL)
+ *   SIDEGLASS_CLOUD_HOST  this host's id in tokens (its public origin). SIDEGLASS_CLOUD_API  the worker origin (heartbeats)
+ *   SIDEGLASS_CLOUD_RECYCLE  command that rebuilds a phone's container from the clean image; `{slot}` is replaced
  *   SIDEGLASS_FILES  folders (":"-separated) whose files MCP agents may name by path, such as a
  *                    build artifacts folder. Uploads (POST /d/<n>/upload) always work.
  */
 import { timingSafeEqual } from 'node:crypto'
-import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
@@ -26,8 +31,10 @@ import { bearerMatches, handleMcpRequest, loadOrCreateToken } from '../main/mcp'
 import { appendLog, installQuietLog } from '../main/quiet'
 import { saveSettings } from '../main/settings'
 import type { PhoneMode } from '../shared'
+import { verifyPhoneToken } from '../shared-phone-token'
 import { decodeMessage } from '../shared-wire'
 import { Audits } from './audits'
+import { CloudGate, keySource, type Authz } from './cloud'
 import { cookieToken, labPage, loginPage } from './pages'
 import { Client, FILE_ID, newId, safeName, Slot } from './slot'
 
@@ -56,32 +63,85 @@ export function parsePhoneSpec(spec: string): { phone: PhoneMode; serial?: strin
   return { phone: kind, serial: kind === 'virtual' ? undefined : serial }
 }
 
+const cloudKeys = keySource({ pubkeys: process.env.SIDEGLASS_CLOUD_PUBKEYS, jwksUrl: process.env.SIDEGLASS_CLOUD_JWKS_URL })
 const fileDirs = (process.env.SIDEGLASS_FILES ?? '').split(':').filter(Boolean).map((dir) => resolve(dir))
 const slots = new Map<number, Slot>()
+
+/** The first-run phone from SIDEGLASS_PHONE_<n>, saved only when the slot has no choice yet. */
+function applyPhoneSpec(slot: Slot, n: number): void {
+  const spec = process.env[`SIDEGLASS_PHONE_${n}`]
+  if (!spec) return
+  const parsed = parsePhoneSpec(spec)
+  if (!parsed) throw new Error(`SIDEGLASS_PHONE_${n} must be virtual or usb[:serial]`)
+  // A saved virtual phone this computer cannot run (left by a failed setup) counts as unset.
+  const saved = slot.controller.settings()
+  // Only a first-run default: a choice made in the browser since then wins.
+  if (!saved.phone) {
+    const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
+    if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
+    saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
+  }
+}
+
 for (let n = 1; n <= slotCount; n++) {
   const slot = new Slot(n, home, `/d/${n}/`, (line) => log(`[phone ${n}] ${line}`), fileDirs)
-  const spec = process.env[`SIDEGLASS_PHONE_${n}`]
-  if (spec) {
-    const parsed = parsePhoneSpec(spec)
-    if (!parsed) throw new Error(`SIDEGLASS_PHONE_${n} must be virtual or usb[:serial]`)
-    // A saved virtual phone this computer cannot run (left by a failed setup) counts as unset.
-    const saved = slot.controller.settings()
-    // Only a first-run default: a choice made in the browser since then wins.
-    if (!saved.phone) {
-      const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
-      if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
-      saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
-    }
-  }
+  applyPhoneSpec(slot, n)
   slot.controller.init()
   slots.set(n, slot)
 }
-if (process.env.SIDEGLASS_AUTOSTART === '1') {
+// Cloud phones start when a customer opens one, after the slot has been rebuilt.
+if (process.env.SIDEGLASS_AUTOSTART === '1' && !cloudKeys) {
   for (const slot of slots.values()) {
     if (slot.controller.settings().phone) void slot.controller.start()
   }
 }
 const audits = new Audits(join(home, 'audits'))
+
+// Sideglass Cloud: per-phone tokens from the worker, metering heartbeats, a clean container per session.
+let cloud: CloudGate | null = null
+if (cloudKeys) {
+  const recycleCmd = process.env.SIDEGLASS_CLOUD_RECYCLE?.trim()
+  const hostId = process.env.SIDEGLASS_CLOUD_HOST?.trim()
+  // Without a rebuild step one customer's apps and files would reach the next, so the lab refuses to start.
+  if (!recycleCmd) throw new Error('SIDEGLASS_CLOUD_RECYCLE is required when Sideglass Cloud is on')
+  if (!hostId) throw new Error('SIDEGLASS_CLOUD_HOST is required when Sideglass Cloud is on')
+  // Every phone's MCP token could read these host folders, so customers' phones never share them.
+  if (fileDirs.length) throw new Error('SIDEGLASS_FILES cannot be set when Sideglass Cloud is on')
+  // Every slot is tied to its own Redroid (SIDEGLASS_PHONE_<n>=usb:<serial>), so a customer's window, agent
+  // and adb calls can never reach another slot's container on the same adb server.
+  for (const [n, slot] of slots) {
+    const parsed = parsePhoneSpec(process.env[`SIDEGLASS_PHONE_${n}`] ?? '')
+    if (parsed?.phone !== 'usb' || !parsed.serial) throw new Error(`SIDEGLASS_PHONE_${n}=usb:<serial> is required when Sideglass Cloud is on`)
+    slot.controller.pinSerial = parsed.serial
+  }
+  cloud = new CloudGate({
+    publicKeys: cloudKeys,
+    slots: [...slots.keys()],
+    hostId,
+    api: process.env.SIDEGLASS_CLOUD_API,
+    log,
+    stopPhone: async (n) => {
+      const slot = slots.get(n)
+      if (!slot) return
+      const current = slot.controller.session
+      slot.controller.session = null
+      await current?.stop(8_000).catch(() => undefined)
+      for (const client of slot.clients) client.ws.close(4001, 'session ended')
+    },
+    recycle: async (n) => {
+      const slot = slots.get(n)
+      if (!slot) return
+      // Everything the last customer left goes first, then the container is rebuilt from the clean image.
+      slot.wipe()
+      applyPhoneSpec(slot, n)
+      const [cmd, ...args] = recycleCmd.split(/\s+/).map((part) => part.replace('{slot}', String(n)))
+      await new Promise<void>((done, fail) => execFile(cmd, args, { timeout: 180_000 }, (error) => (error ? fail(error) : done())))
+    },
+  })
+  // No phone can be bound until its slot has been rebuilt in this process (also after a crash or a restart).
+  void cloud.start()
+  setInterval(() => void cloud?.tick(), 15_000).unref()
+}
 
 /** The built renderer (electron-vite puts it next to this file's folder). */
 const rendererDir = [join(__dirname, '../renderer'), join(process.cwd(), 'out', 'renderer')].find((d) => existsSync(join(d, 'index.html')))
@@ -118,6 +178,31 @@ function tokenMatches(given: string | null): boolean {
 /** The bearer header (agents, phones) or the sign-in cookie (browsers). */
 function authorized(req: IncomingMessage): boolean {
   return bearerMatches(req, token) || tokenMatches(cookieToken(req))
+}
+
+function cookieValue(req: IncomingMessage, name: string): string | null {
+  for (const part of (req.headers.cookie ?? '').split(';')) {
+    const [key, ...value] = part.trim().split('=')
+    if (key !== name) continue
+    try {
+      return decodeURIComponent(value.join('='))
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** A phone token from the bearer header (agents) or the sg_phone cookie (the browser window). */
+function phoneToken(req: IncomingMessage): string | null {
+  const header = req.headers.authorization ?? ''
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : cookieValue(req, 'sg_phone')
+}
+
+/** The per-phone token check for /d/<n>/... paths. Admin access is decided by the caller first. */
+async function phoneAccess(req: IncomingMessage, slotNumber: number, scope: 'ui' | 'mcp'): Promise<Authz> {
+  if (!cloud) return { ok: false, status: 401, reason: 'Missing or wrong token' }
+  return cloud.authorize(phoneToken(req), slotNumber, scope)
 }
 
 /** Browsers only: a WebSocket or form from another site must not ride on the cookie. */
@@ -218,7 +303,25 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     }
     return void res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' }).end(loginPage('That token is not right.'))
   }
-  if (!authorized(req)) {
+  const phonePath = /^\/d\/(\d+)(\/.*)?$/.exec(path)
+  if (path === '/cloud/login' && req.method === 'POST' && cloud) {
+    // The worker's dashboard posts the phone token here once; it becomes an HttpOnly cookie for that phone only.
+    const given = new URLSearchParams(await readText(req, 8192)).get('token')?.trim() ?? ''
+    const claims = await verifyPhoneToken(await cloudKeys!(), given, Date.now())
+    const access = claims.ok && claims.claims.scope === 'ui' ? await cloud.authorize(given, claims.claims.phone, 'ui') : null
+    if (!claims.ok || !access?.ok) return void res.writeHead(access && !access.ok ? access.status : 401, { 'Content-Type': 'text/plain' }).end('That phone token is not valid.')
+    const secure = req.headers['x-forwarded-proto'] === 'https' || Boolean(req.headers['cf-ray'])
+    res.writeHead(303, {
+      'Set-Cookie': `sg_phone=${encodeURIComponent(given)}; Path=/d/${claims.claims.phone}/; HttpOnly; SameSite=Strict; Max-Age=900${secure ? '; Secure' : ''}`,
+      Location: `/d/${claims.claims.phone}/`,
+    })
+    return void res.end()
+  }
+  if (!authorized(req) && phonePath && cloud) {
+    const access = await phoneAccess(req, Number(phonePath[1]), phonePath[2] === '/mcp' ? 'mcp' : 'ui')
+    if (!access.ok) return void res.writeHead(access.status, { 'Content-Type': 'text/plain' }).end(access.reason)
+    if (req.method !== 'GET' && !sameOrigin(req)) return void res.writeHead(403).end('Cross-site request refused')
+  } else if (!authorized(req)) {
     if (req.method === 'GET' && (req.headers.accept ?? '').includes('text/html')) return void res.writeHead(303, { Location: '/login' }).end()
     return void res.writeHead(401, { 'Content-Type': 'text/plain' }).end('Missing or wrong token')
   }
@@ -301,29 +404,32 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 })
 server.on('upgrade', (req, socket, head) => {
   const match = /^\/d\/(\d+)\/ws$/.exec(new URL(req.url ?? '/', 'http://lab').pathname)
   const slot = match ? slots.get(Number(match[1])) : undefined
-  if (!slot || !authorized(req) || !sameOrigin(req)) {
-    socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
-    return
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    const client = new Client(ws)
-    slot.clients.add(client)
-    ws.on('close', () => slot.clients.delete(client))
-    ws.on('message', (data, isBinary) => {
-      let message: { t?: string; id?: number; ch?: string; args?: unknown[] }
-      try {
-        message = decodeMessage(isBinary ? (data as Buffer) : data.toString()) as typeof message
-      } catch {
-        return
-      }
-      if (message.t !== 'invoke' || typeof message.id !== 'number' || typeof message.ch !== 'string') return
-      const id = message.id
-      slot
-        .invoke(client, message.ch, Array.isArray(message.args) ? message.args : [])
-        .then((value) => client.sendRaw({ t: 'result', id, ok: true, value: value ?? null }))
-        .catch((error: Error) => client.sendRaw({ t: 'result', id, ok: false, error: error.message }))
+  const refuse = () => socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
+  if (!slot || !sameOrigin(req)) return refuse()
+  const open = () =>
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const client = new Client(ws)
+      slot.clients.add(client)
+      ws.on('close', () => slot.clients.delete(client))
+      ws.on('message', (data, isBinary) => {
+        cloud?.touch(slot.slot)
+        let message: { t?: string; id?: number; ch?: string; args?: unknown[] }
+        try {
+          message = decodeMessage(isBinary ? (data as Buffer) : data.toString()) as typeof message
+        } catch {
+          return
+        }
+        if (message.t !== 'invoke' || typeof message.id !== 'number' || typeof message.ch !== 'string') return
+        const id = message.id
+        slot
+          .invoke(client, message.ch, Array.isArray(message.args) ? message.args : [])
+          .then((value) => client.sendRaw({ t: 'result', id, ok: true, value: value ?? null }))
+          .catch((error: Error) => client.sendRaw({ t: 'result', id, ok: false, error: error.message }))
+      })
     })
-  })
+  if (authorized(req)) return open()
+  if (!cloud) return refuse()
+  void phoneAccess(req, slot.slot, 'ui').then((access) => (access.ok ? open() : refuse()), refuse)
 })
 
 // Uploads and downloads last a day.
