@@ -181,7 +181,8 @@ export class UpstreamRoute extends EventEmitter {
   exitUsed(): GeoExitUsed | undefined {
     if (this.config.kind === 'direct') return undefined
     const exit = this.current.exit
-    const country = this.geoCountry ?? exit?.country
+    // The country the lookup saw wins: a proxy catalogued as DE that leaves elsewhere is recorded as where it left.
+    const country = exit?.country || this.geoCountry
     return country ? { country, ip: exit?.ip ?? null } : undefined
   }
 

@@ -2570,7 +2570,7 @@ function fakeExits(countries: string[], seen: { url: string; country: string }[]
   const price: Record<string, { amount: number; currency: string }> = { IN: { amount: 199, currency: 'INR' }, US: { amount: 2.99, currency: 'USD' }, DE: { amount: 2.99, currency: 'USD' } }
   return {
     countries: () => countries,
-    fetcher: (country: string): typeof fetch => async (input) => {
+    fetcher: (country: string, _resolve?: unknown): typeof fetch => async (input) => {
       seen.push({ url: String(input), country })
       if (country === 'JP') throw new TypeError('relay unreachable')
       return new Response(JSON.stringify({ title: 'Pro', price: price[country] }), { status: 200, headers: { 'x-sideglass-exit-ip': `198.51.100.${countries.indexOf(country) + 1}` } })
@@ -2638,4 +2638,55 @@ test('a watch in another workspace cannot be compared or moved (X-01)', async ()
   const made = await cloud.createWatch(a, { name: 'price', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
   await assert.rejects(() => cloud.compareWatch(b, made.id, ['IN', 'US']), /watch/i)
   await assert.rejects(() => cloud.setWatchCountry(b, made.id, 'US'), /watch/i)
+})
+
+test('relay exits: a relay failure is never the target answering, the exit IP comes from the envelope, and the Worker pins public addresses (review round 1)', async () => {
+  const { relayExits } = await import('./exits')
+  const sent: { url: string; body: Record<string, unknown>; auth: string | null }[] = []
+  let reply: () => Response = () => new Response('{}')
+  const send: typeof fetch = async (url, init) => {
+    sent.push({ url: String(url), body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get('authorization') })
+    return reply()
+  }
+  const exits = relayExits({ DE: 'https://relay-de.test/' }, 'sek', send)
+  const call = exits.fetcher('DE', async () => ['93.184.216.34'])
+  const envelope = (patch: Record<string, unknown>) => new Response(JSON.stringify({ status: 200, headers: {}, body: 'hi', exitIp: '198.51.100.9', ...patch }))
+
+  reply = () => envelope({ headers: { 'x-sideglass-exit-ip': '6.6.6.6', 'content-type': 'text/plain' } })
+  const ok = await call('https://api.example.com/p')
+  assert.equal(await ok.text(), 'hi')
+  assert.equal(ok.headers.get('x-sideglass-exit-ip'), '198.51.100.9')
+  assert.equal(ok.headers.get('content-type'), 'text/plain')
+  assert.equal(sent[0].url, 'https://relay-de.test/fetch')
+  assert.equal(sent[0].auth, 'Bearer sek')
+  assert.deepEqual(sent[0].body.addresses, ['93.184.216.34'])
+
+  // The target's own 403 comes back as a 403; the relay's does not.
+  reply = () => envelope({ status: 403, body: 'nope' })
+  assert.equal((await call('https://api.example.com/p')).status, 403)
+  reply = () => new Response('forbidden', { status: 403 })
+  await assert.rejects(() => call('https://api.example.com/p'), /answered 403, not the watched host/)
+  reply = () => new Response('not json')
+  await assert.rejects(() => call('https://api.example.com/p'), /not valid/)
+
+  // A name that resolves to a private address here is refused before the relay is asked.
+  const before = sent.length
+  const priv = exits.fetcher('DE', async () => ['93.184.216.34', '169.254.169.254'])
+  await assert.rejects(() => priv('https://api.example.com/p'), /public address/)
+  assert.equal(sent.length, before)
+})
+
+test('a relay that answers 403 does not pause the watch as a login failure', async () => {
+  const { relayExits } = await import('./exits')
+  const { cloud, mailer, clock } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: relayExits({ DE: 'https://relay-de.test' }, 'sek', async () => new Response('gateway', { status: 403 })) })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'relay403@example.com')).token)
+  const made = await cloud.createWatch(who, { name: 'p', country: 'DE', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  for (let i = 0; i < 4; i++) {
+    clock.t += 3600_000
+    await cloud.runDue(clock.t)
+  }
+  const watch = await cloud.getWatch(who, made.id)
+  assert.equal(watch.paused, false)
+  assert.match((await cloud.listRuns(who, made.id))[0].error ?? '', /not the watched host/)
 })

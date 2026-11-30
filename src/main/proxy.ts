@@ -262,6 +262,7 @@ export class CaptureProxy extends EventEmitter {
         frameCount: 0,
         app,
         inputId: this.inputFor?.(req.timingEvents.startTime),
+        exit: this.exitUsed(),
       }
       this.exchanges.set(e.id, e)
       this.frames.set(e.id, [])

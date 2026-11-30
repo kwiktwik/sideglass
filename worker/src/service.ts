@@ -1733,7 +1733,7 @@ export class CloudService {
   private fetchFor(country: string | null): PublicFetch {
     if (!country) return this.outboundFetch
     if (!this.exits) throw new Error(`There is no exit in ${country}.`)
-    return makePublicFetch(this.exits.fetcher(country), (host) => this.resolve(host))
+    return makePublicFetch(this.exits.fetcher(country, (host) => this.resolve(host)), (host) => this.resolve(host))
   }
 
   /** Countries a watch can call from, with their names. Empty when no relay is configured. */
