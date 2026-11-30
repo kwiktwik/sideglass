@@ -12,8 +12,8 @@ import type { Exchange } from './proxy'
  */
 
 export function cloudOrigin(): string {
-  // The workers.dev address until Sideglass Cloud gets its own domain.
-  return (process.env.SIDEGLASS_CLOUD_URL || 'https://sideglass-worker.kwiktwik-ai.workers.dev').replace(/\/+$/, '')
+  // Sideglass Cloud, served by the sideglass-worker on its custom domain.
+  return (process.env.SIDEGLASS_CLOUD_URL || 'https://sideglass.kwiktwik.com').replace(/\/+$/, '')
 }
 
 export interface AccountUsage {

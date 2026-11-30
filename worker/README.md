@@ -95,7 +95,7 @@ pnpm --dir worker deploy:dry      # bundles to worker/dist, uploads nothing
 pnpm --dir worker exec wrangler deploy
 ```
 
-It stays on `workers.dev` (https://sideglass-worker.kwiktwik-ai.workers.dev) until a domain is picked.
+It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins.
 
 ## Secrets and variables
 
