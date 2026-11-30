@@ -51,6 +51,8 @@ export class CloudGate {
   private readonly dirty = new Set<number>()
   private readonly resetting = new Set<number>()
   private readonly lastReset = new Map<number, number>()
+  /** Sessions that ended but whose end the worker has not heard yet: told when the slot's rebuild works, even a retry's. */
+  private readonly unreported = new Map<number, { state: Bound; reason: string }>()
   /** Session ids that may not come back, until their token would have expired anyway. */
   private readonly revoked = new Map<string, number>()
   private readonly now: () => number
@@ -79,6 +81,11 @@ export class CloudGate {
       await this.options.stopPhone(slot)
       await this.options.recycle(slot)
       this.dirty.delete(slot)
+      const pending = this.unreported.get(slot)
+      if (pending) {
+        this.unreported.delete(slot)
+        await this.tell(pending.state, pending.reason)
+      }
       return true
     } catch (error) {
       // The slot stays out of service: a phone that could not be rebuilt must not reach the next customer.
@@ -180,7 +187,8 @@ export class CloudGate {
     // Refused from here on, even though the same token (and cookie) is still valid and the rebuilt phone is free.
     this.revoked.set(state.claims.jti, this.now() + 24 * 3600_000)
     this.dirty.add(slot)
-    if (await this.rebuild(slot)) await this.tell(state, reason)
+    this.unreported.set(slot, { state, reason })
+    await this.rebuild(slot)
   }
 
   /** Slots that are not usable: being rebuilt, or whose rebuild failed. */

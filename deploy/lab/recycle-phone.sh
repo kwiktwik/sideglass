@@ -25,7 +25,7 @@ docker rm -f -v "$name" >/dev/null 2>&1 || true
 # No volume is mounted: /data lives in the container layer and goes with it.
 # Public resolvers only: the VPC resolver is in a blocked range.
 docker run -d --name "$name" --privileged --pull never \
-  --network "$network" --dns 1.1.1.1 --dns 8.8.8.8 \
+  --network "$network" --dns 1.1.1.1 --dns 8.8.8.8 --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   -p "127.0.0.1:$port:5555" "$image" \
   androidboot.redroid_width=720 androidboot.redroid_height=1280 >/dev/null
 

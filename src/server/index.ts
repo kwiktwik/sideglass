@@ -107,6 +107,13 @@ if (cloudKeys) {
   if (!hostId) throw new Error('SIDEGLASS_CLOUD_HOST is required when Sideglass Cloud is on')
   // Every phone's MCP token could read these host folders, so customers' phones never share them.
   if (fileDirs.length) throw new Error('SIDEGLASS_FILES cannot be set when Sideglass Cloud is on')
+  // Every slot is tied to its own Redroid (SIDEGLASS_PHONE_<n>=usb:<serial>), so a customer's window, agent
+  // and adb calls can never reach another slot's container on the same adb server.
+  for (const [n, slot] of slots) {
+    const parsed = parsePhoneSpec(process.env[`SIDEGLASS_PHONE_${n}`] ?? '')
+    if (parsed?.phone !== 'usb' || !parsed.serial) throw new Error(`SIDEGLASS_PHONE_${n}=usb:<serial> is required when Sideglass Cloud is on`)
+    slot.controller.pinSerial = parsed.serial
+  }
   cloud = new CloudGate({
     publicKeys: cloudKeys,
     slots: [...slots.keys()],

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { parseUiDump } from '../main/mcp'
+import { Session } from '../main/session'
 import { Audits } from './audits'
 import { safeName, Slot } from './slot'
 
@@ -119,4 +120,20 @@ test('wipe forgets the last customer: account token, capture history, settings, 
   const events: string[] = []
   slot.catchUp({ event: (channel: string) => events.push(channel) } as never)
   assert.deepEqual(events, [])
+})
+
+test('a pinned cloud phone only ever uses its own device, whatever the window or an agent asks for (P4-05)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'sg-lab-'))
+  const slot = new Slot(1, home, '/d/1/', () => undefined)
+  slot.controller.pinSerial = '127.0.0.1:5556'
+  // The window saves another device and a virtual phone: the choice that counts stays the pinned one.
+  await slot.controller.invoke('settings:save', [{ phone: 'usb', usbSerial: '127.0.0.1:5557' }])
+  assert.deepEqual(slot.controller.settings(), { phone: 'usb', usbSerial: '127.0.0.1:5556', upstream: undefined, analytics: undefined, crashReports: undefined })
+  await slot.controller.invoke('settings:save', [{ phone: 'virtual' }])
+  assert.equal(slot.controller.settings().phone, 'usb')
+  assert.equal(slot.controller.settings().usbSerial, '127.0.0.1:5556')
+  // Copying apps from, or listing, another slot's serial is refused.
+  const session = new Session(join(home, 'data'), slot.controller.settings(), { slot: 1, pinSerial: '127.0.0.1:5556' })
+  assert.throws(() => session.usbApps('127.0.0.1:5557'), /only use its own device/)
+  await assert.rejects(() => session.installFromUsb('127.0.0.1:5557', 'com.example.app'), /only use its own device/)
 })

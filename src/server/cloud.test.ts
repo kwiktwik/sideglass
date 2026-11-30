@@ -144,6 +144,21 @@ test('a phone that cannot be rebuilt stays out of service and is retried, never 
   assert.equal((await gate.authorize(await token({ ws: 'ws_b', jti: 'ph_2', exp: clock.t + 60_000 }), 1, 'ui')).ok, true)
 })
 
+test('an end whose rebuild failed is still reported to the worker once a retry works (P4-03)', async () => {
+  const { gate, token, clock, flags, beats } = await setup()
+  await gate.authorize(await token(), 1, 'ui')
+  flags.recycleFails = true
+  clock.t += 6 * 60_000
+  await gate.tick()
+  assert.equal(beats.filter((b) => b.body.state === 'ended').length, 0)
+  flags.recycleFails = false
+  clock.t += 61_000
+  await gate.tick()
+  const ended = beats.filter((b) => b.body.state === 'ended')
+  assert.equal(ended.length, 1)
+  assert.equal(ended[0].body.phone, 1)
+})
+
 test('after a restart a slot is refused until its rebuild has worked, even with a valid token (P4-05)', async () => {
   const key = await newPhoneKey()
   const signer = await importPhoneKey(key.privateKey)

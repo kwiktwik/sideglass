@@ -2938,6 +2938,13 @@ test('an old session cannot come back next to a new one, and its end can be repo
   assert.equal(row?.endedAt !== null && row?.releasedAt !== null, true)
 })
 
+test('two opens at once cannot go past the plan cap on two free slots (P4-07)', async () => {
+  const { cloud, who } = await phoneSetup('pro')
+  const results = await Promise.allSettled([cloud.openPhone(who), cloud.openPhone(who)])
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.equal((await cloud.store.phoneSessions.open(who.workspace.id)).length, 1)
+})
+
 test('two opens at once cannot both take the last slot (P4-05)', async () => {
   const key = await newPhoneKey()
   const { cloud, mailer, billing, clock } = setup(undefined, 100, undefined, { phoneKey: key.privateKey, phoneHosts: parsePhoneHosts('[{"id":"https://lab1.test","slots":[1]}]') })

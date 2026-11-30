@@ -26,10 +26,15 @@ if ! docker network inspect "$network" >/dev/null 2>&1; then
     --opt com.docker.network.bridge.enable_icc=false "$network" >/dev/null
 fi
 
-ensure() { # table chain rule...
+ensure() { # table chain rule...  (the rule goes on top when it is missing)
   local table="$1" chain="$2"
   shift 2
   $sudo iptables -t "$table" -C "$chain" "$@" 2>/dev/null || $sudo iptables -t "$table" -I "$chain" 1 "$@"
+}
+ensure6() { # chain rule...
+  local chain="$1"
+  shift
+  $sudo ip6tables -C "$chain" "$@" 2>/dev/null || $sudo ip6tables -I "$chain" 1 "$@"
 }
 
 # Traffic from the phones to anywhere private is dropped before Docker's own rules (DOCKER-USER runs first).
@@ -37,5 +42,20 @@ ensure() { # table chain rule...
 for cidr in "${blocked[@]}"; do
   ensure filter DOCKER-USER -s "$subnet" -d "$cidr" -j DROP
 done
-# Traffic to this host's own addresses does not pass through DOCKER-USER. Drop it on INPUT.
+
+# Traffic to this host's own addresses does not pass through DOCKER-USER. New connections from a phone die on
+# INPUT, but the replies to the host's own connections (adb connect to the published port goes through the
+# userland proxy, and its answers arrive on this bridge) must get through. The DROP goes in first so that the
+# ACCEPT, inserted on top after it, is evaluated before it.
 ensure filter INPUT -i "$bridge" -j DROP
+ensure filter INPUT -i "$bridge" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# IPv6: the phones get none. The network has no IPv6 subnet, so nothing routes out, and the link-local address
+# on the bridge (and fc00::/7 such as fd00:ec2::254, fe80::/10) is shut as well: no forwarding from the bridge
+# at all, and new connections from it to the host are dropped, which is a superset of V6_BLOCKED in net.ts.
+if $sudo ip6tables -S >/dev/null 2>&1; then
+  ensure6 INPUT -i "$bridge" -j DROP
+  ensure6 INPUT -i "$bridge" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  if $sudo ip6tables -S DOCKER-USER >/dev/null 2>&1; then forward6=DOCKER-USER; else forward6=FORWARD; fi
+  ensure6 "$forward6" -i "$bridge" -j DROP
+fi

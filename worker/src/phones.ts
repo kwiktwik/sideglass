@@ -109,7 +109,6 @@ export class Phones {
     if (!allowance.running) throw new CloudError(403, 'phones', 'Cloud phones are stopped for this workspace.')
     const used = await this.usedMinutes(workspace.id)
     if (used >= allowance.minutes) throw new CloudError(402, 'minutes', 'No phone minutes left this month.')
-    if ((await this.mine(workspace.id)).length >= allowance.phones) throw new CloudError(409, 'phones', `Your plan runs ${allowance.phones} phone${allowance.phones === 1 ? '' : 's'} at a time. Close one first.`)
     // Taking a slot is one step at a time: two opens that both saw it free would both mint tokens for it.
     const until = this.now() + 10_000
     let held = false
@@ -119,6 +118,8 @@ export class Phones {
     }
     if (!held) throw new CloudError(503, 'busy', 'Cloud phones are busy right now. Try again.')
     try {
+      // Counted inside the lock: two opens that both saw room under the plan's cap must not both go on.
+      if ((await this.mine(workspace.id)).length >= allowance.phones) throw new CloudError(409, 'phones', `Your plan runs ${allowance.phones} phone${allowance.phones === 1 ? '' : 's'} at a time. Close one first.`)
       // A slot stays taken until the lab says the phone was rebuilt, or the lab's token lease on it has run out.
       const taken = new Set((await this.store.phoneSessions.held(this.now())).map((s) => `${s.host}#${s.slot}`))
       const slot = this.hosts.flatMap((host) => host.slots.map((n) => ({ host: host.id, slot: n }))).find((s) => !taken.has(`${s.host}#${s.slot}`))
