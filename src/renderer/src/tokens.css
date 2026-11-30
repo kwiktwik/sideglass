@@ -49,8 +49,8 @@
   --color-mark: oklch(42% 0.08 85);
   --tok-kw: oklch(78% 0.12 320); --tok-type: oklch(80% 0.08 210); --tok-str: oklch(80% 0.1 145); --tok-num: oklch(80% 0.11 55); --tok-ann: oklch(82% 0.1 85);
   --weight-body: 350;
-  --shadow-card: none; --shadow-modal: inset 0 0 0 1px var(--color-rule-2);
-  --edge-stock: inset 0 0 0 1px var(--color-rule-2); --cast-stock: none; --cast-stock-lift: inset 0 0 0 1px var(--color-muted);
+  --shadow-card: 0 0 0 0 transparent; --shadow-modal: inset 0 0 0 1px var(--color-rule-2);
+  --edge-stock: inset 0 0 0 1px var(--color-rule-2); --cast-stock: 0 0 0 0 transparent; --cast-stock-lift: inset 0 0 0 1px var(--color-muted);
   --press-groove: inset 0 0 0 1px var(--color-rule);
 }
 
@@ -68,8 +68,8 @@
     --color-mark: oklch(42% 0.08 85);
     --tok-kw: oklch(78% 0.12 320); --tok-type: oklch(80% 0.08 210); --tok-str: oklch(80% 0.1 145); --tok-num: oklch(80% 0.11 55); --tok-ann: oklch(82% 0.1 85);
     --weight-body: 350;
-    --shadow-card: none; --shadow-modal: inset 0 0 0 1px var(--color-rule-2);
-    --edge-stock: inset 0 0 0 1px var(--color-rule-2); --cast-stock: none; --cast-stock-lift: inset 0 0 0 1px var(--color-muted);
+    --shadow-card: 0 0 0 0 transparent; --shadow-modal: inset 0 0 0 1px var(--color-rule-2);
+    --edge-stock: inset 0 0 0 1px var(--color-rule-2); --cast-stock: 0 0 0 0 transparent; --cast-stock-lift: inset 0 0 0 1px var(--color-muted);
     --press-groove: inset 0 0 0 1px var(--color-rule);
   }
 }

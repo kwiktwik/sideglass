@@ -345,6 +345,7 @@ async function main(): Promise<void> {
       await sleep(300)
       await shot('watch')
 
+      await page.eval(click('.detail-actions button', 'Watch'))
       await page.eval(click('.rows .row', '/payments/intent'))
       await sleep(300)
       await shot('request-error')
