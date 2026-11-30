@@ -314,3 +314,18 @@ export interface AdminAction {
 }
 
 export type AdminActionKind = 'workspace.lookup' | 'workspace.suspend' | 'workspace.unsuspend' | 'plans.set' | 'fingerprints.set' | 'block.add' | 'block-requests.list'
+
+/** One rented cloud phone (P4-01, P4-03). Its id is the `jti` of the tokens minted for it. */
+export interface PhoneSession {
+  id: string
+  workspaceId: string
+  /** Lab host id: its public origin. */
+  host: string
+  /** Slot on that host: the `n` in /d/<n>/. */
+  slot: number
+  openedAt: number
+  /** The last signed heartbeat from the lab. Minutes are metered up to this. */
+  lastBeatAt: number
+  endedAt: number | null
+  endReason: string | null
+}

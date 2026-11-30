@@ -3,6 +3,7 @@ import { HmacBilling, type BillingProvider } from './billing'
 import { enforcePlanLimits } from './billing-flag'
 import { exitsFromEnv } from './exits'
 import { mailerFromEnv } from './mail'
+import { parsePhoneHosts } from './phones'
 import { authClient, type AuthBinding } from './auth'
 import type { PlanId } from './plans'
 import { durableScheduler, WatchAlarmCore, type DurableObjectNamespaceLike, type DurableObjectStateLike } from './scheduler'
@@ -27,6 +28,10 @@ export interface Env {
   /** JSON `{ "DE": "https://relay-de.example" }`: relays that let a watch call from another country. */
   SIDEGLASS_GEO_EXITS?: string
   SIDEGLASS_GEO_SECRET?: string
+  /** Secret: the Ed25519 JWK (d and x) that signs cloud phone tokens. Labs only get the public half. */
+  SIDEGLASS_PHONE_SIGNING_KEY?: string
+  /** JSON `[{"id":"https://lab1.example","slots":[1,2,3,4]}]`: lab hosts and their cloud phone slots. */
+  SIDEGLASS_PHONE_HOSTS?: string
   RESEND_API_KEY?: string
   SIDEGLASS_CLOUD_MAIL_FROM?: string
   BILLING_WEBHOOK_SECRET?: string
@@ -68,6 +73,8 @@ export function cloudFromEnv(env: Env, origin: string, options: { alarms?: boole
     deletionQueue: env.DELETION_QUEUE,
     bucket: env.BUCKET,
     auth: env.AUTH ? authClient(env.AUTH) : undefined,
+    phoneKey: env.SIDEGLASS_PHONE_SIGNING_KEY,
+    phoneHosts: parsePhoneHosts(env.SIDEGLASS_PHONE_HOSTS),
   })
 }
 

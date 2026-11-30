@@ -317,6 +317,8 @@ SIDEGLASS_SLOTS=4 pnpm lab     # http://127.0.0.1:8790/
 | `SIDEGLASS_AUTOSTART` | `1` starts each configured phone with the server |
 | `SIDEGLASS_HIDE_DEVICES` | adb serials Sideglass never lists or touches, such as a CI phone: `127.0.0.1:5556` |
 | `SIDEGLASS_FILES` | `:`-separated folders whose files MCP agents may name by path (`install_apk`, `load_proto`), such as a build output folder. Uploads always work |
+| `SIDEGLASS_CLOUD_PUBKEYS`, `SIDEGLASS_CLOUD_JWKS_URL` | Sideglass Cloud phones (P4-01 to P4-07). Turns on per-phone tokens signed by `sideglass-worker`: Ed25519 public keys (base64url `x`, comma-separated), or the worker's `/.well-known/sideglass-phone-keys.json`. The lab never holds a signing key. `SIDEGLASS_TOKEN` stays the admin path |
+| `SIDEGLASS_CLOUD_HOST`, `SIDEGLASS_CLOUD_API`, `SIDEGLASS_CLOUD_RECYCLE` | With cloud phones on: this host's id in tokens (its public origin), the worker origin for the 60-second metering heartbeat, and the command that rebuilds a phone's container from a clean image after each session (`deploy/lab/recycle-phone.sh {slot}`). The lab refuses to start without host and recycle. A phone with no input for 5 minutes, or whose token ran out, is stopped and rebuilt |
 
 - **Phones:** `/` lists them. Phone *n* is `/d/n/` in the browser and `/d/n/mcp` for agents. Each
   has its own AVD (`sideglass_play_api35_s<n>`), emulator port `5590 + 2n`, proxy port `8890 + n`

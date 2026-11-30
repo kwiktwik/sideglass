@@ -280,6 +280,11 @@ app.all('/v1/admin/*', () => {
   throw new CloudError(404, 'route', 'No such admin route.')
 })
 
+// --- cloud phones ---
+// The lab calls these with a phone token, not a session, so they sit outside /v1.
+app.get('/.well-known/sideglass-phone-keys.json', async (c) => json(await cloudOf(c).phoneKeys()))
+app.post('/cloud/heartbeat', async (c) => json(await cloudOf(c).phoneHeartbeat(c.req.header('authorization') ?? null, await body(c, bodies.object))))
+
 // --- everything under /v1, /dashboard and /account needs a signed-in principal ---
 
 app.use('*', async (c, next) => {
@@ -403,6 +408,9 @@ app.delete(`${ws}/tokens/:id`, async (c) => json(await cloudOf(c).revokeToken(wh
 app.post(`${ws}/billing/checkout`, async (c) => json(await cloudOf(c).checkout(who(c), (await body(c, bodies.plan)).plan)))
 app.post(`${ws}/billing/portal`, async (c) => json(await cloudOf(c).portal(who(c), (await body(c, bodies.portal)).flow)))
 app.post(`${ws}/billing/confirm`, async (c) => json(await cloudOf(c).confirmCheckout(who(c), (await body(c, bodies.confirm)).sessionId)))
+app.post(`${ws}/phones`, async (c) => json(await cloudOf(c).openPhone(who(c)), 201))
+app.post(`${ws}/phones/:id/refresh`, async (c) => json(await cloudOf(c).refreshPhone(who(c), c.req.param('id'))))
+app.delete(`${ws}/phones/:id`, async (c) => json(await cloudOf(c).closePhone(who(c), c.req.param('id'))))
 app.get(`${ws}/capacity`, async (c) => json(await cloudOf(c).capacity(who(c))))
 app.post(`${ws}/capacity`, async (c) => json(await cloudOf(c).setCapacity(who(c), await body(c, bodies.capacity))))
 app.post('/v1/account/deletion', async (c) => json(await cloudOf(c).requestDeletion(who(c))))
