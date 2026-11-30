@@ -70,6 +70,7 @@ export const FEATURES = [
   'code_export',
   'version_diff',
   'app_profile',
+  'report',
   'sdk_events',
   'remote_config',
   'watcher',

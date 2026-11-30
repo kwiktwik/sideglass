@@ -38,6 +38,9 @@ import {
 } from './account'
 import { extractApkFiles } from './apk-facts'
 import { profileApks, profileJson, profileMarkdown, profileName, type AppProfile } from './app-profile'
+import { scanApkSecrets } from './apk-secrets'
+import { brandingFor, reportMarkdown, reportName, reportPdf, type Branding } from './report-export'
+import { privacyReport, securityReport, withSummary, type Report } from './reports'
 import { diffVersions, versionDiffJson, versionDiffMarkdown, versionDiffName, type VersionDiff, type VersionInput } from './version-diff'
 import { VersionStore } from './versions'
 import { enforcePlanLimits } from '../../worker/src/billing-flag'
@@ -60,6 +63,15 @@ export interface SaveFileOptions {
 export type VersionPick = { id: string } | { apks: string[] } | { installed: string }
 
 /** The app to profile: an APK set on this computer, or the copy installed on the phone. */
+export interface ReportRequest {
+  kind: 'privacy' | 'security'
+  /** The app's APK set, or the copy installed on the phone. Security reports need one for the manifest and secret checks. */
+  apk?: ProfilePick
+  firstPartyHosts?: string[]
+  /** Written by a model from the findings; never changes one. */
+  summary?: string
+}
+
 export type ProfilePick = { apks: string[] } | { installed: string }
 
 /** Two versions to diff, and optionally the same flow captured on each (two saved session ids). */
@@ -727,6 +739,28 @@ export class Controller {
   async appProfile(pick: ProfilePick): Promise<AppProfile> {
     const paths = 'apks' in pick ? pick.apks : await this.requireSession().copyInstalledApks(pick.installed)
     return profileApks(paths, 'installed' in pick ? { source: 'installed on the phone' } : {})
+  }
+
+  /** The privacy or security report of this session's capture, plus the APK when one is given. Built from stored evidence only. */
+  async report(request: ReportRequest): Promise<Report> {
+    const session = this.requireSession()
+    const capture = { exchanges: [...session.proxy.exchanges.values()], tlsFailures: [...session.proxy.tlsFailures] }
+    let profile: AppProfile | undefined
+    let paths: string[] = []
+    if (request.apk) {
+      paths = 'apks' in request.apk ? request.apk.apks : await session.copyInstalledApks(request.apk.installed)
+      profile = await profileApks(paths, 'installed' in request.apk ? { source: 'installed on the phone' } : {})
+    }
+    const options = { ...(profile ? { profile } : {}), ...(request.firstPartyHosts ? { firstPartyHosts: request.firstPartyHosts } : {}) }
+    const report = request.kind === 'privacy' ? privacyReport(capture, options) : securityReport(capture, { ...options, ...(paths.length ? { secrets: await scanApkSecrets(paths) } : {}) })
+    return withSummary(report, request.summary)
+  }
+
+  /** The Team plan may put its logo and client name on a report; anyone else gets the plain one. */
+  async reportBranding(branding: Branding | undefined): Promise<Branding | undefined> {
+    if (!branding) return undefined
+    const account = await readAccount(this.accountFile, this.host.tokenCipher, fetch, { refresh: false })
+    return brandingFor(account.plan, branding)
   }
 
   private get accountFile(): string {
