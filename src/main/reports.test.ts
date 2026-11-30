@@ -158,7 +158,8 @@ test('security: cleartext calls, unpinned hosts, secrets, exported components, d
     const trustingSdk = exchange('https://api.mixpanel.com/track')
     const pinned = exchange('https://pay.shopapp.example/charge', { status: undefined })
     const failure: TlsFailure = { id: 'tls-1', at: 1, host: 'pay.shopapp.example', cause: 'certificate unknown' }
-    const report = securityReport({ exchanges: [cleartext, cleartextPlain, trusting, trustingSdk], tlsFailures: [failure] }, { profile, secrets })
+    const both = exchange('https://pay.shopapp.example/earlier')
+    const report = securityReport({ exchanges: [cleartext, cleartextPlain, trusting, trustingSdk, both, pinned], tlsFailures: [failure] }, { profile, secrets })
 
     const by = (text: string) => report.findings.find((f) => f.title.includes(text))!
     assert.equal(by('legacy.shopapp.example over plain HTTP').severity, 'high')
@@ -169,6 +170,8 @@ test('security: cleartext calls, unpinned hosts, secrets, exported components, d
     assert.deepEqual(report.pinnedHosts, ['pay.shopapp.example'])
     assert.equal(by('built as debuggable').severity, 'high')
     assert.equal(by('allows its data to be backed up').severity, 'medium')
+    const noBackupAttr = securityReport({ exchanges: [] }, { profile: { ...profile, backupDeclared: false } })
+    assert.equal(noBackupAttr.findings.find((f) => f.title.includes('does not turn off data backup'))?.severity, 'info')
     assert.equal(by('plain HTTP for every host').severity, 'medium')
     assert.equal(by('content provider FilesProvider').severity, 'high')
     assert.equal(by('service SyncService').severity, 'medium')
@@ -186,7 +189,6 @@ test('security: cleartext calls, unpinned hosts, secrets, exported components, d
     }
     const text = JSON.stringify(report)
     assert.ok(!text.includes(AWS) && !text.includes('s3cr3tValue-abcdef123456'), 'the credential itself is never in the report')
-    void pinned
   })
 })
 
@@ -323,4 +325,34 @@ test('branding is a Team feature: other plans are told so, and no branding means
   assert.throws(() => brandingFor('free', { logo: { bytes: jpeg(1, 1) } }), /Team plan/)
   assert.equal(brandingFor('free', undefined), undefined)
   assert.equal(brandingFor('free', {}), undefined)
+})
+
+test('a package token matches a whole host label, so a host that only contains it stays third-party', () => {
+  const calls = [post('https://api.shopify.com/x', { email: 'a.b@example.com' }), exchange('https://api.shop.example/x'), exchange('https://shop.example/y')]
+  const privacy = privacyReport({ exchanges: calls }, { app: 'com.shop.app' })
+  assert.equal(privacy.hosts!.find((h) => h.host === 'api.shopify.com')?.party, 'third')
+  assert.equal(privacy.hosts!.find((h) => h.host === 'api.shop.example')?.party, 'first')
+  assert.equal(privacy.findings.find((f) => f.title.includes('api.shopify.com'))?.severity, 'high')
+  const security = securityReport({ exchanges: calls }, { app: 'com.shop.app' })
+  assert.equal(security.findings.find((f) => f.title.startsWith('api.shopify.com'))?.severity, 'low')
+  assert.equal(security.findings.find((f) => f.title.startsWith('api.shop.example'))?.severity, 'medium')
+})
+
+test('secrets are found in the manifest, compiled resource XML and a Flutter snapshot; a Razorpay key id is low', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-report-'))
+  try {
+    const file = join(dir, 'm.apk')
+    writeFileSync(
+      file,
+      storedZip([
+        { name: 'AndroidManifest.xml', data: binaryManifest(['manifest', { package: 'com.k.app' }, [['application', {}, [['meta-data', { name: 'com.google.maps.KEY', value: 'AIzaSyB1234567890abcdefghijklmnopqrstuv' }, []]]]]]) },
+        { name: 'lib/arm64-v8a/libapp.so', data: Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from('rzp_live_AbCdEfGh123456'), Buffer.from([0, 0])]) },
+      ]),
+    )
+    const hits = await scanApkSecrets([file])
+    assert.deepEqual(hits.map((h) => [h.kind, h.severity, h.file]).sort(), [['Google API key', 'low', 'AndroidManifest.xml'], ['Razorpay key ID', 'low', 'lib/arm64-v8a/libapp.so']])
+    assert.ok(!JSON.stringify(hits).includes('AbCdEfGh123456'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

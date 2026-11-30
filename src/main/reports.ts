@@ -95,6 +95,12 @@ function sdkOf(host: string, rules: SdkRule[]): string | undefined {
 
 const GENERIC_PACKAGE_TOKENS = new Set(['com', 'org', 'net', 'io', 'app', 'apps', 'android', 'mobile', 'free', 'pro', 'dev', 'the', 'release', 'debug'])
 
+/** A host is the app's own when one of its dot-separated labels is a package token: `shop` matches api.shop.example, not api.shopify.com. */
+function ownByName(host: string, tokens: string[]): boolean {
+  const labels = host.split('.')
+  return tokens.some((token) => labels.includes(token))
+}
+
 function packageTokens(app: string | undefined): string[] {
   return (app ?? '')
     .toLowerCase()
@@ -278,7 +284,7 @@ export function privacyReport(capture: CaptureEvidence, options: PrivacyOptions 
       const sdk = sdkOf(host, rules)
       let party: HostRow['party'] = 'third'
       if (own.some((suffix) => hostMatches(host, suffix))) party = 'first'
-      else if (!sdk && tokens.some((token) => host.includes(token))) party = 'first'
+      else if (!sdk && ownByName(host, tokens)) party = 'first'
       row = { host, party, ...(sdk && party === 'third' ? { sdk } : {}), requests: 0, requestIds: [] }
       hostRows.set(host, row)
     }
@@ -414,13 +420,14 @@ export function securityReport(capture: CaptureEvidence, options: SecurityOption
   for (const e of exchanges) {
     if (!/^https:\/\//i.test(e.url) || e.status === undefined) continue
     const host = e.host.toLowerCase().replace(/:\d+$/, '')
+    if (refused.has(host)) continue
     trusting.set(host, [...(trusting.get(host) ?? []), e])
   }
   const own = options.firstPartyHosts ?? []
   const tokens = packageTokens(options.app ?? profile?.app)
   for (const [host, list] of trusting) {
     const sdk = sdkOf(host, rules)
-    const isOwn = own.some((suffix) => hostMatches(host, suffix)) || (!sdk && tokens.some((token) => host.includes(token)))
+    const isOwn = own.some((suffix) => hostMatches(host, suffix)) || (!sdk && ownByName(host, tokens))
     findings.push({
       severity: isOwn ? 'medium' : 'low',
       title: `${host} accepts a certificate the app has no reason to trust`,
@@ -452,10 +459,13 @@ export function securityReport(capture: CaptureEvidence, options: SecurityOption
       })
     }
     if (profile.allowBackup) {
+      const explicit = profile.backupDeclared !== false
       findings.push({
-        severity: 'medium',
-        title: 'The app allows its data to be backed up',
-        detail: 'android:allowBackup is on (the default when the manifest does not say), so `adb backup` or a cloud backup can copy the app\'s files.',
+        severity: explicit ? 'medium' : 'info',
+        title: explicit ? 'The app allows its data to be backed up' : 'The app does not turn off data backup',
+        detail: explicit
+          ? 'android:allowBackup="true" is set, so `adb backup` or a cloud backup can copy the app\'s files.'
+          : 'The manifest does not set android:allowBackup, and Android\'s default is on, so `adb backup` or a cloud backup can copy the app\'s files.',
         fix: 'Set android:allowBackup="false", or limit it with android:dataExtractionRules.',
         evidence: [{ kind: 'apk', ref: 'AndroidManifest.xml', note: '<application android:allowBackup>' }],
       })
