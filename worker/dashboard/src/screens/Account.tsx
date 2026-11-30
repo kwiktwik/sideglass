@@ -85,11 +85,12 @@ function Meter({ label, used, limit }: { label: string; used: number; limit: num
   const share = Math.min(100, Math.round((used / Math.max(limit, 1)) * 100))
   return (
     <tr>
-      <td style={{ width: '40%' }}>
+      <td className="col-meter">
         {label}
-        <span className={`meter${used >= limit ? ' meter-full' : ''}`} role="img" aria-label={`${used} of ${limit} used`}>
-          <span style={{ width: `${Math.max(share, used ? 1 : 0)}%` }} />
-        </span>
+        {/* A progress element, so the fill comes from its value and not a style attribute the CSP would drop. */}
+        <progress className={`meter${used >= limit ? ' meter-full' : ''}`} max={Math.max(limit, 1)} value={Math.min(used, limit)} aria-label={`${label}: ${used} of ${limit} used`}>
+          {share}%
+        </progress>
       </td>
       <td className="num">
         {used} of {limit}

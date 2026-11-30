@@ -78,6 +78,9 @@ export interface Watch {
   url: string
   host: string
   everySeconds: number
+  /** Where the checks are sent from (KWIK-1130): `exit` is the stored value, `callsFrom` how to say it. */
+  exit: string
+  callsFrom: string
   ignoreKeys: string[]
   headers: { name: string; value: string }[]
   paused: boolean

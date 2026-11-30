@@ -92,7 +92,7 @@ export function WatchDetail({ id }: { id: string }) {
   )
 }
 
-/** Checks every, Calls from and Ignored fields. Calls from is Sideglass Cloud until KWIK-1130. */
+/** Checks every, Calls from and Ignored fields. Calls from is the worker's `callsFrom`; only the Cloud exit can be chosen so far. */
 function Facts({ watch, now }: { watch: Watch; now: number }) {
   const [callsFrom, setCallsFrom] = useState(false)
   return (
@@ -107,7 +107,7 @@ function Facts({ watch, now }: { watch: Watch; now: number }) {
       <div>
         <dt>Calls from</dt>
         <dd>
-          Sideglass Cloud
+          {watch.callsFrom}
           <button type="button" className="btn btn-quiet" aria-expanded={callsFrom} onClick={() => setCallsFrom(!callsFrom)}>
             Change
           </button>
@@ -237,7 +237,7 @@ function RequestTab({ watch }: { watch: Watch }) {
           </span>
         ))}
       </div>
-      <div className="sheet-head" style={{ borderBottom: 0, borderTop: '1px solid var(--color-rule)' }}>
+      <div className="sheet-head sheet-head--foot">
         <div className="actions">
           <ConfirmButton
             label="Delete this watch"

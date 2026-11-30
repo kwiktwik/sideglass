@@ -1416,8 +1416,10 @@ export class CloudService {
     const watches = await this.store.watches.list(workspace.id)
     const apps = await this.store.apps.list(workspace.id)
     const channels = await this.store.channels.list(workspace.id)
+    // Failing means an active watch whose last check failed. A paused one counts as paused only, as the dashboard lists it.
     let failing = 0
     for (const watch of watches) {
+      if (watch.paused || workspace.suspendedAt) continue
       const last = await this.store.runs.latest(workspace.id, watch.id)
       if (last && (last.error || (last.status !== null && last.status >= 400))) failing++
     }

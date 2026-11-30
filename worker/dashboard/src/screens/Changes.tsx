@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, type AppTimeline, type FeedChange } from '../api'
 import { day, dayHeading, stamp } from '../format'
 import { ChangeDiff, changeCounts, Counts } from '../ledger'
@@ -40,15 +40,22 @@ export function Changes() {
   const [more, setMore] = useState<{ changes: FeedChange[]; next: string | null; loading: boolean; error: ApiError | null }>({ changes: [], next: null, loading: false, error: null })
   const [openId, setOpenId] = useQueryParam('open')
   const now = useNow()
-  useEffect(() => setMore({ changes: [], next: null, loading: false, error: null }), [subject, id])
+  // The filter the older pages belong to. A page that comes back after the filter changed is dropped.
+  const filterKey = `${subject}:${id}`
+  const current = useRef(filterKey)
+  current.current = filterKey
+  useEffect(() => setMore({ changes: [], next: null, loading: false, error: null }), [filterKey])
 
   const loadMore = async (before: string) => {
-    setMore((current) => ({ ...current, loading: true, error: null }))
+    const asked = filterKey
+    setMore((state) => ({ ...state, loading: true, error: null }))
     try {
       const page = await api.feed({ ...filter, before })
-      setMore((current) => ({ changes: [...current.changes, ...page.changes], next: page.next, loading: false, error: null }))
+      if (current.current !== asked) return
+      setMore((state) => ({ changes: [...state.changes, ...page.changes], next: page.next, loading: false, error: null }))
     } catch (error) {
-      setMore((current) => ({ ...current, loading: false, error: error instanceof ApiError ? error : new ApiError(0, 'Something went wrong.', 'error') }))
+      if (current.current !== asked) return
+      setMore((state) => ({ ...state, loading: false, error: error instanceof ApiError ? error : new ApiError(0, 'Something went wrong.', 'error') }))
     }
   }
 

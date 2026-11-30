@@ -62,7 +62,7 @@ export function Overview() {
 
       <div className="cols">
         <section aria-labelledby="recent">
-          <div className="head" style={{ marginBottom: 'var(--space-sm)' }}>
+          <div className="head head--section">
             <h2 id="recent">Recent changes</h2>
             <Link to={changesPath()} className="label">
               All changes
@@ -84,7 +84,7 @@ export function Overview() {
       </div>
 
       <section aria-labelledby="attention">
-        <h2 id="attention" style={{ marginBottom: 'var(--space-sm)' }}>
+        <h2 id="attention" className="head--section">
           Needs your attention
         </h2>
         <Region resource={board} retry={reloadBoard} what="your watches" rows={2} columns={['Watch', 'Status', 'Why', '']}>
@@ -169,7 +169,7 @@ function Attention({ watches }: { watches: WatchSummary[] }) {
       <tbody>
         {rows.map(({ watch, status, why, action }) => (
           <tr key={watch.id}>
-            <td style={{ width: '30%' }}>
+            <td className="col-third">
               <b>{watch.name}</b>
               <div className="code">
                 {watch.method} {watch.url.replace(/^https?:\/\//, '')}

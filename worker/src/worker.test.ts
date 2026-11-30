@@ -1274,6 +1274,12 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   assert.equal(overview.changes.day, 2)
   assert.equal(overview.changes.week, 2)
   assert.deepEqual({ channels: overview.alerts.channels, sentDay: overview.alerts.sentDay }, { channels: 1, sentDay: 1 })
+  // A watch that is paused after failing counts once, as paused, never also as failing.
+  const watchId = board.watches[0].id
+  await cloud.store.runs.add({ id: 'run_fail', watchId, workspaceId: who.workspace.id, at: clock.t + 1, status: 401, bytes: 0, error: null, diff: null, exit: null })
+  assert.equal((await read<{ watches: { failing: number } }>('/v1/workspaces/current/overview')).watches.failing, 1)
+  await patchWatch(cloud, who.workspace.id, watchId, { paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers.' })
+  assert.deepEqual((await read<{ watches: { failing: number; paused: number } }>('/v1/workspaces/current/overview')).watches, { total: 1, active: 0, paused: 1, failing: 0 })
 
   const removed = await call('/dashboard/channels/remove', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(removed.status, 303)

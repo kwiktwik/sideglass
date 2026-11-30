@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
+import { DASHBOARD_CSP } from '../../src/csp'
 
 /**
  * `vite --mode mock`: the /v1 API from fixtures, so every screen and state can be opened and screenshotted
@@ -15,10 +16,10 @@ const HOUR = 60 * MIN
 const DAY = 24 * HOUR
 
 const watches = [
-  { id: 'w_prices', name: 'Prices', method: 'GET', url: 'https://api.example.com/v2/prices?region=in', host: 'api.example.com', everySeconds: 300, ignoreKeys: ['requestId'], headers: [{ name: 'authorization', value: 'Bearer eyJh…' }, { name: 'accept', value: 'application/json' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: ['serverTime'], createdAt: NOW - 20 * DAY, nextRunAt: NOW + 3 * MIN },
-  { id: 'w_feature', name: 'Feature flags', method: 'GET', url: 'https://config.example.com/flags/android', host: 'config.example.com', everySeconds: 3600, ignoreKeys: [], headers: [], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 12 * DAY, nextRunAt: NOW + 40 * MIN },
-  { id: 'w_login', name: 'Login config', method: 'POST', url: 'https://auth.example.com/v1/login/config', host: 'auth.example.com', everySeconds: 900, ignoreKeys: [], headers: [{ name: 'cookie', value: 'sid=8f…' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 6 * DAY, nextRunAt: NOW + 9 * MIN },
-  { id: 'w_offers', name: 'Offers banner', method: 'GET', url: 'https://cdn.example.com/offers/home.json', host: 'cdn.example.com', everySeconds: 86_400, ignoreKeys: [], headers: [], paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers. Capture the request again with a fresh token.', suggestIgnoreKeys: null, createdAt: NOW - 30 * DAY, nextRunAt: NOW },
+  { id: 'w_prices', name: 'Prices', method: 'GET', url: 'https://api.example.com/v2/prices?region=in', host: 'api.example.com', everySeconds: 300, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: ['requestId'], headers: [{ name: 'authorization', value: 'Bearer eyJh…' }, { name: 'accept', value: 'application/json' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: ['serverTime'], createdAt: NOW - 20 * DAY, nextRunAt: NOW + 3 * MIN },
+  { id: 'w_feature', name: 'Feature flags', method: 'GET', url: 'https://config.example.com/flags/android', host: 'config.example.com', everySeconds: 3600, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 12 * DAY, nextRunAt: NOW + 40 * MIN },
+  { id: 'w_login', name: 'Login config', method: 'POST', url: 'https://auth.example.com/v1/login/config', host: 'auth.example.com', everySeconds: 900, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [{ name: 'cookie', value: 'sid=8f…' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 6 * DAY, nextRunAt: NOW + 9 * MIN },
+  { id: 'w_offers', name: 'Offers banner', method: 'GET', url: 'https://cdn.example.com/offers/home.json', host: 'cdn.example.com', everySeconds: 86_400, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [], paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers. Capture the request again with a fresh token.', suggestIgnoreKeys: null, createdAt: NOW - 30 * DAY, nextRunAt: NOW },
 ]
 
 const summaries = [
@@ -130,6 +131,8 @@ export function mockApi(): Plugin {
     // ?mock=<state> on a dashboard page sets the state for its API calls.
     const asked = /[?&]mock=(full|empty|error|loading)/.exec(url)?.[1]
     if (asked && url.startsWith('/dashboard')) response.setHeader('set-cookie', `sg_mock=${asked}; Path=/`)
+    // Dashboard pages get the worker's CSP, so a style the CSP would drop is dropped here too.
+    if (url.startsWith('/dashboard') && !url.startsWith('/dashboard/assets/') && !url.startsWith('/dashboard/static/')) response.setHeader('content-security-policy', DASHBOARD_CSP)
     if (url.startsWith('/logout') || url.startsWith('/login') || url.startsWith('/account/export') || url.startsWith('/legal/')) {
       response.setHeader('content-type', 'text/plain')
       response.end('Served by the worker. In mock mode this link goes nowhere.')

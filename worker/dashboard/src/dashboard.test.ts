@@ -47,3 +47,12 @@ test('times, intervals and run outcomes read as the screens say them', () => {
   assert.deepEqual(runOutcome({ status: 503, error: null }), { label: 'HTTP 503', tone: 'bad' })
   assert.deepEqual(runOutcome({ status: null, error: 'Timed out' }), { label: 'Failed', tone: 'bad' })
 })
+
+test('no screen sets a style attribute, which the dashboard CSP (worker/src/csp.ts) would drop', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const dir = new URL('.', import.meta.url).pathname
+  const files = [...readdirSync(dir).map((name) => join(dir, name)), ...readdirSync(join(dir, 'screens')).map((name) => join(dir, 'screens', name))].filter((file) => file.endsWith('.tsx'))
+  assert.ok(files.length > 5)
+  for (const file of files) assert.doesNotMatch(readFileSync(file, 'utf8'), /\bstyle=\{/, file)
+})

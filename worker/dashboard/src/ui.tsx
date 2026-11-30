@@ -44,8 +44,6 @@ export function useAction(): { busy: boolean; error: string; run: (action: () =>
   return { busy, error, run, clear: () => setError('') }
 }
 
-const BONE_WIDTHS = ['50%', '70%', '60%', '55%', '45%']
-
 /** Loading: the table that is coming, with bones in its cells. */
 export function Skeleton({ rows = 5, columns, label }: { rows?: number; columns?: string[]; label: string }) {
   const count = columns?.length ?? 3
@@ -67,13 +65,13 @@ export function Skeleton({ rows = 5, columns, label }: { rows?: number; columns?
           <tr key={row} aria-hidden="true">
             {Array.from({ length: count }, (_, cell) =>
               cell === 0 ? (
-                <td key={cell} style={{ width: '34%' }}>
-                  <span className="bone" style={{ width: '50%' }} />
+                <td key={cell} className="bone-lead">
+                  <span className="bone" />
                   <span className="bone bone-s" />
                 </td>
               ) : (
                 <td key={cell}>
-                  <span className="bone" style={{ width: BONE_WIDTHS[cell % BONE_WIDTHS.length] }} />
+                  <span className="bone" />
                 </td>
               ),
             )}

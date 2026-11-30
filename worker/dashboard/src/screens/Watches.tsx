@@ -150,7 +150,7 @@ function WatchRow({ watch, now }: { watch: WatchSummary; now: number }) {
       <td className="num" data-label="Checks every">
         {interval(watch.everySeconds)}
       </td>
-      <td data-label="Calls from">Sideglass Cloud</td>
+      <td data-label="Calls from">{watch.callsFrom}</td>
       <td data-label="Last check">
         <Status bad={status.bad}>{status.word}</Status>{' '}
         <span className="sub" title={watch.lastRun ? stamp(watch.lastRun.at) : undefined}>

@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
+import { DASHBOARD_CSP } from './csp'
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
 import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
@@ -227,7 +228,7 @@ const dashboardShell = async (c: C) => {
   const headers = new Headers({
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-cache',
-    'content-security-policy': "default-src 'self'; img-src 'self' https: data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+    'content-security-policy': DASHBOARD_CSP,
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'same-origin',
   })

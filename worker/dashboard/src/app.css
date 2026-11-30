@@ -98,6 +98,9 @@ a.name:hover { text-decoration: underline; text-decoration-color: var(--color-ac
 .sheet { background: var(--color-cotton); color: var(--color-print); border-radius: var(--radius-card); box-shadow: var(--edge-stock), var(--cast-stock); overflow: hidden; }
 .sheet-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-md); padding: var(--space-md) var(--space-lg); border-bottom: 1px solid var(--color-rule); }
 .sheet-foot { padding: var(--space-sm) var(--space-lg); border-top: 1px solid var(--color-rule); font-size: var(--text-sm); }
+.sheet-head--foot { border-bottom: 0; border-top: 1px solid var(--color-rule); }
+.head--section { margin-bottom: var(--space-sm); }
+.col-kind { width: 120px; } .col-ago { width: 96px; } .col-third { width: 30%; }
 .sheet-empty { padding: var(--space-md) var(--space-lg); }
 .counts { font-size: var(--text-sm); color: var(--color-muted); }
 .counts b { font-family: var(--font-outlier); font-weight: 500; color: var(--color-ink); }
@@ -144,9 +147,13 @@ a.name:hover { text-decoration: underline; text-decoration-color: var(--color-ac
 .status-line--bad { color: var(--color-error); }
 
 /* --- account --- */
-.meter { display: block; width: 100%; height: 6px; border-radius: 999px; background: var(--color-paper-3); overflow: hidden; margin-top: var(--space-2xs); }
-.meter span { display: block; height: 100%; background: var(--color-ink-2); }
-.meter-full span { background: var(--color-error); }
+.meter { display: block; width: 100%; height: 6px; margin-top: var(--space-2xs); border: 0; border-radius: 999px; background: var(--color-paper-3); color: var(--color-ink-2); overflow: hidden; appearance: none; -webkit-appearance: none; }
+.meter::-webkit-progress-bar { background: var(--color-paper-3); border-radius: 999px; }
+.meter::-webkit-progress-value { background: var(--color-ink-2); border-radius: 999px; }
+.meter::-moz-progress-bar { background: var(--color-ink-2); border-radius: 999px; }
+.meter-full::-webkit-progress-value { background: var(--color-error); }
+.meter-full::-moz-progress-bar { background: var(--color-error); }
+.col-meter { width: 40%; }
 .token-once { display: grid; gap: var(--space-xs); padding: var(--space-md) 0; border-top: 1px solid var(--color-rule-2); border-bottom: 1px solid var(--color-rule); }
 .token-once code { overflow-wrap: anywhere; font-family: var(--font-outlier); font-size: var(--text-sm); padding: var(--space-xs); background: var(--color-cotton); border-radius: var(--radius-input); box-shadow: var(--edge-stock); }
 .app-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-lg); padding-bottom: var(--space-sm); border-bottom: 1px solid var(--color-rule); }
@@ -156,6 +163,9 @@ a.name:hover { text-decoration: underline; text-decoration-color: var(--color-ac
 /* --- the States board: loading bones, empty and error panels --- */
 .bone { display: block; height: 12px; border-radius: 4px; background: var(--color-paper-3); }
 .bone-s { width: 60%; height: 10px; margin-top: var(--space-xs); }
+.bone-lead { width: 34%; }
+.bone-lead > .bone:first-child { width: 50%; }
+.tbl--bones td:nth-child(2) > .bone { width: 50%; } .tbl--bones td:nth-child(3) > .bone { width: 70%; } .tbl--bones td:nth-child(4) > .bone { width: 60%; } .tbl--bones td:nth-child(5) > .bone { width: 55%; }
 .tbl--bones td { padding: var(--space-md) var(--space-md) var(--space-md) 0; }
 .panel { border-top: 1px solid var(--color-rule-2); padding: var(--space-xl) 0; display: flex; flex-direction: column; gap: var(--space-md); max-width: 560px; }
 .panel--tight { padding: var(--space-md) 0; }

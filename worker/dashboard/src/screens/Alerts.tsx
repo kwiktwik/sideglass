@@ -79,7 +79,7 @@ function ChannelRow({ channel, now, refresh }: { channel: ChannelView; now: numb
   const last = channel.lastSentAt ?? channel.lastTestAt
   return (
     <tr>
-      <td className="name" style={{ width: 120 }}>
+      <td className="name col-kind">
         {KIND_LABEL[channel.kind]}
       </td>
       <td data-label="Where">
@@ -179,7 +179,7 @@ function Sends({ data, now }: { data: AlertsView; now: number }) {
       <tbody>
         {data.sends.map((send) => (
           <tr key={send.id}>
-            <td className="when" style={{ width: 96 }}>
+            <td className="when col-ago">
               <time title={stamp(send.at)}>{ago(send.at, now)}</time>
             </td>
             <td className="wide">{send.test ? 'Test' : send.text.split('\n')[0]}</td>
