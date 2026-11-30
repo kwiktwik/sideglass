@@ -51,7 +51,7 @@ export function dex(strings: string[]): Buffer {
 }
 
 const ANDROID = 'http://schemas.android.com/apk/res/android'
-const ids: Record<string, number> = { label: 0x01010001, name: 0x01010003, authorities: 0x01010018, permission: 0x01010006, exported: 0x01010010 }
+const ids: Record<string, number> = { label: 0x01010001, name: 0x01010003, authorities: 0x01010018, permission: 0x01010006, exported: 0x01010010, debuggable: 0x0101000f, allowBackup: 0x01010280, usesCleartextTraffic: 0x010104ec }
 /** A string, a reference to a resource, a boolean (android:exported) or an integer (android:protectionLevel). */
 export type ManifestValue = string | { ref: number; raw?: string } | boolean | number
 export type ManifestElement = [string, Record<string, ManifestValue>, ManifestElement[]]

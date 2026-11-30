@@ -67,6 +67,12 @@ export interface AppProfile {
   minSdk?: number
   targetSdk?: number
   debuggable: boolean
+  /** android:allowBackup; Android's default is true, so an app that does not say is reported as true. */
+  allowBackup: boolean
+  /** False when the manifest does not set android:allowBackup and the default applies. */
+  backupDeclared: boolean
+  /** android:usesCleartextTraffic when the manifest sets it. */
+  usesCleartextTraffic?: boolean
   /** Where the files came from: installed on the phone, or the APK file names. */
   source: string
   files: string[]
@@ -198,6 +204,9 @@ export async function profileApks(paths: string[], options: ProfileOptions = {})
     ...(minSdk !== undefined ? { minSdk } : {}),
     ...(targetSdk !== undefined ? { targetSdk } : {}),
     debuggable: application?.bools.debuggable === true,
+    allowBackup: application?.bools.allowBackup !== false,
+    backupDeclared: application?.bools.allowBackup !== undefined,
+    ...(application?.bools.usesCleartextTraffic !== undefined ? { usesCleartextTraffic: application.bools.usesCleartextTraffic } : {}),
     source: options.source ?? paths.map(fileName).join(', '),
     files: paths.map(fileName),
     permissions: [...permissions.values()].sort((a, b) => a.name.localeCompare(b.name)),
