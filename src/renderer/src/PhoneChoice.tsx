@@ -147,7 +147,7 @@ export function SettingsDialog({
         </div>
         <div className="modal-body">
           <AccountSettings />
-          <h3>Network exit</h3>
+          <h3>Phone network (advanced)</h3>
           <NetworkExitSettings initial={initial.upstream} />
           <h3>Phone</h3>
           <PhoneChoice
