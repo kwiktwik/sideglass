@@ -80,6 +80,10 @@ export function isPlan(value: unknown): value is PlanId {
 }
 
 /** "60 minutes", "1 hour", "10 seconds". */
+export function callsFrom(exit: string): string {
+  return exit === 'cloud' ? 'Sideglass Cloud (Cloudflare)' : 'Same exit as the phone'
+}
+
 export function everyLabel(seconds: number): string {
   if (seconds % 86_400 === 0) {
     const days = seconds / 86_400

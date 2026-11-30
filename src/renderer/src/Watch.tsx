@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { AccountSnapshot, Exchange, IntervalUnit, WatchCreated } from '../../shared'
+import type { AccountSnapshot, Exchange, IntervalUnit, UpstreamState, WatchCreated } from '../../shared'
 import { UpgradeNote } from './Account'
+import { exitLabel } from './NetworkExit'
 
 const UNITS: { id: IntervalUnit; label: string }[] = [
   { id: 'sec', label: 'seconds' },
@@ -24,10 +25,13 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
   const [ignore, setIgnore] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [changing, setChanging] = useState(false)
+  const [captured, setCaptured] = useState<UpstreamState | null>(null)
   const [created, setCreated] = useState<WatchCreated | null>(null)
 
   useEffect(() => {
     void window.api.accountStatus().then(setAccount)
+    void window.api.upstreamState().then(setCaptured)
     void window.api.accountPrompts().then((prompts) => setPrompt(prompts.find((item) => item.id === 'watch')?.sentence ?? null))
   }, [])
   useEffect(() => {
@@ -114,6 +118,20 @@ export function WatchPanel({ detail, onClose }: { detail: Exchange; onClose: () 
             Sideglass Cloud sends this request exactly as the phone did, on this schedule, around the clock. This computer can be off. You see every
             change in your dashboard.
           </p>
+          <p className="small" data-testid="watch-exit">
+            Calls from: <b>Sideglass Cloud (Cloudflare)</b>{' '}
+            <a href="#" onClick={(e) => { e.preventDefault(); setChanging(!changing) }}>Change</a>
+            {captured?.state === 'up' && captured.exit && <span className="muted"> · captured via {exitLabel(captured)}</span>}
+          </p>
+          {changing && (
+            <div className="watch-exits muted small">
+              <label><input type="radio" checked readOnly /> Sideglass Cloud (default): runs on Cloudflare, works with the computer off.</label>
+              <label title="Needs a relay we run, because Cloudflare Workers cannot use a SOCKS or HTTP proxy. Waiting for approval."><input type="radio" disabled /> Same exit as the phone (coming soon)</label>
+            </div>
+          )}
+          {captured?.state === 'up' && captured.exit && !/cloudflare/i.test(captured.exit.org) && (
+            <p className="muted small">The phone went out through a different exit, so responses may differ by location.</p>
+          )}
           {error && <p className="save-error">{error}</p>}
           <div className="save-actions">
             <button type="button" className="primary" disabled={busy || !name.trim()} onClick={() => void submit()}>
