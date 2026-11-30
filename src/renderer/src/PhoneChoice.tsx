@@ -4,6 +4,8 @@ import { AccountSettings, UpgradeNote } from './Account'
 import { NetworkExitSettings } from './NetworkExit'
 import { UpdateSettings } from './Update'
 import { AnalyticsSettings } from './Analytics'
+import { AppearanceSettings } from './Appearance'
+import { Icon } from './icons'
 
 /**
  * Whether this computer can run the virtual phone. null while asking. Only offered once the
@@ -112,7 +114,7 @@ export function PhoneChoice({
               ))}
             </select>
           )}
-          <button onClick={() => void refresh()}>↻</button>
+          <button className="icon-button" title="Look for phones again" aria-label="Look for phones again" onClick={() => void refresh()}><Icon name="refresh" /></button>
         </div>
       )}
       <div className="choice-actions">
@@ -126,7 +128,10 @@ export function PhoneChoice({
   )
 }
 
-/** Settings dialog: the phone choice (saving restarts the session) and the network exit (applies live). */
+/**
+ * Settings dialog. Sideglass Cloud first; the phone network (applies live) and the phone choice (saving
+ * restarts the session) sit under Advanced, which most people never open.
+ */
 export function SettingsDialog({
   initial,
   onClose,
@@ -140,25 +145,37 @@ export function SettingsDialog({
     <div className="modal-back" onClick={onClose}>
       <div className="modal settings" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <b>Settings</b>
-          <button className="close" onClick={onClose}>
+          <h2>Settings</h2>
+          <button className="close" aria-label="Close settings" onClick={onClose}>
             ×
           </button>
         </div>
         <div className="modal-body">
           <AccountSettings />
-          <h3>Phone network (advanced)</h3>
-          <NetworkExitSettings initial={initial.upstream} />
-          <h3>Phone</h3>
-          <PhoneChoice
-            initial={initial}
-            saveLabel="Save and restart"
-            saveNote="Restarts the phone. Does not change the network exit — use Apply above for that."
-            onSave={onSave}
-          />
-          <h3>Updates</h3>
-          <UpdateSettings />
-          <AnalyticsSettings />
+          <AppearanceSettings />
+          <section className="settings-section">
+            <h3>Updates</h3>
+            <UpdateSettings />
+          </section>
+          <section className="settings-section">
+            <AnalyticsSettings />
+          </section>
+          <details className="advanced">
+            <summary>Advanced: phone network and phone</summary>
+            <section className="settings-section">
+              <h3>Phone network</h3>
+              <NetworkExitSettings initial={initial.upstream} />
+            </section>
+            <section className="settings-section">
+              <h3>Phone</h3>
+              <PhoneChoice
+                initial={initial}
+                saveLabel="Save and restart"
+                saveNote="Restarts the phone. Does not change the phone network; use Apply above for that."
+                onSave={onSave}
+              />
+            </section>
+          </details>
         </div>
       </div>
     </div>

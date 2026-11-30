@@ -174,7 +174,7 @@ export function RemoteConfig({ requestCount }: { requestCount: number }) {
         <input placeholder="Filter keys and values" value={query} onChange={(e) => setQuery(e.target.value)} />
       </div>
       {view.fetches.length === 0 && (
-        <div className="empty">Firebase Remote Config and Amplitude Experiment values show here after the app fetches them. Clear the app's data first to see a full fetch.</div>
+        <div className="empty">Firebase Remote Config and Amplitude Experiment values show here after the app fetches them. Clear the app’s data first to see a full fetch.</div>
       )}
       {view.experiments.length > 0 && (
         <>

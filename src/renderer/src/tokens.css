@@ -1,0 +1,76 @@
+/* Sideglass tokens: Hallmark Coral, app scope, light and dark. design.md at the repo root is the rule;
+   the cloud dashboard reads the same roles. Every colour and font in the window goes through here. */
+:root {
+  color-scheme: light dark;
+  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px;
+  /* App scale, ratio 1.125 from a 14px body. */
+  --text-xs: 0.75rem; --text-sm: 0.8125rem; --text-md: 0.875rem; --text-lg: 1rem; --text-xl: 1.125rem; --text-2xl: 1.375rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --dur-micro: 120ms; --dur-short: 220ms;
+  --z-raised: 10; --z-dropdown: 100; --z-modal: 400; --z-toast: 500;
+
+  --color-paper: oklch(97% 0.006 55); --color-paper-2: oklch(94.5% 0.007 55); --color-paper-3: oklch(91.5% 0.009 55);
+  --color-ink: oklch(21% 0.012 38); --color-ink-2: oklch(29% 0.013 40); --color-muted: oklch(47% 0.013 45);
+  --color-rule: oklch(87% 0.009 55); --color-rule-2: oklch(81% 0.011 55);
+  --color-accent: oklch(74% 0.125 30); --color-accent-ink: oklch(21% 0.012 38); --color-accent-2: oklch(54% 0.165 29); --color-focus: oklch(54% 0.17 30);
+  --color-cotton: oklch(98.8% 0.0045 80); --color-desk: oklch(94.3% 0.008 64); --color-print: oklch(23% 0.012 38);
+  --color-board: oklch(22% 0.011 40); --color-board-type: oklch(96.5% 0.006 70); --color-paid: oklch(55.5% 0.15 33);
+  --color-error: oklch(50% 0.18 27); --color-success: oklch(46% 0.11 150); --color-warn: oklch(48% 0.1 70);
+  --color-scrim: oklch(21% 0.012 38 / 0.42); --color-phone-edge: oklch(21% 0.012 38);
+  --color-mark: oklch(90% 0.09 85);
+  /* Code tab syntax colours, kept warm and quiet. */
+  --tok-kw: oklch(45% 0.16 330); --tok-type: oklch(45% 0.08 210); --tok-str: oklch(46% 0.11 145); --tok-com: var(--color-muted); --tok-num: oklch(50% 0.13 55); --tok-ann: oklch(48% 0.1 85);
+
+  --shade: 32% 0.03 50; --lit: 100% 0.005 80;
+  --font-body: "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif; --font-display: var(--font-body);
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, monospace; --font-outlier: var(--font-mono);
+  --weight-body: 400;
+  --radius-card: 8px; --radius-input: 6px; --radius-stock: 8px; --radius-groove: 10px; --radius-word: 4px; --rule-hair: 1px;
+  --control: 32px; --control-lg: 40px;
+  --shadow-card: 0 1px 2px oklch(20% 0.01 35 / 0.05);
+  --shadow-modal: 0 24px 48px -16px oklch(var(--shade) / 0.35);
+  --edge-stock: inset 0 1px 0 oklch(var(--lit) / 0.9), inset 0 -1px 0 oklch(var(--shade) / 0.07), 0 0 0 0.5px oklch(var(--shade) / 0.22), 0 1px 0 oklch(var(--shade) / 0.12);
+  --cast-stock: 3px 3px 6px -4px oklch(var(--shade) / 0.3); --cast-stock-lift: 6px 6px 10px -6px oklch(var(--shade) / 0.32);
+  --press-groove: inset 1px 1.5px 2px oklch(var(--shade) / 0.16), inset -1px -1px 0 oklch(var(--lit) / 0.9), 0 0 0 0.5px oklch(var(--shade) / 0.2);
+  --tracking-display: -0.02em; --display-weight: 600;
+}
+
+/* Dark: re-derived per token, same hues. Elevation is lightness; shadows become hairline rings. */
+[data-mode="dark"] {
+  color-scheme: dark;
+  --color-paper: oklch(16% 0.01 50); --color-paper-2: oklch(19.5% 0.011 50); --color-paper-3: oklch(23% 0.012 50);
+  --color-ink: oklch(93.5% 0.008 60); --color-ink-2: oklch(85% 0.01 55); --color-muted: oklch(70% 0.012 55);
+  --color-rule: oklch(29% 0.012 50); --color-rule-2: oklch(36% 0.013 50);
+  --color-accent: oklch(78% 0.1 30); --color-accent-ink: oklch(18% 0.012 38); --color-accent-2: oklch(76% 0.12 30); --color-focus: oklch(74% 0.13 30);
+  --color-cotton: oklch(21% 0.011 52); --color-desk: oklch(13.5% 0.009 50); --color-print: oklch(93.5% 0.008 60);
+  --color-board: oklch(92% 0.008 60); --color-board-type: oklch(18% 0.012 40); --color-paid: oklch(74% 0.13 33);
+  --color-error: oklch(72% 0.15 27); --color-success: oklch(76% 0.12 150); --color-warn: oklch(82% 0.11 80);
+  --color-scrim: oklch(8% 0.01 40 / 0.6); --color-phone-edge: oklch(36% 0.013 50);
+  --color-mark: oklch(42% 0.08 85);
+  --tok-kw: oklch(78% 0.12 320); --tok-type: oklch(80% 0.08 210); --tok-str: oklch(80% 0.1 145); --tok-num: oklch(80% 0.11 55); --tok-ann: oklch(82% 0.1 85);
+  --weight-body: 350;
+  --shadow-card: 0 0 0 0 transparent; --shadow-modal: inset 0 0 0 1px var(--color-rule-2);
+  --edge-stock: inset 0 0 0 1px var(--color-rule-2); --cast-stock: 0 0 0 0 transparent; --cast-stock-lift: inset 0 0 0 1px var(--color-muted);
+  --press-groove: inset 0 0 0 1px var(--color-rule);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mode]) {
+    color-scheme: dark;
+    --color-paper: oklch(16% 0.01 50); --color-paper-2: oklch(19.5% 0.011 50); --color-paper-3: oklch(23% 0.012 50);
+    --color-ink: oklch(93.5% 0.008 60); --color-ink-2: oklch(85% 0.01 55); --color-muted: oklch(70% 0.012 55);
+    --color-rule: oklch(29% 0.012 50); --color-rule-2: oklch(36% 0.013 50);
+    --color-accent: oklch(78% 0.1 30); --color-accent-ink: oklch(18% 0.012 38); --color-accent-2: oklch(76% 0.12 30); --color-focus: oklch(74% 0.13 30);
+    --color-cotton: oklch(21% 0.011 52); --color-desk: oklch(13.5% 0.009 50); --color-print: oklch(93.5% 0.008 60);
+    --color-board: oklch(92% 0.008 60); --color-board-type: oklch(18% 0.012 40); --color-paid: oklch(74% 0.13 33);
+    --color-error: oklch(72% 0.15 27); --color-success: oklch(76% 0.12 150); --color-warn: oklch(82% 0.11 80);
+    --color-scrim: oklch(8% 0.01 40 / 0.6); --color-phone-edge: oklch(36% 0.013 50);
+    --color-mark: oklch(42% 0.08 85);
+    --tok-kw: oklch(78% 0.12 320); --tok-type: oklch(80% 0.08 210); --tok-str: oklch(80% 0.1 145); --tok-num: oklch(80% 0.11 55); --tok-ann: oklch(82% 0.1 85);
+    --weight-body: 350;
+    --shadow-card: 0 0 0 0 transparent; --shadow-modal: inset 0 0 0 1px var(--color-rule-2);
+    --edge-stock: inset 0 0 0 1px var(--color-rule-2); --cast-stock: 0 0 0 0 transparent; --cast-stock-lift: inset 0 0 0 1px var(--color-muted);
+    --press-groove: inset 0 0 0 1px var(--color-rule);
+  }
+}
+[data-mode="light"] { color-scheme: light; }
