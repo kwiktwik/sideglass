@@ -218,6 +218,8 @@ export interface Store {
     listSince(workspaceId: string, since: number): Promise<PhoneSession[]>
     /** Not yet ended. One workspace's, or (scheduled) everyone's. */
     open(workspaceId?: string): Promise<PhoneSession[]>
+    /** Slots in use: not released, and either not ended or still inside the lab's token lease. Everyone's. */
+    held(now: number): Promise<PhoneSession[]>
     put(session: PhoneSession): Promise<void>
   }
   /** The admin audit log. Append-only: there is no update or delete. */
@@ -594,6 +596,7 @@ export function d1Store(binding: D1Database): Store {
       get: async (workspaceId, id) => first(await db.select().from(t.phoneSessions).where(and(eq(t.phoneSessions.workspaceId, workspaceId), eq(t.phoneSessions.id, id)))) ?? null,
       listSince: (workspaceId, since) => db.select().from(t.phoneSessions).where(and(eq(t.phoneSessions.workspaceId, workspaceId), gte(t.phoneSessions.openedAt, since))).orderBy(asc(t.phoneSessions.openedAt)),
       open: (workspaceId) => db.select().from(t.phoneSessions).where(workspaceId === undefined ? isNull(t.phoneSessions.endedAt) : and(eq(t.phoneSessions.workspaceId, workspaceId), isNull(t.phoneSessions.endedAt))),
+      held: (now) => db.select().from(t.phoneSessions).where(and(isNull(t.phoneSessions.releasedAt), or(isNull(t.phoneSessions.endedAt), gt(t.phoneSessions.leaseUntil, now)))),
       put: (session) => upsert(t.phoneSessions, session, t.phoneSessions.id, eq(t.phoneSessions.workspaceId, session.workspaceId)),
     },
 

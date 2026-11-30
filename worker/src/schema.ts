@@ -312,4 +312,6 @@ export const phoneSessions = sqliteTable('phone_sessions', {
   lastBeatAt: integer('last_beat_at').notNull(),
   endedAt: integer('ended_at'),
   endReason: text('end_reason'),
+  leaseUntil: integer('lease_until').notNull(),
+  releasedAt: integer('released_at'),
 }, (t) => [index('phone_sessions_workspace').on(t.workspaceId, t.openedAt), index('phone_sessions_open').on(t.endedAt)])

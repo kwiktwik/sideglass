@@ -101,3 +101,22 @@ test('parseUiDump keeps labelled and tappable nodes with their bounds', () => {
   assert.deepEqual(nodes[0], { text: 'Sign in & go', desc: '', id: 'com.x:id/login', cls: 'Button', clickable: true, bounds: [100, 200, 500, 300] })
   assert.equal(nodes[1].desc, 'Profile')
 })
+
+test('wipe forgets the last customer: account token, capture history, settings, uploads and in-memory video (P4-05)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'sg-lab-'))
+  const slot = new Slot(3, home, '/d/3/', () => undefined)
+  mkdirSync(join(slot.dataDir, 'data'), { recursive: true })
+  for (const file of ['account.json', 'settings.json', join('data', 'history.sqlite')]) writeFileSync(join(slot.dataDir, file), 'customer A')
+  writeFileSync(join(slot.uploadsDir, 'a.apk'), 'x')
+  slot.send('video', 'phone', { type: 'configuration' })
+  slot.send('screen-mode', 'phone', 'fast')
+  slot.controller.setupLog.push('A was here')
+  slot.wipe()
+  assert.deepEqual(readdirSync(slot.dataDir).sort(), ['downloads', 'uploads'])
+  assert.deepEqual(readdirSync(slot.uploadsDir), [])
+  assert.deepEqual(slot.controller.setupLog, [])
+  assert.deepEqual(slot.controller.settings(), {})
+  const events: string[] = []
+  slot.catchUp({ event: (channel: string) => events.push(channel) } as never)
+  assert.deepEqual(events, [])
+})

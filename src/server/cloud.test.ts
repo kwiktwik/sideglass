@@ -5,7 +5,8 @@ import { CloudGate, keySource } from './cloud'
 
 const HOST = 'https://lab1.test'
 
-async function setup(options: { reply?: () => Response; recycleFails?: boolean } = {}) {
+async function setup(options: { reply?: () => Response } = {}) {
+  const flags = { recycleFails: false }
   const key = await newPhoneKey()
   const signer = await importPhoneKey(key.privateKey)
   const clock = { t: 1_000_000 }
@@ -13,12 +14,13 @@ async function setup(options: { reply?: () => Response; recycleFails?: boolean }
   const beats: { auth: string | null; body: Record<string, unknown> }[] = []
   const gate = new CloudGate({
     publicKeys: async () => [key.publicX],
+    slots: [1, 2],
     hostId: HOST,
     api: 'https://worker.test',
     now: () => clock.t,
     stopPhone: async (n) => void events.push(`stop ${n}`),
     recycle: async (n) => {
-      if (options.recycleFails) throw new Error('docker is down')
+      if (flags.recycleFails) throw new Error('docker is down')
       events.push(`recycle ${n}`)
     },
     fetch: (async (url: string, init: RequestInit) => {
@@ -27,9 +29,12 @@ async function setup(options: { reply?: () => Response; recycleFails?: boolean }
       return options.reply?.() ?? Response.json({ ok: true })
     }) as typeof fetch,
   })
+  // Every slot is rebuilt once at start-up, before any token can bind it.
+  await gate.start()
+  events.length = 0
   const token = (over: Partial<PhoneClaims> = {}) =>
     signPhoneToken(signer.sign, { ws: 'ws_a', phone: 1, host: HOST, scope: 'ui', exp: clock.t + 15 * 60_000, jti: 'ph_1', ...over })
-  return { gate, clock, events, beats, token, key }
+  return { gate, clock, events, beats, token, key, flags }
 }
 
 test('a phone token opens only its own phone, host and scope (P4-02)', async () => {
@@ -118,14 +123,72 @@ test('a revoked session is refused at once (P4-04)', async () => {
   assert.deepEqual(await gate.authorize(await token(), 1, 'ui'), { ok: false, status: 401, reason: 'revoked' })
 })
 
-test('a phone that cannot be rebuilt stays out of service rather than reach the next customer (P4-05)', async () => {
-  const { gate, token, clock } = await setup({ recycleFails: true })
+test('a phone that cannot be rebuilt stays out of service and is retried, never handed on (P4-05)', async () => {
+  const { gate, token, clock, flags, events } = await setup()
   await gate.authorize(await token(), 1, 'ui')
+  flags.recycleFails = true
   clock.t += 6 * 60_000
   await gate.tick()
   assert.deepEqual(gate.outOfService(), [1])
   const next = await gate.authorize(await token({ ws: 'ws_b', jti: 'ph_2' }), 1, 'ui')
   assert.deepEqual(next, { ok: false, status: 503, reason: 'phone is being reset' })
+  // A retry that fails keeps it out; one that works frees it.
+  clock.t += 61_000
+  await gate.tick()
+  assert.deepEqual(gate.outOfService(), [1])
+  flags.recycleFails = false
+  clock.t += 61_000
+  events.length = 0
+  await gate.tick()
+  assert.deepEqual(gate.outOfService(), [])
+  assert.equal((await gate.authorize(await token({ ws: 'ws_b', jti: 'ph_2', exp: clock.t + 60_000 }), 1, 'ui')).ok, true)
+})
+
+test('after a restart a slot is refused until its rebuild has worked, even with a valid token (P4-05)', async () => {
+  const key = await newPhoneKey()
+  const signer = await importPhoneKey(key.privateKey)
+  const ok = { fail: true }
+  const gate = new CloudGate({
+    publicKeys: async () => [key.publicX],
+    slots: [1],
+    hostId: HOST,
+    stopPhone: async () => undefined,
+    recycle: async () => {
+      if (ok.fail) throw new Error('docker is down')
+    },
+  })
+  await gate.start()
+  const t = await signPhoneToken(signer.sign, { ws: 'ws_a', phone: 1, host: HOST, scope: 'ui', exp: Date.now() + 60_000, jti: 'ph_1' })
+  assert.deepEqual(await gate.authorize(t, 1, 'ui'), { ok: false, status: 503, reason: 'phone is being reset' })
+  ok.fail = false
+  await gate.start()
+  assert.equal((await gate.authorize(t, 1, 'ui')).ok, true)
+})
+
+test('a stopped session cannot come back on the rebuilt phone with the same token or cookie (P4-04)', async () => {
+  const { gate, token, clock } = await setup()
+  const t = await token()
+  await gate.authorize(t, 1, 'ui')
+  clock.t += 6 * 60_000
+  await gate.tick()
+  assert.deepEqual(await gate.authorize(t, 1, 'ui'), { ok: false, status: 401, reason: 'revoked' })
+  assert.deepEqual(await gate.authorize(await token({ scope: 'mcp' }), 1, 'mcp'), { ok: false, status: 401, reason: 'revoked' })
+  // A stop from the worker does the same.
+  const stopped = await setup({ reply: () => Response.json({ ok: false, stop: 'closed by you' }) })
+  const t2 = await stopped.token({ jti: 'ph_9' })
+  await stopped.gate.authorize(t2, 1, 'ui')
+  await stopped.gate.tick()
+  assert.deepEqual(await stopped.gate.authorize(t2, 1, 'ui'), { ok: false, status: 401, reason: 'revoked' })
+})
+
+test('the lab reports the end after the rebuild, even when the token has expired (P4-03)', async () => {
+  const { gate, token, clock, beats, events } = await setup({ reply: () => Response.error() })
+  await gate.authorize(await token(), 1, 'ui')
+  clock.t += 20 * 60_000
+  await gate.tick()
+  assert.deepEqual(events, ['stop 1', 'recycle 1'])
+  const last = beats.at(-1)
+  assert.equal(last?.body.state, 'ended')
 })
 
 test('the key list comes from a fixed list or the worker, cached ten minutes', async () => {

@@ -7,7 +7,9 @@
  *     until the phone has been stopped and rebuilt from a clean container;
  *   - a signed heartbeat goes to the worker every minute per bound phone, and the worker meters minutes
  *     from them. The reply can stop the phone or revoke a session at once;
- *   - a phone with no input for 5 minutes, or whose token has run out, is stopped.
+ *   - a phone with no input for 5 minutes, or whose token has run out, is stopped;
+ *   - a phone is dirty until a rebuild has succeeded in this process: every slot is rebuilt at start-up, and a
+ *     failed rebuild is retried, so a restart or a crash never hands one customer's phone to the next.
  *
  * The lab holds only public keys. SIDEGLASS_TOKEN stays the admin path and is checked by the caller.
  */
@@ -22,9 +24,11 @@ export interface CloudOptions {
   api?: string
   fetch?: typeof fetch
   now?: () => number
+  /** The phone slots this lab runs as cloud phones. */
+  slots: number[]
   /** Stops the phone's session. */
   stopPhone: (slot: number) => Promise<void>
-  /** Rebuilds the phone's container from the clean image and wipes its data. */
+  /** Wipes the phone's lab state and rebuilds its container from the clean image. */
   recycle: (slot: number) => Promise<void>
   log?: (line: string) => void
   idleMs?: number
@@ -43,8 +47,12 @@ interface Bound {
 
 export class CloudGate {
   private readonly bound = new Map<number, Bound>()
-  private readonly recycling = new Set<number>()
-  private readonly revoked = new Set<string>()
+  /** Slots not yet rebuilt in this process (or whose rebuild failed): nobody may bind them. */
+  private readonly dirty = new Set<number>()
+  private readonly resetting = new Set<number>()
+  private readonly lastReset = new Map<number, number>()
+  /** Session ids that may not come back, until their token would have expired anyway. */
+  private readonly revoked = new Map<string, number>()
   private readonly now: () => number
   private readonly doFetch: typeof fetch
   readonly idleMs: number
@@ -55,6 +63,40 @@ export class CloudGate {
     this.doFetch = options.fetch ?? fetch
     this.idleMs = options.idleMs ?? 5 * 60_000
     this.beatMs = options.beatMs ?? 60_000
+    for (const slot of options.slots) this.dirty.add(slot)
+  }
+
+  /** Rebuilds every slot before it can be used. Awaiting it is optional: phones are refused until their slot is done. */
+  async start(): Promise<void> {
+    await Promise.all([...this.dirty].map((slot) => this.rebuild(slot)))
+  }
+
+  private async rebuild(slot: number): Promise<boolean> {
+    if (this.resetting.has(slot)) return false
+    this.resetting.add(slot)
+    this.lastReset.set(slot, this.now())
+    try {
+      await this.options.stopPhone(slot)
+      await this.options.recycle(slot)
+      this.dirty.delete(slot)
+      return true
+    } catch (error) {
+      // The slot stays out of service: a phone that could not be rebuilt must not reach the next customer.
+      this.log(`phone ${slot}: reset failed, phone stays out of service: ${(error as Error).message}`)
+      return false
+    } finally {
+      this.resetting.delete(slot)
+    }
+  }
+
+  private isRevoked(jti: string): boolean {
+    const until = this.revoked.get(jti)
+    if (until === undefined) return false
+    if (until <= this.now()) {
+      this.revoked.delete(jti)
+      return false
+    }
+    return true
   }
 
   /** Is this token allowed to use `slot` for `scope` now? Binds the phone to the session on first use. */
@@ -66,8 +108,8 @@ export class CloudGate {
     if (claims.host !== this.options.hostId) return { ok: false, status: 403, reason: 'token is for another host' }
     if (claims.phone !== slot) return { ok: false, status: 403, reason: 'token is for another phone' }
     if (claims.scope !== scope) return { ok: false, status: 403, reason: `token does not allow ${scope}` }
-    if (this.revoked.has(claims.jti)) return { ok: false, status: 401, reason: 'revoked' }
-    if (this.recycling.has(slot)) return { ok: false, status: 503, reason: 'phone is being reset' }
+    if (this.isRevoked(claims.jti)) return { ok: false, status: 401, reason: 'revoked' }
+    if (this.dirty.has(slot)) return { ok: false, status: 503, reason: 'phone is being reset' }
     const now = this.now()
     const current = this.bound.get(slot)
     if (current && current.claims.jti !== claims.jti) return { ok: false, status: 409, reason: 'phone is in use' }
@@ -103,6 +145,10 @@ export class CloudGate {
       else if (now >= state.claims.exp) await this.end(slot, 'token expired')
       else if (now - state.lastBeat >= this.beatMs) await this.beat(slot, state)
     }
+    // A slot whose rebuild failed is tried again once a minute.
+    for (const slot of [...this.dirty]) {
+      if (!this.bound.has(slot) && now - (this.lastReset.get(slot) ?? 0) >= this.beatMs) await this.rebuild(slot).then((ok) => ok && this.log(`phone ${slot} is back in service`))
+    }
   }
 
   private async beat(slot: number, state: Bound): Promise<void> {
@@ -117,45 +163,42 @@ export class CloudGate {
       if (res.status === 401 || res.status === 403 || res.status === 402) return await this.end(slot, `worker refused the heartbeat (${res.status})`)
       if (!res.ok) return void this.log(`phone ${slot}: heartbeat ${res.status}`)
       const reply = (await res.json()) as { stop?: string; revoke?: string[] }
-      for (const jti of reply.revoke ?? []) this.revoked.add(jti)
-      if (reply.stop || this.revoked.has(state.claims.jti)) await this.end(slot, reply.stop ?? 'revoked')
+      for (const jti of reply.revoke ?? []) this.revoked.set(jti, this.now() + 24 * 3600_000)
+      if (reply.stop || this.isRevoked(state.claims.jti)) await this.end(slot, reply.stop ?? 'revoked')
     } catch (error) {
       // The worker being unreachable must not bill or hold a phone for ever: the token's own expiry still stops it.
       this.log(`phone ${slot}: heartbeat failed: ${(error as Error).message}`)
     }
   }
 
-  /** Stop the phone, rebuild it from the clean image, then free the slot. */
+  /** Stop the phone and rebuild it, then tell the worker the slot is free. The session's token never works again. */
   async end(slot: number, reason: string): Promise<void> {
     const state = this.bound.get(slot)
-    if (!state || this.recycling.has(slot)) return
+    if (!state) return
     this.log(`phone ${slot} ending (${reason})`)
     this.bound.delete(slot)
-    this.recycling.add(slot)
-    try {
-      await this.options.stopPhone(slot)
-      await this.tell(state, 'ended', reason)
-      await this.options.recycle(slot)
-    } catch (error) {
-      // Keep the slot out of service: a phone that could not be rebuilt must not reach the next customer.
-      this.log(`phone ${slot}: reset failed, phone stays out of service: ${(error as Error).message}`)
-      return
-    }
-    this.recycling.delete(slot)
+    // Refused from here on, even though the same token (and cookie) is still valid and the rebuilt phone is free.
+    this.revoked.set(state.claims.jti, this.now() + 24 * 3600_000)
+    this.dirty.add(slot)
+    if (await this.rebuild(slot)) await this.tell(state, reason)
   }
 
-  /** Slots a failed reset has left out of service. */
+  /** Slots that are not usable: being rebuilt, or whose rebuild failed. */
   outOfService(): number[] {
-    return [...this.recycling]
+    return [...this.dirty]
   }
 
-  private async tell(state: Bound, kind: 'ended', reason: string): Promise<void> {
-    if (!this.options.api || this.now() >= state.claims.exp) return
+  /**
+   * The worker frees the slot when told (or when the token lease runs out). The worker accepts this one
+   * call on an expired token, so a phone that outlived its token still gets reported.
+   */
+  private async tell(state: Bound, reason: string): Promise<void> {
+    if (!this.options.api) return
     await this.doFetch(`${this.options.api.replace(/\/+$/, '')}/cloud/heartbeat`, {
       method: 'POST',
       headers: { authorization: `Bearer ${state.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ phone: state.claims.phone, host: this.options.hostId, state: kind, reason }),
-    }).catch(() => undefined)
+      body: JSON.stringify({ phone: state.claims.phone, host: this.options.hostId, state: 'ended', reason }),
+    }).catch((error: Error) => this.log(`phone ${state.claims.phone}: could not report the end: ${error.message}`))
   }
 
   private log(line: string): void {

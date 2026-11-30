@@ -63,27 +63,34 @@ export function parsePhoneSpec(spec: string): { phone: PhoneMode; serial?: strin
   return { phone: kind, serial: kind === 'virtual' ? undefined : serial }
 }
 
+const cloudKeys = keySource({ pubkeys: process.env.SIDEGLASS_CLOUD_PUBKEYS, jwksUrl: process.env.SIDEGLASS_CLOUD_JWKS_URL })
 const fileDirs = (process.env.SIDEGLASS_FILES ?? '').split(':').filter(Boolean).map((dir) => resolve(dir))
 const slots = new Map<number, Slot>()
+
+/** The first-run phone from SIDEGLASS_PHONE_<n>, saved only when the slot has no choice yet. */
+function applyPhoneSpec(slot: Slot, n: number): void {
+  const spec = process.env[`SIDEGLASS_PHONE_${n}`]
+  if (!spec) return
+  const parsed = parsePhoneSpec(spec)
+  if (!parsed) throw new Error(`SIDEGLASS_PHONE_${n} must be virtual or usb[:serial]`)
+  // A saved virtual phone this computer cannot run (left by a failed setup) counts as unset.
+  const saved = slot.controller.settings()
+  // Only a first-run default: a choice made in the browser since then wins.
+  if (!saved.phone) {
+    const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
+    if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
+    saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
+  }
+}
+
 for (let n = 1; n <= slotCount; n++) {
   const slot = new Slot(n, home, `/d/${n}/`, (line) => log(`[phone ${n}] ${line}`), fileDirs)
-  const spec = process.env[`SIDEGLASS_PHONE_${n}`]
-  if (spec) {
-    const parsed = parsePhoneSpec(spec)
-    if (!parsed) throw new Error(`SIDEGLASS_PHONE_${n} must be virtual or usb[:serial]`)
-    // A saved virtual phone this computer cannot run (left by a failed setup) counts as unset.
-    const saved = slot.controller.settings()
-    // Only a first-run default: a choice made in the browser since then wins.
-    if (!saved.phone) {
-      const noVirtual = parsed.phone === 'virtual' ? virtualPhoneUnsupported() : null
-      if (noVirtual) throw new Error(`SIDEGLASS_PHONE_${n}=virtual: ${noVirtual}`)
-      saveSettings(slot.controller.settingsFile, { ...saved, phone: parsed.phone, usbSerial: parsed.serial })
-    }
-  }
+  applyPhoneSpec(slot, n)
   slot.controller.init()
   slots.set(n, slot)
 }
-if (process.env.SIDEGLASS_AUTOSTART === '1') {
+// Cloud phones start when a customer opens one, after the slot has been rebuilt.
+if (process.env.SIDEGLASS_AUTOSTART === '1' && !cloudKeys) {
   for (const slot of slots.values()) {
     if (slot.controller.settings().phone) void slot.controller.start()
   }
@@ -91,7 +98,6 @@ if (process.env.SIDEGLASS_AUTOSTART === '1') {
 const audits = new Audits(join(home, 'audits'))
 
 // Sideglass Cloud: per-phone tokens from the worker, metering heartbeats, a clean container per session.
-const cloudKeys = keySource({ pubkeys: process.env.SIDEGLASS_CLOUD_PUBKEYS, jwksUrl: process.env.SIDEGLASS_CLOUD_JWKS_URL })
 let cloud: CloudGate | null = null
 if (cloudKeys) {
   const recycleCmd = process.env.SIDEGLASS_CLOUD_RECYCLE?.trim()
@@ -99,8 +105,11 @@ if (cloudKeys) {
   // Without a rebuild step one customer's apps and files would reach the next, so the lab refuses to start.
   if (!recycleCmd) throw new Error('SIDEGLASS_CLOUD_RECYCLE is required when Sideglass Cloud is on')
   if (!hostId) throw new Error('SIDEGLASS_CLOUD_HOST is required when Sideglass Cloud is on')
+  // Every phone's MCP token could read these host folders, so customers' phones never share them.
+  if (fileDirs.length) throw new Error('SIDEGLASS_FILES cannot be set when Sideglass Cloud is on')
   cloud = new CloudGate({
     publicKeys: cloudKeys,
+    slots: [...slots.keys()],
     hostId,
     api: process.env.SIDEGLASS_CLOUD_API,
     log,
@@ -115,14 +124,15 @@ if (cloudKeys) {
     recycle: async (n) => {
       const slot = slots.get(n)
       if (!slot) return
-      for (const dir of [slot.uploadsDir, slot.downloadsDir]) {
-        rmSync(dir, { recursive: true, force: true })
-        mkdirSync(dir, { recursive: true })
-      }
+      // Everything the last customer left goes first, then the container is rebuilt from the clean image.
+      slot.wipe()
+      applyPhoneSpec(slot, n)
       const [cmd, ...args] = recycleCmd.split(/\s+/).map((part) => part.replace('{slot}', String(n)))
       await new Promise<void>((done, fail) => execFile(cmd, args, { timeout: 180_000 }, (error) => (error ? fail(error) : done())))
     },
   })
+  // No phone can be bound until its slot has been rebuilt in this process (also after a crash or a restart).
+  void cloud.start()
   setInterval(() => void cloud?.tick(), 15_000).unref()
 }
 

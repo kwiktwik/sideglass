@@ -126,6 +126,24 @@ export class Slot implements Host {
     }
   }
 
+  /**
+   * Forget everything the last customer left (cloud phones): the whole data folder (the Sideglass Cloud
+   * account token, capture history, settings with their upstream proxy, screen maps, uploads, downloads)
+   * and the state kept in memory (video, setup steps, the network exit). The phone must be stopped first.
+   */
+  wipe(): void {
+    rmSync(this.dataDir, { recursive: true, force: true })
+    mkdirSync(this.uploadsDir, { recursive: true })
+    mkdirSync(this.downloadsDir, { recursive: true })
+    this.video.clear()
+    this.screenMode.clear()
+    const c = this.controller
+    c.progress = null
+    c.progressSteps.clear()
+    c.setupLog.length = 0
+    void c.upstream.apply(undefined)
+  }
+
   /** Run a call from one browser. */
   async invoke(client: Client, channel: string, args: unknown[]): Promise<unknown> {
     const { controller } = this

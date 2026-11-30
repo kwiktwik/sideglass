@@ -5,7 +5,9 @@
 # The container is removed with its anonymous volumes and a new one is started from $REDROID_IMAGE, so
 # nothing the last customer installed, signed in to or saved survives. Phone n listens for adb on
 # 127.0.0.1:$((BASE_PORT + n)): set SIDEGLASS_PHONE_<n>=usb:127.0.0.1:<that port> for each slot.
-# Exits non-zero when the new container is not booted, and the lab then keeps the slot out of service.
+# The phones sit on their own bridge whose egress to private ranges is dropped on the host by
+# phone-firewall.sh (instance metadata, the VPC, this host, other phones). Needs root or passwordless sudo
+# for iptables. Exits non-zero when the new container is not booted, and the lab then keeps the slot out of service.
 set -euo pipefail
 
 slot="${1:?usage: recycle-phone.sh <slot>}"
@@ -15,9 +17,15 @@ base_port="${BASE_PORT:-5555}"
 port=$((base_port + slot))
 name="redroid-$slot"
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"$here/phone-firewall.sh"
+network="${PHONE_NETWORK:-sgphones}"
+
 docker rm -f -v "$name" >/dev/null 2>&1 || true
 # No volume is mounted: /data lives in the container layer and goes with it.
+# Public resolvers only: the VPC resolver is in a blocked range.
 docker run -d --name "$name" --privileged --pull never \
+  --network "$network" --dns 1.1.1.1 --dns 8.8.8.8 \
   -p "127.0.0.1:$port:5555" "$image" \
   androidboot.redroid_width=720 androidboot.redroid_height=1280 >/dev/null
 

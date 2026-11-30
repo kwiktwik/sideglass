@@ -328,4 +328,8 @@ export interface PhoneSession {
   lastBeatAt: number
   endedAt: number | null
   endReason: string | null
+  /** The newest token's expiry. The lab stops the phone by then at the latest, so the slot is safe to give away after it. */
+  leaseUntil: number
+  /** When the lab reported the phone rebuilt (or the lease ran out and a cron noticed). Until then the slot is taken. */
+  releasedAt: number | null
 }

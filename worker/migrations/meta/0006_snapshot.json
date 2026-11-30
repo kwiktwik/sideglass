@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "e9649dcb-3887-409b-9d69-a51664022791",
+  "id": "425a78a1-bdd8-449d-8ea5-2fb4341cbd4b",
   "prevId": "aa414c0b-47e2-475f-8aca-662820fed7ab",
   "tables": {
     "admin_actions": {
@@ -1123,6 +1123,20 @@
         "end_reason": {
           "name": "end_reason",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "lease_until": {
+          "name": "lease_until",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "released_at": {
+          "name": "released_at",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false

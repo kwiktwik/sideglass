@@ -16,8 +16,11 @@ export interface PhoneHost {
   slots: number[]
 }
 
-/** A session with no heartbeat for this long has ended: the lab beats every 60 s, so that is two misses and some slack. */
+/** A session with no heartbeat for this long is quiet: the lab beats every 60 s, so that is two misses and some slack. */
 export const BEAT_LIVE_MS = 150_000
+
+/** How long after expiry the lab may still report that a phone ended. */
+const END_REPORT_GRACE_MS = 24 * 3600_000
 
 /** Parses SIDEGLASS_PHONE_HOSTS: `[{"id":"https://lab1.example","slots":[1,2,3,4]}]`. */
 export function parsePhoneHosts(raw: string | undefined): PhoneHost[] {
@@ -56,7 +59,7 @@ export interface PhoneTokens {
   minutesLeft: number
 }
 
-export type HeartbeatReply = { ok: true; minutesLeft: number } | { ok: false; stop: string }
+export type HeartbeatReply = { ok: true; minutesLeft: number } | { ok: false; stop: string; revoke: string[] }
 
 export const monthStart = (now: number): number => {
   const d = new Date(now)
@@ -95,12 +98,9 @@ export class Phones {
     return sessions.reduce((sum, session) => sum + billedMinutes(session), 0)
   }
 
-  private isLive(session: PhoneSession): boolean {
-    return session.endedAt === null && this.now() - session.lastBeatAt < BEAT_LIVE_MS
-  }
-
-  async live(workspaceId: string): Promise<PhoneSession[]> {
-    return (await this.store.phoneSessions.open(workspaceId)).filter((session) => this.isLive(session))
+  /** Sessions of this workspace that have not ended: what the plan's "phones at once" counts. */
+  private async mine(workspaceId: string): Promise<PhoneSession[]> {
+    return this.store.phoneSessions.open(workspaceId)
   }
 
   async open(workspace: Workspace, allowance: Allowance): Promise<PhoneTokens> {
@@ -109,16 +109,27 @@ export class Phones {
     if (!allowance.running) throw new CloudError(403, 'phones', 'Cloud phones are stopped for this workspace.')
     const used = await this.usedMinutes(workspace.id)
     if (used >= allowance.minutes) throw new CloudError(402, 'minutes', 'No phone minutes left this month.')
-    const mine = await this.live(workspace.id)
-    if (mine.length >= allowance.phones) throw new CloudError(409, 'phones', `Your plan runs ${allowance.phones} phone${allowance.phones === 1 ? '' : 's'} at a time. Close one first.`)
-    // A slot is taken until its session ends, or stops beating (the lab then rebuilds it).
-    const taken = new Set((await this.store.phoneSessions.open()).filter((s) => this.isLive(s)).map((s) => `${s.host}#${s.slot}`))
-    const slot = this.hosts.flatMap((host) => host.slots.map((n) => ({ host: host.id, slot: n }))).find((s) => !taken.has(`${s.host}#${s.slot}`))
-    if (!slot) throw new CloudError(503, 'capacity', 'Every cloud phone is busy. Try again in a few minutes.')
-    const now = this.now()
-    const session: PhoneSession = { id: randomId('ph'), workspaceId: workspace.id, host: slot.host, slot: slot.slot, openedAt: now, lastBeatAt: now, endedAt: null, endReason: null }
-    await this.store.phoneSessions.put(session)
-    return this.tokens(signing.sign, session, allowance.minutes - used)
+    if ((await this.mine(workspace.id)).length >= allowance.phones) throw new CloudError(409, 'phones', `Your plan runs ${allowance.phones} phone${allowance.phones === 1 ? '' : 's'} at a time. Close one first.`)
+    // Taking a slot is one step at a time: two opens that both saw it free would both mint tokens for it.
+    const until = this.now() + 10_000
+    let held = false
+    for (let attempt = 0; attempt < 5 && !held; attempt++) {
+      held = await this.store.locks.claim('phone-open', this.now(), until)
+      if (!held) await new Promise((resolve) => setTimeout(resolve, 60))
+    }
+    if (!held) throw new CloudError(503, 'busy', 'Cloud phones are busy right now. Try again.')
+    try {
+      // A slot stays taken until the lab says the phone was rebuilt, or the lab's token lease on it has run out.
+      const taken = new Set((await this.store.phoneSessions.held(this.now())).map((s) => `${s.host}#${s.slot}`))
+      const slot = this.hosts.flatMap((host) => host.slots.map((n) => ({ host: host.id, slot: n }))).find((s) => !taken.has(`${s.host}#${s.slot}`))
+      if (!slot) throw new CloudError(503, 'capacity', 'Every cloud phone is busy. Try again in a few minutes.')
+      const now = this.now()
+      const session: PhoneSession = { id: randomId('ph'), workspaceId: workspace.id, host: slot.host, slot: slot.slot, openedAt: now, lastBeatAt: now, endedAt: null, endReason: null, leaseUntil: now + PHONE_TOKEN_TTL_MS, releasedAt: null }
+      await this.store.phoneSessions.put(session)
+      return await this.tokens(signing.sign, session, allowance.minutes - used)
+    } finally {
+      await this.store.locks.release('phone-open', until)
+    }
   }
 
   /** New tokens for a session still open: the browser calls this while the phone is in use. */
@@ -147,6 +158,11 @@ export class Phones {
 
   private async tokens(sign: CryptoKey, session: PhoneSession, minutesLeft: number): Promise<PhoneTokens> {
     const exp = this.now() + PHONE_TOKEN_TTL_MS
+    // The lab may keep the phone until this token expires, so the slot stays taken until then.
+    if (exp > session.leaseUntil) {
+      session.leaseUntil = exp
+      await this.store.phoneSessions.put(session)
+    }
     const claims = (scope: PhoneClaims['scope']): PhoneClaims => ({ ws: session.workspaceId, phone: session.slot, host: session.host, scope, exp, jti: session.id })
     return {
       id: session.id,
@@ -168,21 +184,27 @@ export class Phones {
    */
   async heartbeat(token: string, input: { host: unknown; phone: unknown; state: unknown; reason: unknown }, workspaceOf: (id: string) => Promise<{ workspace: Workspace; allowance: Allowance } | null>): Promise<HeartbeatReply> {
     const signing = await this.signing()
-    const check = await verifyPhoneToken([signing.publicX], token, this.now())
+    // Only the report that a phone ended is taken on an expired token: a phone can outlive its token.
+    const reportingEnd = input.state === 'ended'
+    const check = await verifyPhoneToken([signing.publicX], token, reportingEnd ? this.now() - END_REPORT_GRACE_MS : this.now())
     if (!check.ok) throw new CloudError(401, 'token', `Phone token refused: ${check.reason}.`)
     const { claims } = check
     if (claims.host !== input.host || claims.phone !== input.phone) throw new CloudError(403, 'token', 'The token is for another phone.')
     const session = await this.store.phoneSessions.byId(claims.jti)
     if (!session || session.workspaceId !== claims.ws) throw new CloudError(401, 'token', 'Unknown phone session.')
-    if (session.endedAt !== null) return { ok: false, stop: session.endReason ?? 'ended' }
-    if (input.state === 'ended') {
-      await this.end(session, this.now(), typeof input.reason === 'string' ? input.reason.slice(0, 80) : 'ended by the lab')
-      return { ok: false, stop: 'ended' }
+    if (reportingEnd) {
+      // The lab has rebuilt the phone: the slot can go to someone else now.
+      if (session.endedAt === null) await this.end(session, this.now(), typeof input.reason === 'string' ? input.reason.slice(0, 80) : 'ended by the lab')
+      session.releasedAt = this.now()
+      await this.store.phoneSessions.put(session)
+      return { ok: false, stop: 'ended', revoke: [session.id] }
     }
+    // An ended session never comes back, and the lab is told to drop its token.
+    if (session.endedAt !== null) return { ok: false, stop: session.endReason ?? 'ended', revoke: [session.id] }
     const scope = await workspaceOf(session.workspaceId)
     if (!scope || !scope.allowance.running) {
       await this.end(session, this.now(), 'workspace stopped')
-      return { ok: false, stop: 'workspace stopped' }
+      return { ok: false, stop: 'workspace stopped', revoke: [session.id] }
     }
     // The beat counts before the check, so the last minute is billed even when it uses the allowance up.
     session.lastBeatAt = this.now()
@@ -190,17 +212,24 @@ export class Phones {
     const left = scope.allowance.minutes - (await this.usedMinutes(session.workspaceId))
     if (left <= 0) {
       await this.end(session, this.now(), 'out of minutes')
-      return { ok: false, stop: 'out of minutes' }
+      return { ok: false, stop: 'out of minutes', revoke: [session.id] }
     }
     return { ok: true, minutesLeft: left }
   }
 
-  /** Cron: a session that stopped beating has ended, as of its last beat. Billing stops there. */
+  /**
+   * Cron: a session that stopped beating has ended, as of its last beat, which is where billing stops. Its
+   * slot is released only when the lab's token lease has run out: until then the lab may still hold the phone
+   * (it stops it itself at that point), and a slot given away earlier would put two customers on one phone.
+   */
   async reap(): Promise<number> {
     let ended = 0
+    const now = this.now()
     for (const session of await this.store.phoneSessions.open()) {
-      if (this.now() - session.lastBeatAt < BEAT_LIVE_MS) continue
+      if (now - session.lastBeatAt < BEAT_LIVE_MS || now < session.leaseUntil) continue
       await this.end(session, session.lastBeatAt, 'no heartbeat')
+      session.releasedAt = now
+      await this.store.phoneSessions.put(session)
       ended += 1
     }
     return ended
