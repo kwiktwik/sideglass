@@ -8,7 +8,7 @@ import { Changes } from './screens/Changes'
 import { Overview } from './screens/Overview'
 import { WatchDetail } from './screens/WatchDetail'
 import { Watches } from './screens/Watches'
-import { Empty, Panel } from './ui'
+import { Empty } from './ui'
 import './app.css'
 
 function Screen() {
@@ -30,9 +30,7 @@ function Screen() {
       return (
         <>
           <ScreenHead title="No such page" />
-          <Panel>
-            <Empty title="This page is not in the dashboard" action={<Link to="/dashboard" className="btn btn--card">Go to the overview</Link>} />
-          </Panel>
+          <Empty title="This page is not in the dashboard" action={<Link to="/dashboard" className="btn btn-card">Go to the overview</Link>} />
         </>
       )
   }

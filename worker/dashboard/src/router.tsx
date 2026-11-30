@@ -27,6 +27,11 @@ export function useRoute(): Route {
   return matchRoute(current.split('?')[0])
 }
 
+/** The current query string, re-read when it changes. */
+export function useSearch(): string {
+  return useSyncExternalStore(subscribe, () => location.search)
+}
+
 /**
  * One query parameter as state. Setting it replaces the history entry (filters) unless `push` is asked
  * for (tabs), and an empty value or the fallback drops it from the URL.

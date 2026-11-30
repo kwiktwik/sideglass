@@ -46,6 +46,15 @@ export function every(seconds: number): string {
   return unit(seconds, 'second')
 }
 
+/** The interval alone, as a table cell says it: 10 seconds, 5 minutes, 1 hour, 2 days. */
+export function interval(seconds: number): string {
+  const unit = (count: number, name: string) => `${count} ${name}${count === 1 ? '' : 's'}`
+  if (seconds % 86_400 === 0) return unit(seconds / 86_400, 'day')
+  if (seconds % 3600 === 0) return unit(seconds / 3600, 'hour')
+  if (seconds % 60 === 0) return unit(seconds / 60, 'minute')
+  return unit(seconds, 'second')
+}
+
 export function bytes(count: number): string {
   if (count < 1024) return `${count} B`
   if (count < 1024 * 1024) return `${(count / 1024).toFixed(1)} KB`

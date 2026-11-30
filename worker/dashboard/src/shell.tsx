@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from '
 import { LEGAL } from '../../src/legal'
 import { api, type Me } from './api'
 import { day } from './format'
-import { Link, useRoute } from './router'
+import { Link, useRoute, useSearch } from './router'
 import { NAV, section } from './routes'
 import { useAction, useResource, type Resource } from './ui'
 
@@ -10,15 +10,17 @@ import { useAction, useResource, type Resource } from './ui'
 const MeContext = createContext<{ me: Resource<Me>; reload: () => void }>({ me: { state: 'loading' }, reload: () => {} })
 export const useMe = () => useContext(MeContext)
 
+/** The design's top bar: the wordmark, six destinations and who is signed in. Under 60rem it folds into a menu. */
 export function Shell({ children }: { children: ReactNode }) {
   const [me, reload] = useResource(api.me, [])
   const route = useRoute()
-  const current = section(route)
+  const search = useSearch()
+  const current = section(route, search)
   const [menuOpen, setMenuOpen] = useState(false)
   // A new screen closes the phone menu.
-  const where = route.screen === 'watch' ? `watch:${route.id}` : route.screen
+  const where = `${current}:${route.screen === 'watch' ? route.id : ''}`
   useEffect(() => setMenuOpen(false), [where])
-  const label = NAV.find((item) => item.screen === current)?.label
+  const label = route.screen === 'watch' ? 'Watch' : NAV.find((item) => item.section === current)?.label
   useEffect(() => {
     document.title = label ? `${label} · Sideglass Cloud` : 'Sideglass Cloud'
   }, [label])
@@ -28,37 +30,32 @@ export function Shell({ children }: { children: ReactNode }) {
       <a className="skip" href="#main">
         Skip to content
       </a>
-      <header className="topbar">
-        <div className="topbar-inner">
-          <Link to="/dashboard" className="wordmark">
+      <header className="top">
+        <div className="top-in">
+          <Link to="/dashboard" className="mark">
             Sideglass Cloud
           </Link>
-          <button type="button" className="btn btn--card menu-toggle" aria-expanded={menuOpen} aria-controls="primary-nav" onClick={() => setMenuOpen((open) => !open)}>
+          <button type="button" className="btn btn-card menu-toggle" aria-expanded={menuOpen} aria-controls="primary-nav" onClick={() => setMenuOpen((open) => !open)}>
             Menu
           </button>
-          <nav id="primary-nav" className={`nav${menuOpen ? ' nav--open' : ''}`} aria-label="Dashboard">
-            <ul>
-              {NAV.map((item) => (
-                <li key={item.screen}>
-                  <Link to={item.to} className="nav-link" aria-current={item.screen === current ? 'page' : undefined}>
-                    {item.label}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-            <div className="nav-who">
-              {me.state === 'ready' ? <span className="muted nav-email">{me.data.email}</span> : null}
-              <form method="post" action="/logout">
-                <button type="submit" className="btn btn--quiet">
-                  Sign out
-                </button>
-              </form>
-            </div>
-          </nav>
+          <div id="primary-nav" className={`top-nav${menuOpen ? ' top-nav--open' : ''}`}>
+            <nav aria-label="Main">
+              <ul className="nav">
+                {NAV.map((item) => (
+                  <li key={item.section}>
+                    <Link to={item.to} aria-current={item.section === current ? 'page' : undefined}>
+                      {item.label}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </nav>
+            {me.state === 'ready' ? <span className="who">{me.data.email}</span> : null}
+          </div>
         </div>
       </header>
       {me.state === 'ready' ? <AccountBanners me={me.data} reload={reload} /> : null}
-      <main id="main" className="main" tabIndex={-1}>
+      <main id="main" className="wrap" tabIndex={-1}>
         {children}
       </main>
     </MeContext.Provider>
@@ -76,35 +73,39 @@ function AccountBanners({ me, reload }: { me: Me; reload: () => void }) {
           We updated the {me.legalOutdated.map((id) => POLICY_NAMES[id] ?? id).join(', ')}. Your account keeps working; accept the new version to keep it current.{' '}
           <a href="/legal/terms">Terms</a>, <a href="/legal/privacy">privacy</a>, <a href="/legal/acceptable-use">acceptable use</a>.
         </p>
-        <button type="button" className="btn btn--ink" aria-busy={accept.busy} disabled={accept.busy} onClick={() => accept.run(() => api.acceptLegal({ ...LEGAL })).then((done) => done && reload())}>
+        <button type="button" className="btn btn-ink" aria-busy={accept.busy} disabled={accept.busy} onClick={() => accept.run(() => api.acceptLegal({ ...LEGAL })).then((done) => done && reload())}>
           Accept
         </button>
-        {accept.error ? <p className="error">{accept.error}</p> : null}
+        {accept.error ? <p className="err">{accept.error}</p> : null}
       </div>,
     )
   }
   if (me.deletionDueAt) {
     banners.push(
       <div className="banner" key="deletion" role="region" aria-label="Account deletion">
-        <p>
-          This account will be deleted by {day(me.deletionDueAt)}. Watches and alerts are paused until then. <Link to="/dashboard/account">Keep my account</Link>
-        </p>
+        <p>This account will be deleted by {day(me.deletionDueAt)}. Watches and alerts are paused until then.</p>
+        <Link to="/dashboard/account" className="btn btn-card">
+          Keep my account
+        </Link>
       </div>,
     )
   }
   if (me.entitlements.suspended) {
     banners.push(
       <div className="banner" key="suspended" role="region" aria-label="Suspension">
-        <p>This workspace is suspended. Watches are paused and paid actions are refused. Email hello.kwiktwik@gmail.com to ask why.</p>
+        <p className="err">This workspace is suspended. Watches are paused and paid actions are refused. Email hello.kwiktwik@gmail.com to ask why.</p>
       </div>,
     )
   }
   if (me.entitlements.status === 'grace' && me.entitlements.graceUntil) {
     banners.push(
       <div className="banner" key="grace" role="region" aria-label="Payment">
-        <p>
-          The last payment failed. Update the card by {day(me.entitlements.graceUntil)} to keep the {me.entitlements.planName} plan. <Link to="/dashboard/account">Billing</Link>
+        <p className="err">
+          The last payment failed. Update the card by {day(me.entitlements.graceUntil)} to keep the {me.entitlements.planName} plan.
         </p>
+        <Link to="/dashboard/account" className="btn btn-card">
+          Billing
+        </Link>
       </div>,
     )
   }
@@ -113,20 +114,22 @@ function AccountBanners({ me, reload }: { me: Me; reload: () => void }) {
 
 const POLICY_NAMES: Record<string, string> = { terms: 'terms', privacy: 'privacy policy', aup: 'acceptable use policy' }
 
-/** A screen's heading row: the title, a line under it, and its actions on the right. */
-export function ScreenHead({ title, lede, actions, back }: { title: ReactNode; lede?: ReactNode; actions?: ReactNode; back?: { to: string; label: string } }) {
+/** A screen's heading: the title, the lead under it, and its actions on the right. */
+export function ScreenHead({ title, lede, actions, crumb }: { title: ReactNode; lede?: ReactNode; actions?: ReactNode; crumb?: ReactNode }) {
   return (
-    <div className="screen-head">
-      <div className="screen-title">
-        {back ? (
-          <Link to={back.to} className="back">
-            {back.label}
-          </Link>
-        ) : null}
-        <h1>{title}</h1>
-        {lede ? <p className="muted lede">{lede}</p> : null}
+    <>
+      {crumb ? (
+        <nav className="crumb" aria-label="Breadcrumb">
+          {crumb}
+        </nav>
+      ) : null}
+      <div className="head">
+        <div>
+          <h1>{title}</h1>
+          {lede ? <div className="lead">{lede}</div> : null}
+        </div>
+        {actions ? <div className="actions">{actions}</div> : null}
       </div>
-      {actions ? <div className="screen-actions">{actions}</div> : null}
-    </div>
+    </>
   )
 }

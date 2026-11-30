@@ -1236,6 +1236,7 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   const feed = await read<{ changes: { subject: string; name: string; json: { path: string; old: unknown; new: unknown }[] }[]; next: string | null }>(`/v1/workspaces/current/feed?subject=watch&id=${board.watches[0].id}`)
   assert.equal(feed.changes.length, 1)
   assert.equal(feed.changes[0].name, 'Prices')
+  assert.equal((feed.changes[0] as unknown as { where: string }).where, 'GET api.example.com/prices')
   assert.deepEqual(feed.changes[0].json.find((change) => change.path === 'price'), { path: 'price', old: 1, new: 2 })
   const runs = await read<{ runs: { diff: { kind: string } | null }[] }>(`/v1/workspaces/current/watches/${board.watches[0].id}/runs`)
   assert.equal(runs.runs.find((run) => run.diff)?.diff?.kind, 'json')
@@ -2362,6 +2363,9 @@ test('a new user goes from the sign-in page to the dashboard in a few requests',
   const page = await (await call('/login')).text()
   assert.match(page, /Email me a sign-in link/)
   assert.match(page, /Continue with Google/)
+  // One form: the email button posts to /login, Google to /auth/google without the email field's check.
+  assert.match(page, /<form class="signin-form" method="post" action="\/login"/)
+  assert.match(page, /formaction="\/auth\/google" formnovalidate>Continue with Google/)
   assert.doesNotMatch(page, /GitHub/i)
   const sent = await call('/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test' }, body: new URLSearchParams({ email: 'new@example.com', accept: 'yes', ...legal }).toString() })
   assert.equal(sent.status, 200)

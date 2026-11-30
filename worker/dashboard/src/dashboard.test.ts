@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ago, bytes, every, runOutcome, short } from './format'
+import { ago, bytes, every, interval, runOutcome, short } from './format'
 import { changesPath, matchRoute, section, watchPath } from './routes'
 
 test('every dashboard URL, old and new, lands on a screen', () => {
@@ -16,6 +16,8 @@ test('every dashboard URL, old and new, lands on a screen', () => {
   assert.deepEqual(matchRoute('/dashboard/nope'), { screen: 'missing' })
   assert.deepEqual(matchRoute('/dashboard/watches/w_1/extra'), { screen: 'missing' })
   assert.equal(section({ screen: 'watch', id: 'w_1' }), 'watches')
+  assert.equal(section({ screen: 'changes' }, '?subject=app&id=a_1'), 'apps')
+  assert.equal(section({ screen: 'changes' }, '?subject=watch'), 'changes')
   assert.equal(watchPath('w 1', 'history'), '/dashboard/watches/w%201?tab=history')
   assert.equal(changesPath('app', 'app_1'), '/dashboard/changes?subject=app&id=app_1')
   assert.equal(changesPath(), '/dashboard/changes')
@@ -34,6 +36,8 @@ test('times, intervals and run outcomes read as the screens say them', () => {
   assert.equal(every(300), 'every 5 minutes')
   assert.equal(every(3600), 'every hour')
   assert.equal(every(172_800), 'every 2 days')
+  assert.equal(interval(3600), '1 hour')
+  assert.equal(interval(900), '15 minutes')
   assert.equal(bytes(900), '900 B')
   assert.equal(bytes(4821), '4.7 KB')
   assert.equal(short(undefined), '(missing)')

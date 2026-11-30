@@ -11,13 +11,17 @@ export type Route =
 
 export const BASE = '/dashboard'
 
-/** The top bar, in order. */
-export const NAV: { screen: Route['screen']; label: string; to: string }[] = [
-  { screen: 'overview', label: 'Overview', to: BASE },
-  { screen: 'watches', label: 'Watches', to: `${BASE}/watches` },
-  { screen: 'changes', label: 'Changes', to: `${BASE}/changes` },
-  { screen: 'alerts', label: 'Alerts', to: `${BASE}/alerts` },
-  { screen: 'account', label: 'Account', to: `${BASE}/account` },
+/** A top bar destination. Tracked apps is the changes feed filtered to apps. */
+export type Section = Route['screen'] | 'apps'
+
+/** The top bar, in the design's order. */
+export const NAV: { section: Section; label: string; to: string }[] = [
+  { section: 'overview', label: 'Overview', to: BASE },
+  { section: 'changes', label: 'Changes', to: `${BASE}/changes` },
+  { section: 'watches', label: 'Watches', to: `${BASE}/watches` },
+  { section: 'apps', label: 'Tracked apps', to: `${BASE}/changes?subject=app` },
+  { section: 'alerts', label: 'Alerts', to: `${BASE}/alerts` },
+  { section: 'account', label: 'Account', to: `${BASE}/account` },
 ]
 
 export function matchRoute(pathname: string): Route {
@@ -33,9 +37,11 @@ export function matchRoute(pathname: string): Route {
   return { screen: 'missing' }
 }
 
-/** The nav item a screen sits under: a watch's page is under Watches. */
-export function section(route: Route): Route['screen'] {
-  return route.screen === 'watch' ? 'watches' : route.screen
+/** The nav item a screen sits under: a watch's page is under Watches, app changes under Tracked apps. */
+export function section(route: Route, search = ''): Section {
+  if (route.screen === 'watch') return 'watches'
+  if (route.screen === 'changes' && new URLSearchParams(search).get('subject') === 'app') return 'apps'
+  return route.screen
 }
 
 export const watchPath = (id: string, tab?: string) => `${BASE}/watches/${encodeURIComponent(id)}${tab ? `?tab=${tab}` : ''}`

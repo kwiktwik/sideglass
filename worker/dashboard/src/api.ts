@@ -116,6 +116,8 @@ export interface FeedChange {
   subject: 'watch' | 'app'
   subjectId: string
   name: string | null
+  /** The line under the name: the watch's request without its scheme, or "Play Store listing". */
+  where: string | null
   at: number
   type: string
   summary: string

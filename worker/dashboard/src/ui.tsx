@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError } from './api'
 
-/** Data for one region of a screen, with the four states every region draws. */
+/** Data for one region of a screen, with the four states every region draws (the design's States board). */
 export type Resource<T> = { state: 'loading' } | { state: 'error'; error: ApiError } | { state: 'ready'; data: T }
 
 export function useResource<T>(load: () => Promise<T>, deps: unknown[]): [Resource<T>, () => void, (data: T) => void] {
@@ -44,63 +44,85 @@ export function useAction(): { busy: boolean; error: string; run: (action: () =>
   return { busy, error, run, clear: () => setError('') }
 }
 
-export function Panel({ title, action, children, flush, labelledBy }: { title?: ReactNode; action?: ReactNode; children: ReactNode; flush?: boolean; labelledBy?: string }) {
+const BONE_WIDTHS = ['50%', '70%', '60%', '55%', '45%']
+
+/** Loading: the table that is coming, with bones in its cells. */
+export function Skeleton({ rows = 5, columns, label }: { rows?: number; columns?: string[]; label: string }) {
+  const count = columns?.length ?? 3
   return (
-    <section className={`panel${flush ? ' panel--flush' : ''}`} aria-labelledby={labelledBy}>
-      {title || action ? (
-        <header className="panel-head">
-          {title ? <h2 id={labelledBy}>{title}</h2> : <span />}
-          {action}
-        </header>
+    <table className="tbl tbl--bones" aria-busy="true" aria-label={label}>
+      {columns ? (
+        <thead>
+          <tr>
+            {columns.map((column) => (
+              <th scope="col" key={column}>
+                {column}
+              </th>
+            ))}
+          </tr>
+        </thead>
       ) : null}
-      {children}
+      <tbody>
+        {Array.from({ length: rows }, (_, row) => (
+          <tr key={row} aria-hidden="true">
+            {Array.from({ length: count }, (_, cell) =>
+              cell === 0 ? (
+                <td key={cell} style={{ width: '34%' }}>
+                  <span className="bone" style={{ width: '50%' }} />
+                  <span className="bone bone-s" />
+                </td>
+              ) : (
+                <td key={cell}>
+                  <span className="bone" style={{ width: BONE_WIDTHS[cell % BONE_WIDTHS.length] }} />
+                </td>
+              ),
+            )}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+/** Empty: what belongs here, how it gets filled, and the one action that fills it. */
+export function Empty({ title, children, steps, action, tight }: { title: string; children?: ReactNode; steps?: ReactNode[]; action?: ReactNode; tight?: boolean }) {
+  return (
+    <section className={`panel${tight ? ' panel--tight' : ''}`} aria-label={title}>
+      <h2>{title}</h2>
+      {children ? <p>{children}</p> : null}
+      {steps ? (
+        <ol className="steps">
+          {steps.map((step, index) => (
+            <li key={index}>{step}</li>
+          ))}
+        </ol>
+      ) : null}
+      {action ? <div className="row">{action}</div> : null}
     </section>
   )
 }
 
-/** Loading: grey bars in the shape of what is coming. */
-export function Skeleton({ rows = 4, label }: { rows?: number; label: string }) {
-  return (
-    <div className="skeleton" role="status" aria-live="polite">
-      <span className="visually-hidden">{label}</span>
-      {Array.from({ length: rows }, (_, index) => (
-        <div className="skeleton-row" key={index} aria-hidden="true">
-          <span className="skeleton-bar skeleton-bar--wide" />
-          <span className="skeleton-bar" />
-          <span className="skeleton-bar skeleton-bar--short" />
-        </div>
-      ))}
-    </div>
-  )
-}
-
-/** Empty: what belongs here, and the one action that fills it. */
-export function Empty({ title, children, action }: { title: string; children?: ReactNode; action?: ReactNode }) {
-  return (
-    <div className="empty">
-      <h3>{title}</h3>
-      {children ? <p className="muted">{children}</p> : null}
-      {action ? <div className="empty-action">{action}</div> : null}
-    </div>
-  )
-}
-
-/** Error: what broke and the retry. */
+/** Error: what did not load, that the watches keep running, and Try again. */
 export function Failure({ error, retry, what }: { error: ApiError; retry: () => void; what: string }) {
   return (
-    <div className="failure" role="alert">
-      <h3>Could not load {what}</h3>
-      <p className="muted">{error.message}</p>
-      <button type="button" className="btn btn--card" onClick={retry}>
-        Try again
-      </button>
-    </div>
+    <section className="panel" role="alert" aria-label={`${what} did not load`}>
+      <h2>
+        {what.charAt(0).toUpperCase() + what.slice(1)} did not load
+      </h2>
+      <p className="err">{error.message} Your watches keep running; only this page failed.</p>
+      <div className="row">
+        <button type="button" className="btn btn-ink" onClick={retry}>
+          Try again
+        </button>
+      </div>
+      <p className="sub">If it keeps failing, write to hello.kwiktwik@gmail.com and mention the time.</p>
+    </section>
   )
 }
 
 /** Draws whichever of the four states a resource is in. */
-export function Region<T>({ resource, retry, what, rows, children }: { resource: Resource<T>; retry: () => void; what: string; rows?: number; children: (data: T) => ReactNode }) {
-  if (resource.state === 'loading') return <Skeleton rows={rows} label={`Loading ${what}`} />
+export function Region<T>({ resource, retry, what, rows, columns, children }: { resource: Resource<T>; retry: () => void; what: string; rows?: number; columns?: string[]; children: (data: T) => ReactNode }) {
+  if (resource.state === 'loading') return <Skeleton rows={rows} columns={columns} label={`Loading ${what}`} />
   if (resource.state === 'error') return <Failure error={resource.error} retry={retry} what={what} />
   return <>{children(resource.data)}</>
 }
@@ -109,7 +131,7 @@ export function Region<T>({ resource, retry, what, rows, children }: { resource:
  * A destructive action, confirmed in place: the first press asks, the second does it. Escape or Cancel
  * backs out. The question names what goes.
  */
-export function ConfirmButton({ label, question, confirmLabel, onConfirm, busy, disabled }: { label: string; question: string; confirmLabel: string; onConfirm: () => void; busy?: boolean; disabled?: boolean }) {
+export function ConfirmButton({ label, question, confirmLabel, onConfirm, busy, disabled, danger }: { label: string; question: string; confirmLabel: string; onConfirm: () => void; busy?: boolean; disabled?: boolean; danger?: boolean }) {
   const [asking, setAsking] = useState(false)
   const confirmRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -117,7 +139,7 @@ export function ConfirmButton({ label, question, confirmLabel, onConfirm, busy, 
   }, [asking])
   if (!asking) {
     return (
-      <button type="button" className="btn btn--card" onClick={() => setAsking(true)} disabled={disabled}>
+      <button type="button" className={`btn btn-card${danger ? ' btn-danger' : ''}`} onClick={() => setAsking(true)} disabled={disabled}>
         {label}
       </button>
     )
@@ -125,10 +147,10 @@ export function ConfirmButton({ label, question, confirmLabel, onConfirm, busy, 
   return (
     <span className="confirm" role="group" aria-label={question} onKeyDown={(event) => event.key === 'Escape' && setAsking(false)}>
       <span className="confirm-question">{question}</span>
-      <button ref={confirmRef} type="button" className="btn btn--danger" onClick={onConfirm} aria-busy={busy} disabled={busy}>
+      <button ref={confirmRef} type="button" className="btn btn-card btn-danger" onClick={onConfirm} aria-busy={busy} disabled={busy}>
         {confirmLabel}
       </button>
-      <button type="button" className="btn btn--quiet" onClick={() => setAsking(false)} disabled={busy}>
+      <button type="button" className="btn btn-quiet" onClick={() => setAsking(false)} disabled={busy}>
         Cancel
       </button>
     </span>
@@ -138,10 +160,10 @@ export function ConfirmButton({ label, question, confirmLabel, onConfirm, busy, 
 /** A short line that says what just happened. */
 export function Notice({ children, tone = 'info', onClose }: { children: ReactNode; tone?: 'info' | 'error'; onClose?: () => void }) {
   return (
-    <div className={`notice notice--${tone}`} role={tone === 'error' ? 'alert' : 'status'}>
+    <div className={`status-line${tone === 'error' ? ' status-line--bad' : ''}`} role={tone === 'error' ? 'alert' : 'status'}>
       <span>{children}</span>
       {onClose ? (
-        <button type="button" className="btn btn--quiet" onClick={onClose}>
+        <button type="button" className="btn btn-quiet" onClick={onClose}>
           Dismiss
         </button>
       ) : null}
@@ -149,26 +171,25 @@ export function Notice({ children, tone = 'info', onClose }: { children: ReactNo
   )
 }
 
-/** A status word in an ink outline. Coral is kept for the settled state only. */
-export function Tag({ tone, children }: { tone: 'ok' | 'bad' | 'none' | 'paused' | 'settled'; children: ReactNode }) {
-  return <span className={`tag tag--${tone}`}>{children}</span>
+/** A status word in an ink outline; red only for what is broken. */
+export function Status({ bad, children }: { bad?: boolean; children: ReactNode }) {
+  return <span className={`status${bad ? ' status-bad' : ''}`}>{children}</span>
 }
 
-/** Two to four choices: a groove pressed into the stock, with a card riding to the chosen stop. */
-export function Groove<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: string; count?: number }[]; onChange: (value: T) => void }) {
+/** Two to four filters: a groove pressed into the paper, with a card riding to the chosen stop. */
+export function Groove<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: string }[]; onChange: (value: T) => void }) {
   return (
-    <div className="groove" role="radiogroup" aria-label={label}>
+    <div className="groove" role="group" aria-label={label}>
       {options.map((option) => (
-        <button key={option.value} type="button" role="radio" aria-checked={option.value === value} className="groove-stop" onClick={() => onChange(option.value)}>
+        <button key={option.value} type="button" className="seg" aria-pressed={option.value === value} onClick={() => onChange(option.value)}>
           {option.label}
-          {option.count !== undefined ? <span className="fig groove-count">{option.count}</span> : null}
         </button>
       ))}
     </div>
   )
 }
 
-/** Tabs in the URL: each is a link-like button; arrow keys move between them. */
+/** Tabs in the URL, drawn as a groove; arrow keys move between them. */
 export function Tabs<T extends string>({ label, value, tabs, onChange }: { label: string; value: T; tabs: { value: T; label: string }[]; onChange: (value: T) => void }) {
   const move = (direction: number) => {
     const index = tabs.findIndex((tab) => tab.value === value)
@@ -177,7 +198,7 @@ export function Tabs<T extends string>({ label, value, tabs, onChange }: { label
     requestAnimationFrame(() => document.getElementById(`tab-${next.value}`)?.focus())
   }
   return (
-    <div className="tabs" role="tablist" aria-label={label}>
+    <div className="groove" role="tablist" aria-label={label}>
       {tabs.map((tab) => (
         <button
           key={tab.value}
@@ -187,7 +208,7 @@ export function Tabs<T extends string>({ label, value, tabs, onChange }: { label
           aria-selected={tab.value === value}
           aria-controls={`panel-${tab.value}`}
           tabIndex={tab.value === value ? 0 : -1}
-          className="tab"
+          className="seg"
           onClick={() => onChange(tab.value)}
           onKeyDown={(event) => {
             if (event.key === 'ArrowRight') move(1)
@@ -201,14 +222,12 @@ export function Tabs<T extends string>({ label, value, tabs, onChange }: { label
   )
 }
 
-export function Figure({ value, label, detail }: { value: ReactNode; label: string; detail?: ReactNode }) {
+/** One figure in the figures row: the number over its label. */
+export function Figure({ value, label }: { value: ReactNode; label: string }) {
   return (
-    <div className="figure">
-      <dt>{label}</dt>
-      <dd>
-        <span className="fig figure-value">{value}</span>
-        {detail ? <span className="figure-detail muted">{detail}</span> : null}
-      </dd>
+    <div className="fig-cell">
+      <dt className="label">{label}</dt>
+      <dd className="fig-value">{value}</dd>
     </div>
   )
 }

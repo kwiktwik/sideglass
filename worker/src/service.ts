@@ -1425,16 +1425,18 @@ export class CloudService {
       .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
       .filter((change) => !cursor || change.at < Number(cursor[1]) || change.id < cursor[2])
     const page = all.slice(0, limit)
-    const names = new Map<string, string>()
-    for (const watch of await this.store.watches.list(workspaceId)) names.set(`watch:${watch.id}`, watch.name)
-    for (const app of await this.store.apps.list(workspaceId)) names.set(`app:${app.id}`, app.packageName)
+    const names = new Map<string, { name: string; where: string }>()
+    // `where` is the line under the name: the watch's request without its scheme, or the listing an app change came from.
+    for (const watch of await this.store.watches.list(workspaceId)) names.set(`watch:${watch.id}`, { name: watch.name, where: `${watch.method} ${watch.url.replace(/^https?:\/\//, '')}` })
+    for (const app of await this.store.apps.list(workspaceId)) names.set(`app:${app.id}`, { name: app.packageName, where: 'Play Store listing' })
     const last = page.at(-1)
     return {
       changes: page.map((change) => ({
         id: change.id,
         subject: change.subject,
         subjectId: change.subjectId,
-        name: names.get(`${change.subject}:${change.subjectId}`) ?? null,
+        name: names.get(`${change.subject}:${change.subjectId}`)?.name ?? null,
+        where: names.get(`${change.subject}:${change.subjectId}`)?.where ?? null,
         at: change.at,
         type: change.type,
         summary: change.summary,

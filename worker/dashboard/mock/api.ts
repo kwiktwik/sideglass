@@ -36,12 +36,12 @@ const priceDiff = [
 ]
 
 const feed = [
-  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', at: NOW - 38 * MIN, type: 'body', summary: 'Prices: 4 fields changed', json: priceDiff, lines: null },
-  { id: 'c2', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', at: NOW - 5 * HOUR, type: 'version', summary: 'com.example.shop: version 4.12.0 → 4.13.1', before: '4.12.0', after: '4.13.1' },
-  { id: 'c3', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', at: NOW - 5 * HOUR, type: 'changelog', summary: 'com.example.shop: changelog edited', before: 'Bug fixes.', after: 'New checkout. Pay later with UPI.' },
-  { id: 'c4', subject: 'watch', subjectId: 'w_feature', name: 'Feature flags', at: NOW - 26 * HOUR, type: 'body', summary: 'Feature flags: 2 fields changed', json: [{ path: 'flags.newCheckout', old: false, new: true }, { path: 'flags.payLater.rollout', old: 10, new: 50 }], lines: null },
-  { id: 'c5', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', at: NOW - 3 * DAY, type: 'endpoints', summary: 'com.example.shop: endpoints changed', before: ['GET /v1/cart'], after: ['GET /v2/cart', 'POST /v2/paylater/eligibility'] },
-  { id: 'c6', subject: 'watch', subjectId: 'w_offers', name: 'Offers banner', at: NOW - 9 * DAY, type: 'body', summary: 'Offers banner: text changed', json: null, lines: ['- "title": "Diwali sale"', '+ "title": "Winter sale"'] },
+  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', where: 'GET api.example.com/v2/prices?region=in', at: NOW - 38 * MIN, type: 'body', summary: 'Prices: 4 fields changed', json: priceDiff, lines: null },
+  { id: 'c2', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'version', summary: 'com.example.shop: version 4.12.0 → 4.13.1', before: '4.12.0', after: '4.13.1' },
+  { id: 'c3', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'changelog', summary: 'com.example.shop: changelog edited', before: 'Bug fixes.', after: 'New checkout. Pay later with UPI.' },
+  { id: 'c4', subject: 'watch', subjectId: 'w_feature', name: 'Feature flags', where: 'GET config.example.com/flags/android', at: NOW - 26 * HOUR, type: 'body', summary: 'Feature flags: 2 fields changed', json: [{ path: 'flags.newCheckout', old: false, new: true }, { path: 'flags.payLater.rollout', old: 10, new: 50 }], lines: null },
+  { id: 'c5', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 3 * DAY, type: 'endpoints', summary: 'com.example.shop: endpoints changed', before: ['GET /v1/cart'], after: ['GET /v2/cart', 'POST /v2/paylater/eligibility'] },
+  { id: 'c6', subject: 'watch', subjectId: 'w_offers', name: 'Offers banner', where: 'GET cdn.example.com/offers/home.json', at: NOW - 9 * DAY, type: 'body', summary: 'Offers banner: text changed', json: null, lines: ['- "title": "Diwali sale"', '+ "title": "Winter sale"'] },
 ]
 
 const runs = [

@@ -33,10 +33,11 @@ Worker first, which checks the session (no session: `/login?next=…`; no accoun
 
 | Screen | Path | Reads |
 |---|---|---|
-| Overview | `/dashboard` | `GET /v1/workspaces/current/overview`, `feed?limit=6`, `board` |
-| Watches | `/dashboard/watches?status=&q=` | `GET /v1/workspaces/current/board` |
-| Watch | `/dashboard/watches/:id?tab=compare\|history\|request` | `watches/:id`, `watches/:id/runs` |
+| Overview | `/dashboard` | `GET /v1/workspaces/current/overview`, `feed?limit=20`, `board` |
 | Changes | `/dashboard/changes?subject=watch\|app&id=&open=` | `GET /v1/workspaces/current/feed` (cursor `before=<at>_<id>`), `apps/:id` |
+| Watches | `/dashboard/watches?show=all\|changed\|attention\|paused&q=` | `GET /v1/workspaces/current/board` |
+| Watch | `/dashboard/watches/:id?tab=compare\|history\|request` | `watches/:id`, `watches/:id/runs` |
+| Tracked apps | `/dashboard/changes?subject=app` | the feed, app updates only |
 | Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (webhook URLs masked) |
 | Account | `/dashboard/account?billing=` | `/v1/me`, `tokens`; billing buttons post to `/dashboard/billing*` |
 
@@ -54,7 +55,7 @@ pnpm --dir worker/dashboard build       # dist/dashboard; `pnpm --dir worker dev
 pnpm --dir worker/dashboard test        # routes and formatting
 ```
 
-The design is Hallmark (Coral theme, app scope) with Geist and Geist Mono, self-hosted. Each stylesheet starts
+The screens are ported from the design export attached to KWIK-1135 (Hallmark, Coral theme, app scope; Geist and Geist Mono, self-hosted). Each stylesheet starts
 with the Hallmark stamp. `node <hallmark>/skills/hallmark/scripts/sloplint.mjs worker/dashboard/dist/dashboard --scope app --render`
 checks the build.
 

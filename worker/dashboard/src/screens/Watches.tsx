@@ -1,147 +1,163 @@
+import { useState } from 'react'
 import { api, type WatchSummary } from '../api'
-import { ago, every, runOutcome, stamp } from '../format'
+import { ago, interval, runOutcome, stamp } from '../format'
 import { Link, useNow, useQueryParam } from '../router'
 import { watchPath } from '../routes'
-import { ScreenHead } from '../shell'
-import { Empty, Groove, Panel, Region, Tag, useResource } from '../ui'
-import { DESKTOP_DOWNLOAD } from './Overview'
+import { ScreenHead, useMe } from '../shell'
+import { Empty, Groove, Region, Status, useResource } from '../ui'
+import { AddWatch, whenLabel } from './Overview'
 
-type Status = 'all' | 'active' | 'failing' | 'paused'
+type Show = 'all' | 'changed' | 'attention' | 'paused'
+const WEEK = 7 * 86_400_000
 
-export function statusOf(watch: WatchSummary): Exclude<Status, 'all'> {
-  if (watch.paused) return 'paused'
-  return runOutcome(watch.lastRun).tone === 'bad' ? 'failing' : 'active'
+/** The word in the Last check column: OK, Noisy, Failing or Paused. */
+export function statusWord(watch: WatchSummary): { word: 'OK' | 'Noisy' | 'Failing' | 'Paused' | 'Waiting'; bad: boolean; detail: string } {
+  if (watch.paused) return { word: 'Paused', bad: true, detail: watch.pauseDetail ?? 'paused' }
+  const outcome = runOutcome(watch.lastRun)
+  if (outcome.tone === 'bad') return { word: 'Failing', bad: true, detail: watch.lastRun?.error ?? outcome.label }
+  if (watch.suggestIgnoreKeys?.length) return { word: 'Noisy', bad: false, detail: `${watch.suggestIgnoreKeys.join(', ')} changes every check` }
+  if (!watch.lastRun) return { word: 'Waiting', bad: false, detail: 'not checked yet' }
+  return { word: 'OK', bad: false, detail: outcome.label }
+}
+
+/** The watches that need a person: paused, failing, or noisy. Overview lists them; the Needs attention filter shows them. */
+export function attentionOf(watches: WatchSummary[]): { watch: WatchSummary; status: string; why: string; action: { label: string; tab?: string } }[] {
+  const rows = []
+  for (const watch of watches) {
+    const status = statusWord(watch)
+    if (status.word === 'Paused') rows.push({ watch, status: 'Paused', why: watch.pauseDetail ?? 'This watch is paused.', action: { label: 'Open the watch' } })
+    else if (status.word === 'Failing') rows.push({ watch, status: 'Failing', why: `The last check failed: ${status.detail}.`, action: { label: 'See the checks', tab: 'history' } })
+    else if (status.word === 'Noisy') rows.push({ watch, status: 'Noisy', why: `${watch.suggestIgnoreKeys!.join(', ')} changes on every check.`, action: { label: 'See the fields' } })
+  }
+  return rows
 }
 
 export function Watches() {
   const [board, reload] = useResource(api.board, [])
-  const [status, setStatus] = useQueryParam('status', 'all')
+  const [show, setShow] = useQueryParam('show', 'all')
   const [query, setQuery] = useQueryParam('q')
+  const [adding, setAdding] = useState(false)
+  const { me } = useMe()
   const now = useNow()
+  const filter: Show = (['all', 'changed', 'attention', 'paused'] as const).includes(show as Show) ? (show as Show) : 'all'
+  const columns = ['API', 'Checks every', 'Calls from', 'Last check', 'Last change']
 
   return (
     <>
-      <ScreenHead title="Watches" lede="Each saved request, how often Sideglass Cloud sends it, and what it answered last." />
-      <Panel flush>
-        <Region resource={board} retry={reload} what="your watches" rows={6}>
-          {({ watches }) => {
-            if (!watches.length) {
-              return (
-                <Empty
-                  title="No watches yet"
-                  action={
-                    <a className="btn btn--ink" href={DESKTOP_DOWNLOAD}>
-                      Get the desktop app
-                    </a>
-                  }
-                >
-                  In the desktop app, right-click a captured request and choose Watch. It shows up here and runs on your schedule.
-                </Empty>
-              )
-            }
-            const counts = { all: watches.length, active: 0, failing: 0, paused: 0 }
-            for (const watch of watches) counts[statusOf(watch)]++
-            const needle = query.trim().toLowerCase()
-            const shown = watches.filter((watch) => (status === 'all' || statusOf(watch) === status) && (!needle || `${watch.name} ${watch.url}`.toLowerCase().includes(needle)))
-            return (
-              <>
-                <div className="toolbar">
-                  <Groove<Status>
-                    label="Show"
-                    value={(['all', 'active', 'failing', 'paused'] as const).includes(status as Status) ? (status as Status) : 'all'}
-                    onChange={(value) => setStatus(value)}
-                    options={[
-                      { value: 'all', label: 'All', count: counts.all },
-                      { value: 'active', label: 'Active', count: counts.active },
-                      { value: 'failing', label: 'Failing', count: counts.failing },
-                      { value: 'paused', label: 'Paused', count: counts.paused },
-                    ]}
-                  />
-                  <label className="search">
-                    <span className="visually-hidden">Find a watch</span>
-                    <input className="input" type="search" placeholder="Find by name or URL" value={query} onChange={(event) => setQuery(event.target.value)} />
-                  </label>
-                </div>
-                {shown.length ? (
-                  <div className="table-wrap">
-                    <table className="table table--stack">
-                      <thead>
-                        <tr>
-                          <th scope="col">Watch</th>
-                          <th scope="col">Last check</th>
-                          <th scope="col">Last change</th>
-                          <th scope="col">Runs</th>
-                          <th scope="col">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {shown.map((watch) => (
-                          <WatchRow key={watch.id} watch={watch} now={now} />
+      <ScreenHead
+        title="Watches"
+        lede="Each watch re-sends one API exactly as the app did, and compares the answer."
+        actions={
+          <button type="button" className="btn btn-ink" aria-expanded={adding} onClick={() => setAdding(!adding)}>
+            Add a watch
+          </button>
+        }
+      />
+      {adding ? <AddWatch title="Add a watch" tight /> : null}
+      <div className="bar">
+        <label className="visually-hidden" htmlFor="q">
+          Search watches
+        </label>
+        <input id="q" className="input search" type="search" placeholder="Search by name or URL" value={query} onChange={(event) => setQuery(event.target.value)} />
+        <Groove<Show>
+          label="Show"
+          value={filter}
+          onChange={setShow}
+          options={[
+            { value: 'all', label: 'All' },
+            { value: 'changed', label: 'Changed this week' },
+            { value: 'attention', label: 'Needs attention' },
+            { value: 'paused', label: 'Paused' },
+          ]}
+        />
+      </div>
+      <Region resource={board} retry={reload} what="your watches" columns={columns}>
+        {({ watches }) => {
+          if (!watches.length) return <AddWatch />
+          const needle = query.trim().toLowerCase()
+          const attention = new Set(attentionOf(watches).map((row) => row.watch.id))
+          const shown = watches.filter((watch) => {
+            if (needle && !`${watch.name} ${watch.url}`.toLowerCase().includes(needle)) return false
+            if (filter === 'changed') return watch.lastChangeAt !== null && watch.lastChangeAt >= now - WEEK
+            if (filter === 'attention') return attention.has(watch.id)
+            if (filter === 'paused') return watch.paused
+            return true
+          })
+          return (
+            <>
+              {shown.length ? (
+                <div className="scroll">
+                  <table className="tbl tbl--watches tbl--stack">
+                    <thead>
+                      <tr>
+                        {columns.map((column) => (
+                          <th scope="col" key={column}>
+                            {column}
+                          </th>
                         ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <Empty
-                    title="No watch matches"
-                    action={
-                      <button
-                        type="button"
-                        className="btn btn--card"
-                        onClick={() => {
-                          setQuery('')
-                          setStatus('all')
-                        }}
-                      >
-                        Clear the filter
-                      </button>
-                    }
-                  />
-                )}
-              </>
-            )
-          }}
-        </Region>
-      </Panel>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shown.map((watch) => (
+                        <WatchRow key={watch.id} watch={watch} now={now} />
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <Empty
+                  title="No watch matches"
+                  tight
+                  action={
+                    <button
+                      type="button"
+                      className="btn btn-card"
+                      onClick={() => {
+                        setQuery('')
+                        setShow('all')
+                      }}
+                    >
+                      Clear the filter
+                    </button>
+                  }
+                />
+              )}
+              {me.state === 'ready' ? (
+                <p className="foot">
+                  <span className="num">{watches.length}</span> of <span className="num">{me.data.entitlements.limits.watches}</span> watches on your plan.
+                </p>
+              ) : null}
+            </>
+          )
+        }}
+      </Region>
     </>
   )
 }
 
 function WatchRow({ watch, now }: { watch: WatchSummary; now: number }) {
-  const outcome = runOutcome(watch.lastRun)
-  const status = statusOf(watch)
+  const status = statusWord(watch)
   return (
     <tr>
-      <th scope="row" className="cell-main">
-        <Link to={watchPath(watch.id)} className="cell-title">
+      <td>
+        <Link className="name" to={watchPath(watch.id)}>
           {watch.name}
         </Link>
-        <span className="fig cell-sub muted">
-          {watch.method} {watch.url}
-        </span>
-      </th>
+        <div className="code">
+          {watch.method} {watch.url.replace(/^https?:\/\//, '')}
+        </div>
+      </td>
+      <td className="num" data-label="Checks every">
+        {interval(watch.everySeconds)}
+      </td>
+      <td data-label="Calls from">Sideglass Cloud</td>
       <td data-label="Last check">
-        {watch.lastRun ? (
-          <time dateTime={new Date(watch.lastRun.at).toISOString()} title={stamp(watch.lastRun.at)}>
-            {ago(watch.lastRun.at, now)}
-          </time>
-        ) : (
-          <span className="muted">First check {ago(watch.nextRunAt, now)}</span>
-        )}
-        <span className={`cell-sub ${outcome.tone === 'bad' ? 'error' : 'muted'}`}>{watch.lastRun?.error ?? outcome.label}</span>
+        <Status bad={status.bad}>{status.word}</Status>{' '}
+        <span className="sub" title={watch.lastRun ? stamp(watch.lastRun.at) : undefined}>
+          {status.word === 'OK' && watch.lastRun ? ago(watch.lastRun.at, now) : status.detail}
+        </span>
       </td>
-      <td data-label="Last change">
-        {watch.lastChangeAt ? (
-          <time dateTime={new Date(watch.lastChangeAt).toISOString()} title={stamp(watch.lastChangeAt)}>
-            {ago(watch.lastChangeAt, now)}
-          </time>
-        ) : (
-          <span className="muted">None yet</span>
-        )}
-        <span className="cell-sub muted fig">{watch.changes} kept</span>
-      </td>
-      <td className="muted" data-label="Runs">{every(watch.everySeconds)}</td>
-      <td data-label="Status">{status === 'paused' ? <Tag tone="paused">Paused</Tag> : status === 'failing' ? <Tag tone="bad">Failing</Tag> : <Tag tone="ok">Active</Tag>}</td>
+      <td data-label="Last change">{watch.lastChangeAt ? <time title={stamp(watch.lastChangeAt)}>{whenLabel(watch.lastChangeAt, now)}</time> : <span className="sub">None yet</span>}</td>
     </tr>
   )
 }
