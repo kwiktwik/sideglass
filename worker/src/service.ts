@@ -1183,9 +1183,10 @@ export class CloudService {
 
   async removeWatch(principal: Principal, watchId: string): Promise<{ removed: true }> {
     await this.mustWatch(principal, watchId)
-    await this.store.watches.remove(principal.workspace.id, watchId)
+    // Objects and rows first: if one throws the watch is still there to retry.
     await this.deleteObjects(`snapshots/${principal.workspace.id}/${watchId}/`)
     await this.store.watchSnapshots.remove(principal.workspace.id, watchId, (await this.store.watchSnapshots.list(principal.workspace.id, watchId)).map((snapshot) => snapshot.id))
+    await this.store.watches.remove(principal.workspace.id, watchId)
     return { removed: true }
   }
 
@@ -1265,15 +1266,12 @@ export class CloudService {
       await this.store.watches.put(watch)
       return false
     }
-    const baselineBefore = watch.baselineSnapshotId
     try {
       await this.runOne(workspace, watch, now)
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
     }
-    // A baseline the owner moved while the run was out wins over this copy of the row.
-    if (watch.baselineSnapshotId === baselineBefore) watch.baselineSnapshotId = (await this.store.watches.get(workspace.id, watch.id))?.baselineSnapshotId ?? watch.baselineSnapshotId
     await this.store.watches.put(watch)
     return true
   }
@@ -1869,7 +1867,10 @@ export class CloudService {
     if (this.bucket && r2Key) await this.bucket.put(r2Key, cipher, { httpMetadata: { contentType: 'text/plain' } })
     const snapshot: WatchSnapshot = { id: randomId('snap'), watchId: watch.id, workspaceId: workspace.id, at, sha256: sha, bytes: body.length, status, r2Key, bodyCipher: r2Key ? null : cipher }
     await this.store.watchSnapshots.add(snapshot)
-    if (!watch.baselineSnapshotId) watch.baselineSnapshotId = snapshot.id
+    if (!watch.baselineSnapshotId) {
+      watch.baselineSnapshotId = snapshot.id
+      await this.store.watches.setBaseline(workspace.id, watch.id, snapshot.id)
+    }
     return snapshot
   }
 
@@ -2064,7 +2065,9 @@ export class CloudService {
     for (const [watchId, snapshots] of byWatch) {
       const watch = await this.store.watches.get(workspaceId, watchId)
       const latest = await this.store.watchSnapshots.latest(workspaceId, watchId)
-      const doomed = snapshots.filter((snapshot) => snapshot.id !== watch?.baselineSnapshotId && snapshot.id !== latest?.id)
+      // Runs still inside the history keep their snapshot, so a run's snapshotId always opens. A watch already gone keeps nothing.
+      const used = new Set(watch ? await this.store.runs.snapshotIds(workspaceId, watchId) : [])
+      const doomed = snapshots.filter((snapshot) => !watch || (snapshot.id !== watch.baselineSnapshotId && snapshot.id !== latest?.id && !used.has(snapshot.id)))
       if (!doomed.length) continue
       await this.store.watchSnapshots.remove(workspaceId, watchId, doomed.map((snapshot) => snapshot.id))
       for (const key of new Set(doomed.map((snapshot) => snapshot.r2Key).filter((key): key is string => !!key))) {

@@ -148,6 +148,8 @@ export interface Store {
     /** Oldest first. With a watch id, only that watch. `from` is inclusive. */
     list(workspaceId: string, filter?: { watchId?: string; from?: number }): Promise<WatchRun[]>
     latest(workspaceId: string, watchId: string): Promise<WatchRun | null>
+    /** The snapshots the watch's remaining runs point at. */
+    snapshotIds(workspaceId: string, watchId: string): Promise<string[]>
     add(run: WatchRun): Promise<void>
     /** Deletes runs older than `before`. */
     prune(workspaceId: string, before: number): Promise<void>
@@ -293,12 +295,15 @@ export function d1Store(binding: D1Database): Store {
   const db: Db = drizzle(binding as never, { schema: t })
 
   /** Insert, or replace every column of the row with the same key. The update keeps the row in its workspace. */
-  async function upsert<T extends SQLiteTable>(table: T, value: object, target: SQL | unknown, scope?: SQL): Promise<void> {
+  async function upsert<T extends SQLiteTable>(table: T, value: object, target: SQL | unknown, scope?: SQL, keep: string[] = []): Promise<void> {
     const row = rowFor(table, value)
+    // `keep`: columns written on insert only, so a stale copy of the row cannot undo a targeted write.
+    const update: Record<string, unknown> = { ...row }
+    for (const column of keep) delete update[column]
     await db
       .insert(table)
       .values(row)
-      .onConflictDoUpdate({ target: target as never, set: row as never, ...(scope ? { setWhere: scope } : {}) })
+      .onConflictDoUpdate({ target: target as never, set: update as never, ...(scope ? { setWhere: scope } : {}) })
   }
 
   return {
@@ -466,7 +471,7 @@ export function d1Store(binding: D1Database): Store {
       list: (workspaceId) => db.select().from(t.watches).where(eq(t.watches.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
       get: async (workspaceId, id) => first(await db.select().from(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))),
       due: (now, limit) => db.select().from(t.watches).where(and(eq(t.watches.paused, false), lte(t.watches.nextRunAt, now))).orderBy(asc(sql`rowid`)).limit(limit),
-      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId)),
+      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId), ['baselineSnapshotId']),
       setBaseline: async (workspaceId, id, snapshotId) => {
         await db.update(t.watches).set({ baselineSnapshotId: snapshotId }).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))
       },
@@ -491,6 +496,8 @@ export function d1Store(binding: D1Database): Store {
           .orderBy(asc(sql`rowid`)),
       latest: async (workspaceId, watchId) =>
         first(await db.select().from(t.watchRuns).where(and(eq(t.watchRuns.workspaceId, workspaceId), eq(t.watchRuns.watchId, watchId))).orderBy(desc(t.watchRuns.at), asc(sql`rowid`)).limit(1)),
+      snapshotIds: async (workspaceId, watchId) =>
+        (await db.selectDistinct({ id: t.watchRuns.snapshotId }).from(t.watchRuns).where(and(eq(t.watchRuns.workspaceId, workspaceId), eq(t.watchRuns.watchId, watchId)))).flatMap((row) => (row.id ? [row.id] : [])),
       add: async (run) => {
         await db.insert(t.watchRuns).values(rowFor(t.watchRuns, run))
       },

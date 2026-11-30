@@ -2712,3 +2712,45 @@ test('snapshots: the dashboard Compare tab shows both bodies and sets the baseli
   assert.match(html, /&quot;price&quot;: 2/)
   assert.match(html, /name="from"/)
 })
+
+test('snapshots: pruning keeps a snapshot that a run still inside the history points at', async () => {
+  const { cloud, who, id, check, clock } = await snapshotWatch()
+  const day = 86_400_000
+  const start = clock.t
+  await check('{"v":"a"}')
+  for (const d of [5, 9]) {
+    clock.t = start + d * day
+    await check('{"v":"a"}')
+  }
+  clock.t = start + 10 * day
+  await check('{"v":"b"}')
+  clock.t = start + 12 * day
+  await cloud.cron(CRONS.hourly, clock.t)
+  const kept = new Set((await cloud.listSnapshots(who, id)).snapshots.map((snapshot) => snapshot.id))
+  const runs = await cloud.listRuns(who, id)
+  assert.ok(runs.length >= 3)
+  for (const run of runs) {
+    assert.ok(run.snapshotId && kept.has(run.snapshotId), 'every listed run opens')
+    await cloud.compareSnapshots(who, id, run.snapshotId)
+  }
+})
+
+test('snapshots: a stale copy of the watch row cannot move the baseline back, and removing a watch deletes objects before the row', async () => {
+  const { cloud, who, id, check, ws, bucket } = await snapshotWatch()
+  await check('{"v":1}')
+  await check('{"v":2}')
+  const stale = await watchRow(cloud, ws, id)
+  const second = (await cloud.listSnapshots(who, id)).snapshots[0].id
+  await cloud.setBaseline(who, id, second)
+  await cloud.store.watches.put({ ...stale, nextRunAt: 0 })
+  assert.equal((await watchRow(cloud, ws, id)).baselineSnapshotId, second)
+  const real = bucket.delete.bind(bucket)
+  bucket.delete = async () => {
+    throw new Error('r2 down')
+  }
+  await assert.rejects(() => cloud.removeWatch(who, id), /r2 down/)
+  assert.ok(await cloud.store.watches.get(ws, id), 'watch still there to retry')
+  bucket.delete = real
+  await cloud.removeWatch(who, id)
+  assert.equal(bucket.objects.size, 0)
+})

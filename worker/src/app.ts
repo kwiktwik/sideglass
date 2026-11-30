@@ -368,8 +368,8 @@ app.get('/dashboard/watches/:id/compare', async (c) => {
 })
 app.post('/dashboard/watches/baseline', async (c) => {
   const form = await formOf(c.req.raw)
-  const result = await cloudOf(c).setBaseline(await browser(c), form.id ?? '', form.snapshot)
-  return redirect(`/dashboard/watches/${encodeURIComponent(form.id ?? '')}/compare?done=baseline&to=${encodeURIComponent(result.baselineSnapshotId)}`)
+  await cloudOf(c).setBaseline(await browser(c), form.id ?? '', form.snapshot)
+  return redirect(`/dashboard/watches/${encodeURIComponent(form.id ?? '')}/compare?done=baseline`)
 })
 
 app.get('/s/:id', async (c) => {
