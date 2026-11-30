@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { ExchangeSummary, NotificationEntry, PhoneInput } from '../../shared'
 import { wakeLabel } from './Notifications'
+import { Icon } from './icons'
 
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour12: false })
 
@@ -22,7 +23,7 @@ export function Timeline({ inputs, requests, notifications = [] }: { inputs: Pho
             <div key={note.id} className="tl-item notif">
               <div className="tl-head">
                 <span className="tl-label">
-                  <b>🔔 {note.title ?? note.app}</b>
+                  <b className="with-icon"><Icon name="bell" /> {note.title ?? note.app}</b>
                   {note.text && <span>{note.text}</span>}
                   <span className="muted">
                     {clock(note.at)} · {note.app}

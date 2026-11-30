@@ -8,10 +8,13 @@ interface Detail {
   requests: ExchangeSummary[]
 }
 
-const INK = '#1c212b'
-const MUTED = '#5e6878'
-const LINE = '#b9c2d0'
-const ACCENT = '#1d6fd0'
+// Literal Coral values, not tokens: the map is also saved as a PNG, where CSS variables do not resolve.
+const INK = '#221c18'
+const MUTED = '#665d57'
+const LINE = '#d3ccc5'
+const ACCENT = '#3a332e'
+const CARD_FILL = '#efebe6'
+const PAPER = '#fcfaf7'
 
 /** The screens this session visited as a graph. Click a screen for its screenshot, UI tree and calls. */
 export function ScreenMap({ requestCount }: { requestCount: number }) {
@@ -93,7 +96,7 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
       canvas.width = layout.width * scale
       canvas.height = layout.height * scale
       const ctx = canvas.getContext('2d')!
-      ctx.fillStyle = '#ffffff'
+      ctx.fillStyle = PAPER
       ctx.fillRect(0, 0, canvas.width, canvas.height)
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
@@ -138,8 +141,8 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
       ) : (
         <div className="sm-body">
           <div className="sm-graph">
-            <svg ref={svgRef} width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} fontFamily="-apple-system, Segoe UI, Roboto, sans-serif">
-              <rect width={layout.width} height={layout.height} fill="#ffffff" />
+            <svg ref={svgRef} width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} fontFamily="Geist Variable, Geist, ui-sans-serif, system-ui, sans-serif">
+              <rect width={layout.width} height={layout.height} fill={PAPER} />
               <defs>
                 <marker id="sm-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
                   <path d="M0,0 L8,4 L0,8 z" fill={ACCENT} />
@@ -151,7 +154,7 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
                     <title>{e.label}</title>
                   </path>
                   <circle cx={e.mid.x} cy={e.mid.y} r={10} fill={ACCENT} />
-                  <text x={e.mid.x} y={e.mid.y + 4} textAnchor="middle" fontSize={11} fontWeight={700} fill="#ffffff">
+                  <text x={e.mid.x} y={e.mid.y + 4} textAnchor="middle" fontSize={11} fontWeight={700} fill={PAPER}>
                     {e.seq + 1}
                   </text>
                 </g>
@@ -166,7 +169,7 @@ export function ScreenMap({ requestCount }: { requestCount: number }) {
                       width={CARD.w}
                       height={CARD.h}
                       rx={8}
-                      fill="#f4f5f7"
+                      fill={CARD_FILL}
                       stroke={open === n.id ? ACCENT : LINE}
                       strokeWidth={open === n.id ? 3 : 1.5}
                     />

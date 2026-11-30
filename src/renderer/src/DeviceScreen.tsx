@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ScrcpyVideoCodecId, type ScrcpyMediaStreamPacket } from '@yume-chan/scrcpy'
 import { BitmapVideoFrameRenderer, WebCodecsVideoDecoder, WebGLVideoFrameRenderer } from '@yume-chan/scrcpy-decoder-webcodecs'
 import type { Device, KeyEvent, VideoPacket } from '../../shared'
+import { Icon } from './icons'
 
 /** A live phone. Video when scrcpy is up; screenshots if it is not. */
 export function DeviceScreen({ device, className }: { device: Device; className?: string }) {
@@ -188,6 +189,7 @@ export function DeviceScreen({ device, className }: { device: Device; className?
       <canvas
         ref={canvasRef}
         className={live ? undefined : 'pending'}
+        aria-label="Phone screen. Click to tap, drag to swipe, type to send keys."
         tabIndex={0}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -273,9 +275,9 @@ function fraction(el: Element, clientX: number, clientY: number): { x: number; y
 export function NavKeys({ device }: { device: Device }) {
   return (
     <div className="navkeys">
-      <button title="Back" onClick={() => void withShot(device, window.api.key(device, 'BACK'))}>◀</button>
-      <button title="Home" onClick={() => void withShot(device, window.api.key(device, 'HOME'))}>●</button>
-      <button title="Recent apps" onClick={() => void withShot(device, window.api.key(device, 'APP_SWITCH'))}>■</button>
+      <button className="icon-button" title="Back" aria-label="Back" onClick={() => void withShot(device, window.api.key(device, 'BACK'))}><Icon name="back" /></button>
+      <button className="icon-button" title="Home" aria-label="Home" onClick={() => void withShot(device, window.api.key(device, 'HOME'))}><Icon name="home" /></button>
+      <button className="icon-button" title="Recent apps" aria-label="Recent apps" onClick={() => void withShot(device, window.api.key(device, 'APP_SWITCH'))}><Icon name="recents" /></button>
     </div>
   )
 }
