@@ -2713,22 +2713,33 @@ test('snapshots: the dashboard Compare tab shows both bodies and sets the baseli
   assert.match(html, /name="from"/)
 })
 
-test('snapshots: pruning keeps a snapshot that a run still inside the history points at', async () => {
+test('snapshots: pruning keeps a snapshot that a run still inside the history points at, and drops an unreferenced one', async () => {
+  // scheduledSetup runs with plans off, so history is the team plan's 365 days.
   const { cloud, who, id, check, clock } = await snapshotWatch()
   const day = 86_400_000
   const start = clock.t
-  await check('{"v":"a"}')
-  for (const d of [5, 9]) {
-    clock.t = start + d * day
-    await check('{"v":"a"}')
-  }
-  clock.t = start + 10 * day
+  await check('{"v":"a"}') // baseline
+  clock.t = start + day
+  await check('{"v":"c"}') // old, and no run inside the history points at it
+  clock.t = start + 2 * day
+  await check('{"v":"b"}') // old, but a run inside the history still points at it
+  clock.t = start + 400 * day
   await check('{"v":"b"}')
-  clock.t = start + 12 * day
+  clock.t = start + 401 * day
+  await check('{"v":"d"}') // latest
+  const all = (await cloud.listSnapshots(who, id)).snapshots
+  const idOf = async (v: string) => {
+    for (const snapshot of all) if (JSON.parse((await cloud.compareSnapshots(who, id, snapshot.id, snapshot.id)).from.body).v === v) return snapshot.id
+    throw new Error(`no snapshot ${v}`)
+  }
+  const [a, b, c, d] = [await idOf('a'), await idOf('b'), await idOf('c'), await idOf('d')]
+  clock.t = start + 420 * day
   await cloud.cron(CRONS.hourly, clock.t)
   const kept = new Set((await cloud.listSnapshots(who, id)).snapshots.map((snapshot) => snapshot.id))
+  assert.deepEqual([...kept].sort(), [a, b, d].sort())
+  assert.ok(!kept.has(c))
   const runs = await cloud.listRuns(who, id)
-  assert.ok(runs.length >= 3)
+  assert.equal(runs.length, 2)
   for (const run of runs) {
     assert.ok(run.snapshotId && kept.has(run.snapshotId), 'every listed run opens')
     await cloud.compareSnapshots(who, id, run.snapshotId)
