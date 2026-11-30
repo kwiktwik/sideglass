@@ -51,7 +51,9 @@ test('times, intervals and run outcomes read as the screens say them', () => {
 test('no screen sets a style attribute, which the dashboard CSP (worker/src/csp.ts) would drop', async () => {
   const { readdirSync, readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
-  const dir = new URL('.', import.meta.url).pathname
+  const { fileURLToPath } = await import('node:url')
+  // fileURLToPath, not URL.pathname: on Windows the pathname is /D:/… and readdirSync cannot open it.
+  const dir = fileURLToPath(new URL('.', import.meta.url))
   const files = [...readdirSync(dir).map((name) => join(dir, name)), ...readdirSync(join(dir, 'screens')).map((name) => join(dir, 'screens', name))].filter((file) => file.endsWith('.tsx'))
   assert.ok(files.length > 5)
   for (const file of files) assert.doesNotMatch(readFileSync(file, 'utf8'), /\bstyle=\{/, file)
