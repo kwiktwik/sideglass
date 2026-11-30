@@ -75,6 +75,8 @@ const bodies = {
   blockRequest: z.object({ host: anything, email: anything, note: anything }),
   next: z.object({ next: anything }),
   name: z.object({ name: text }),
+  country: z.object({ country: anything }),
+  countries: z.object({ countries: anything }),
   plan: z.object({ plan: anything }),
   portal: z.object({ flow: anything }),
   confirm: z.object({ sessionId: text }),
@@ -417,7 +419,11 @@ app.get(`${ws}/analyses`, async (c) => json({ analyses: await cloudOf(c).listAna
 app.get(`${ws}/watches`, async (c) => json({ watches: await cloudOf(c).listWatches(who(c)) }))
 app.post(`${ws}/watches`, async (c) => json(await cloudOf(c).createWatch(who(c), await body(c, bodies.any)), 201))
 app.get(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).getWatch(who(c), c.req.param('id'))))
+app.patch(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).setWatchExit(who(c), c.req.param('id'), await body(c, bodies.any))))
 app.delete(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).removeWatch(who(c), c.req.param('id'))))
+app.get(`${ws}/exits`, async (c) => json({ exits: cloudOf(c).listExits() }))
+app.put(`${ws}/watches/:id/country`, async (c) => json(await cloudOf(c).setWatchCountry(who(c), c.req.param('id'), (await body(c, bodies.country)).country)))
+app.post(`${ws}/watches/:id/compare`, async (c) => json(await cloudOf(c).compareWatch(who(c), c.req.param('id'), (await body(c, bodies.countries)).countries)))
 app.post(`${ws}/watches/:id/resume`, async (c) => json(await cloudOf(c).resumeWatch(who(c), c.req.param('id'))))
 app.get(`${ws}/watches/:id/runs`, async (c) => json({ runs: await cloudOf(c).listRuns(who(c), c.req.param('id')) }))
 app.get(`${ws}/overview`, async (c) => json(await cloudOf(c).overview(who(c))))

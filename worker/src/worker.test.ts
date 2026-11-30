@@ -2576,6 +2576,7 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/analyses': 'signed-in',
   'GET /v1/workspaces/current/watches': 'signed-in',
   'POST /v1/workspaces/current/watches': 'signed-in',
+  'GET /v1/workspaces/current/exits': 'signed-in',
   'GET /v1/workspaces/current/changes': 'signed-in',
   'GET /v1/workspaces/current/overview': 'signed-in',
   'GET /v1/workspaces/current/board': 'signed-in',
@@ -2591,9 +2592,12 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/apps/:id': { byId: 'app' },
   'GET /dashboard/apps/:id': { byId: 'app' },
   'GET /v1/workspaces/current/watches/:id': { byId: 'watch' },
+  'PATCH /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'DELETE /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/resume': { byId: 'watch' },
   'GET /v1/workspaces/current/watches/:id/runs': { byId: 'watch' },
+  'PUT /v1/workspaces/current/watches/:id/country': { byId: 'watch' },
+  'POST /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
   'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
   'POST /dashboard/channels/remove': { byId: 'channel', form: true },
@@ -2661,3 +2665,160 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
   assert.ok(await cloud.principalFromAuthorization(`Bearer ${aToken.token}`, null))
 })
 
+
+/** A relay for each country that answers with that country's price and the IP it used. */
+function fakeExits(countries: string[], seen: { url: string; country: string }[] = []) {
+  const price: Record<string, { amount: number; currency: string }> = { IN: { amount: 199, currency: 'INR' }, US: { amount: 2.99, currency: 'USD' }, DE: { amount: 2.99, currency: 'USD' } }
+  return {
+    countries: () => countries,
+    fetcher: (country: string, _resolve?: unknown): typeof fetch => async (input) => {
+      seen.push({ url: String(input), country })
+      if (country === 'JP') throw new TypeError('relay unreachable')
+      return new Response(JSON.stringify({ title: 'Pro', price: price[country] }), { status: 200, headers: { 'x-sideglass-exit-ip': `198.51.100.${countries.indexOf(country) + 1}` } })
+    },
+  }
+}
+
+test('a watch calls from its chosen country and every run records the exit used (P4-27)', async () => {
+  const seen: { url: string; country: string }[] = []
+  const { cloud, mailer, clock } = setup(async () => new Response(JSON.stringify({ title: 'Pro', price: { amount: 0 } }), { status: 200 }))
+  Object.assign(cloud, { exits: fakeExits(['IN', 'US', 'DE'], seen) })
+  const session = await signUp(cloud, mailer, 'geo@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  assert.deepEqual(cloud.listExits().map((e) => e.country), ['IN', 'US', 'DE'])
+  await assert.rejects(() => cloud.createWatch(who, { name: 'x', country: 'JP', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] }), /no exit in Japan/i)
+  await assert.rejects(() => cloud.createWatch(who, { name: 'x', country: 'ZZ', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] }), /Pick a country/)
+  const made = await cloud.createWatch(who, { name: 'price', country: 'in', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  assert.equal((await cloud.getWatch(who, made.id)).country, 'IN')
+  assert.equal(await cloud.runDue(clock.t), 1)
+  assert.deepEqual(seen, [{ url: 'https://api.example.com/p', country: 'IN' }])
+  const [run] = await cloud.listRuns(who, made.id)
+  assert.deepEqual(run.exit, { country: 'IN', ip: '198.51.100.1' })
+
+  // Moving to another country starts a new baseline instead of reporting the country change as a diff.
+  const moved = await cloud.setWatchCountry(who, made.id, 'US')
+  assert.equal(moved.country, 'US')
+  clock.t += 3600_000
+  assert.equal(await cloud.runDue(clock.t), 1)
+  const runs = await cloud.listRuns(who, made.id)
+  assert.equal(runs[0].diff, null)
+  assert.deepEqual(runs[0].exit, { country: 'US', ip: '198.51.100.2' })
+
+  // Back to the Worker's own network: no exit recorded.
+  await cloud.setWatchCountry(who, made.id, null)
+  clock.t += 3600_000
+  await cloud.runDue(clock.t)
+  assert.equal((await cloud.listRuns(who, made.id))[0].exit, null)
+})
+
+test('comparing a watch across countries highlights price differences and reports an unreachable country (P4-28)', async () => {
+  const { cloud, mailer, clock } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: fakeExits(['IN', 'US', 'DE', 'JP']) })
+  const session = await signUp(cloud, mailer, 'cmp@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const made = await cloud.createWatch(who, { name: 'price', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const before = (await cloud.store.watches.get(who.workspace.id, made.id))!
+  const out = await cloud.compareWatch(who, made.id, ['IN', 'US', 'DE', 'JP'])
+  assert.deepEqual(out.results.map((r) => [r.country, r.status, r.exitIp]), [['IN', 200, '198.51.100.1'], ['US', 200, '198.51.100.2'], ['DE', 200, '198.51.100.3'], ['JP', null, null]])
+  assert.match(out.results[3].error ?? '', /relay unreachable/)
+  assert.deepEqual(out.differences.map((d) => [d.path, d.price]), [['price.amount', true], ['price.currency', true]])
+  assert.deepEqual(out.differences[0].values, { IN: 199, US: 2.99, DE: 2.99 })
+  // Nothing was stored: no run, and the baseline is as it was.
+  assert.equal((await cloud.listRuns(who, made.id)).length, 0)
+  assert.equal((await cloud.store.watches.get(who.workspace.id, made.id))!.lastBodyCipher, before.lastBodyCipher)
+  await assert.rejects(() => cloud.compareWatch(who, made.id, ['IN']), /2 to 6/)
+  await assert.rejects(() => cloud.compareWatch(who, made.id, ['IN', 'ZZ']), /2 to 6/)
+  void clock
+})
+
+test('a watch in another workspace cannot be compared or moved (X-01)', async () => {
+  const { cloud, mailer } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: fakeExits(['IN', 'US']) })
+  const a = await cloud.principalFromToken((await signUp(cloud, mailer, 'a-geo@example.com')).token)
+  const b = await cloud.principalFromToken((await signUp(cloud, mailer, 'b-geo@example.com')).token)
+  const made = await cloud.createWatch(a, { name: 'price', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await assert.rejects(() => cloud.compareWatch(b, made.id, ['IN', 'US']), /watch/i)
+  await assert.rejects(() => cloud.setWatchCountry(b, made.id, 'US'), /watch/i)
+})
+
+test('relay exits: a relay failure is never the target answering, the exit IP comes from the envelope, and the Worker pins public addresses (review round 1)', async () => {
+  const { relayExits } = await import('./exits')
+  const sent: { url: string; body: Record<string, unknown>; auth: string | null }[] = []
+  let reply: () => Response = () => new Response('{}')
+  const send: typeof fetch = async (url, init) => {
+    sent.push({ url: String(url), body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get('authorization') })
+    return reply()
+  }
+  const exits = relayExits({ DE: 'https://relay-de.test/' }, 'sek', send)
+  const call = exits.fetcher('DE', async () => ['93.184.216.34'])
+  const envelope = (patch: Record<string, unknown>) => new Response(JSON.stringify({ status: 200, headers: {}, body: 'hi', exitIp: '8.8.4.4', ...patch }))
+
+  reply = () => envelope({ headers: { 'x-sideglass-exit-ip': '6.6.6.6', 'content-type': 'text/plain' } })
+  const ok = await call('https://api.example.com/p')
+  assert.equal(await ok.text(), 'hi')
+  assert.equal(ok.headers.get('x-sideglass-exit-ip'), '8.8.4.4')
+  assert.equal(ok.headers.get('content-type'), 'text/plain')
+  assert.equal(sent[0].url, 'https://relay-de.test/fetch')
+  assert.equal(sent[0].auth, 'Bearer sek')
+  assert.deepEqual(sent[0].body.addresses, ['93.184.216.34'])
+
+  // The target's own 403 comes back as a 403; the relay's does not.
+  reply = () => envelope({ status: 403, body: 'nope' })
+  assert.equal((await call('https://api.example.com/p')).status, 403)
+  reply = () => new Response('forbidden', { status: 403 })
+  await assert.rejects(() => call('https://api.example.com/p'), /answered 403, not the watched host/)
+  reply = () => new Response('not json')
+  await assert.rejects(() => call('https://api.example.com/p'), /not valid/)
+
+  // An exit IP that is not a public address is not recorded.
+  reply = () => envelope({ exitIp: '10.0.0.5' })
+  assert.equal((await call('https://api.example.com/p')).headers.get('x-sideglass-exit-ip'), null)
+  reply = () => envelope({ exitIp: '....' })
+  assert.equal((await call('https://api.example.com/p')).headers.get('x-sideglass-exit-ip'), null)
+
+  // A relay answer past the wire cap is dropped as a relay failure, and a body over 4 MB is refused.
+  reply = () => new Response('x'.repeat(13 * 1024 * 1024))
+  await assert.rejects(() => call('https://api.example.com/p'), /more than the watched host may answer/)
+  reply = () => envelope({ body: 'y'.repeat(4 * 1024 * 1024 + 1) })
+  await assert.rejects(() => call('https://api.example.com/p'), /over 4 MB/)
+
+  // A name that resolves to a private address here is refused before the relay is asked.
+  const before = sent.length
+  const priv = exits.fetcher('DE', async () => ['93.184.216.34', '169.254.169.254'])
+  await assert.rejects(() => priv('https://api.example.com/p'), /public address/)
+  assert.equal(sent.length, before)
+})
+
+test('a relay that answers 403 does not pause the watch as a login failure', async () => {
+  const { relayExits } = await import('./exits')
+  const { cloud, mailer, clock } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: relayExits({ DE: 'https://relay-de.test' }, 'sek', async () => new Response('gateway', { status: 403 })) })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'relay403@example.com')).token)
+  const made = await cloud.createWatch(who, { name: 'p', country: 'DE', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  for (let i = 0; i < 4; i++) {
+    clock.t += 3600_000
+    await cloud.runDue(clock.t)
+  }
+  const watch = await cloud.getWatch(who, made.id)
+  assert.equal(watch.paused, false)
+  assert.match((await cloud.listRuns(who, made.id))[0].error ?? '', /not the watched host/)
+})
+
+test('a watch calls from Sideglass Cloud by default; a relay exit is refused, and another workspace cannot change it', async () => {
+  const { cloud, mailer } = setup()
+  const a = await signUp(cloud, mailer, 'a@example.com')
+  const b = await signUp(cloud, mailer, 'b@example.com')
+  const whoA = await cloud.principalFromToken(a.token)
+  const whoB = await cloud.principalFromToken(b.token)
+  const make = (extra: object) => cloud.createWatch(whoA, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/x', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [], ...extra })
+  const watch = await make({})
+  const shown = await cloud.getWatch(whoA, watch.id)
+  assert.equal(shown.exit, 'cloud')
+  assert.equal(shown.callsFrom, 'Sideglass Cloud (Cloudflare)')
+  assert.equal((await watchRow(cloud, whoA.workspace.id, watch.id)).exit, 'cloud')
+  await assert.rejects(() => make({ exit: 'relay:abc' }), /not available yet/)
+  await assert.rejects(() => make({ exit: 'nonsense' }), /Pick where/)
+  assert.equal((await cloud.setWatchExit(whoA, watch.id, { exit: 'cloud' })).exit, 'cloud')
+  await assert.rejects(() => cloud.setWatchExit(whoA, watch.id, { exit: 'relay:abc' }), /not available yet/)
+  await assert.rejects(() => cloud.setWatchExit(whoB, watch.id, { exit: 'cloud' }), /No such watch/)
+})

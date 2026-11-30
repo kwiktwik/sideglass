@@ -60,6 +60,7 @@ test('the capture proxy follows the network exit per connection and fails closed
   const proxy = new CaptureProxy()
   let upstream: string | undefined
   proxy.upstream = () => upstream
+  proxy.exitUsed = () => (upstream ? { country: 'DE', ip: '198.51.100.7' } : undefined)
   try {
     const port = await proxy.start(ca)
     upstream = `http://127.0.0.1:${exitPort}`
@@ -90,6 +91,13 @@ test('the capture proxy follows the network exit per connection and fails closed
     assert.equal(direct.status, 200)
     assert.equal(exitHits, 2)
     assert.equal(originHits, 3)
+
+    // The capture says which exit each call used, and nothing for the direct one.
+    const seen = [...proxy.exchanges.values()]
+    const via = (path: string) => seen.find((e) => e.path === path)?.exit
+    assert.deepEqual(via('/hello'), { country: 'DE', ip: '198.51.100.7' })
+    assert.deepEqual(via('/again'), { country: 'DE', ip: '198.51.100.7' })
+    assert.equal(via('/direct'), undefined)
   } finally {
     await proxy.stop()
     await new Promise<void>((resolve) => origin.close(() => resolve()))

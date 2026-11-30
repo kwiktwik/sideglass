@@ -351,7 +351,7 @@ export function Code({ focusApp, request, onTimeline }: { focusApp: string | nul
       {exported && <p className="muted code-error">{exported}</p>}
       {index?.flutter && (
         <p className="muted code-error">
-          Flutter app. The Java tree is the Android wrapper. flutter/ has the Dart snapshot's URLs and API paths, plus bundled .env
+          Flutter app. The Java tree is the Android wrapper. flutter/ has the Dart snapshot’s URLs and API paths, plus bundled .env
           files.
           {index.secrets ? ` flutter/secrets.txt lists ${index.secrets} possible hardcoded secret${index.secrets === 1 ? '' : 's'}.` : ''}
         </p>
@@ -367,7 +367,7 @@ export function Code({ focusApp, request, onTimeline }: { focusApp: string | nul
             downloads jadx (about 70 MB). It needs Java, as Clone app does.
           </p>
           <p className="muted">
-            Flutter apps also get the Dart snapshot's URLs and API paths, and any .env files bundled in the app. Big apps take a
+            Flutter apps also get the Dart snapshot’s URLs and API paths, and any .env files bundled in the app. Big apps take a
             few minutes. The result is kept, so it opens instantly next time.
           </p>
         </div>
@@ -517,7 +517,7 @@ function NativePanel({
           </button>
         )}
       </div>
-      {open.loading && <p className="muted pad">Reading {open.path.replace(/^native\//, '')} with REA… A native engine's first pass over a big library can take minutes.</p>}
+      {open.loading && <p className="muted pad">Reading {open.path.replace(/^native\//, '')} with REA… A native engine’s first pass over a big library can take minutes.</p>}
       {open.error && (
         <div className="native-error">
           <p className="error">{open.error}</p>

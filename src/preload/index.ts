@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('api', {
   setUpstream: invoke('upstream:set'),
   upstreamState: invoke('upstream:state'),
   checkUpstream: invoke('upstream:check'),
+  upstreamCountries: invoke('upstream:countries'),
   getExchange: invoke('exchange:get'),
   clear: invoke('capture:clear'),
   tap: invoke('screen:tap'),

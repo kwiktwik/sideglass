@@ -8,6 +8,7 @@ import type {
   RunDiff,
   SecretView,
   StoredHeader,
+  WatchRun,
   User,
   Watch,
 } from './model'
@@ -169,12 +170,14 @@ export const watches = sqliteTable('watches', {
   bodyCipher: text('body_cipher'),
   everySeconds: integer('every_seconds').notNull(),
   ignoreKeys: json<string[]>('ignore_keys').notNull(),
+  country: text('country'),
   createdAt: integer('created_at').notNull(),
   paused: bool('paused').notNull(),
   pauseReason: text('pause_reason').$type<Watch['pauseReason']>(),
   pauseDetail: text('pause_detail'),
   authFails: integer('auth_fails').notNull(),
   nextRunAt: integer('next_run_at').notNull(),
+  exit: text('exit').notNull().default('cloud'),
   streakPaths: json<string[]>('streak_paths'),
   streak: integer('streak').notNull(),
   suggestIgnoreKeys: json<string[]>('suggest_ignore_keys'),
@@ -191,6 +194,7 @@ export const watchRuns = sqliteTable('watch_runs', {
   bytes: integer('bytes').notNull(),
   error: text('error'),
   diff: json<RunDiff>('diff'),
+  exit: json<WatchRun['exit']>('exit'),
 }, (t) => [index('watch_runs_watch').on(t.workspaceId, t.watchId, t.at), index('watch_runs_at').on(t.workspaceId, t.at)])
 
 export const hostHits = sqliteTable('host_hits', {

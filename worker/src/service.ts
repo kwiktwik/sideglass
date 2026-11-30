@@ -4,6 +4,8 @@ import { enforcePlanLimits } from './billing-flag'
 import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
+import { EXIT_IP_HEADER, type GeoExits } from './exits'
+import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from '../../src/shared-geo'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
@@ -24,10 +26,11 @@ import type {
   TrackedApp,
   User,
   Watch,
+  WatchRun,
   Workspace,
 } from './model'
 import type { AuthApi, AuthCredential } from './auth'
-import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
+import { DEFAULT_PLANS, callsFrom, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
 import { alarmFor, scheduledStore, type WatchScheduler } from './scheduler'
 import type { Store } from './store'
@@ -35,6 +38,8 @@ import { CRONS } from './tick'
 
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 30 * 86_400
+/** Countries one comparison may call. Each is a real call to the watched host. */
+const MAX_COMPARE = 6
 const MAX_BODY = 256 * 1024
 const AUTH_FAILS = 3
 const SESSION_MS = 30 * 86_400_000
@@ -118,6 +123,8 @@ export interface CloudDeps {
   fetch?: typeof fetch
   /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch. Always wrapped so every hop is checked against resolve. */
   outboundFetch?: typeof fetch
+  /** Relays that let a watch call from another country. Without them no country is offered. */
+  exits?: GeoExits
   /** Resolves a watch or webhook host when it is saved, to refuse private addresses early. */
   resolve?: Resolver
   digest?: DigestWriter
@@ -166,12 +173,14 @@ export class CloudService {
   hostRpm: number
   readonly enforcePlans: boolean
   readonly scheduler: WatchScheduler | null
+  readonly exits: GeoExits | null
   readonly deletionQueue: DeletionQueue | null
   readonly bucket: ExportBucket | null
 
   constructor(deps: CloudDeps) {
     if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
     this.scheduler = deps.scheduler ?? null
+    this.exits = deps.exits ?? null
     this.store = deps.scheduler ? scheduledStore(deps.store, deps.scheduler) : deps.store
     this.deletionQueue = deps.deletionQueue ?? null
     this.bucket = deps.bucket ?? null
@@ -818,7 +827,7 @@ export class CloudService {
         snapshots: await this.store.snapshots.list(id),
         changes: await this.store.changes.list(id),
         watches: watches.map((watch) => this.publicWatch(watch, workspace)),
-        runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
+        runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff, exit }) => ({ id: runId, watchId, at, status, bytes, error, diff, exit })),
         analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
         alertChannels: (await this.store.channels.list(id)).map(({ id: channelId, kind, target, createdAt }) => ({ id: channelId, kind, target, createdAt })),
         alertRules: await this.store.rules.list(id),
@@ -1150,12 +1159,14 @@ export class CloudService {
       bodyCipher: rawBody ? await encryptText(this.masterKey, principal.workspace.wrappedKey, rawBody) : null,
       everySeconds: seconds,
       ignoreKeys: stringList(body.ignoreKeys).slice(0, 100),
+      country: this.pickCountry(body.country),
       createdAt: this.now(),
       paused: false,
       pauseReason: null,
       pauseDetail: null,
       authFails: 0,
       nextRunAt: this.now(),
+      exit: this.parseExit(body.exit),
       streakPaths: null,
       streak: 0,
       suggestIgnoreKeys: null,
@@ -1172,6 +1183,23 @@ export class CloudService {
   async listWatches(principal: Principal) {
     this.assertOwner(principal)
     return (await this.store.watches.list(principal.workspace.id)).map((watch) => this.publicWatch(watch, principal.workspace))
+  }
+
+  /** Only `cloud` is runnable today. `relay:<id>` is a valid shape but refused until a relay exists (KWIK-1130 proposal). */
+  private parseExit(input: unknown): string {
+    if (input === undefined || input === null || input === 'cloud') return 'cloud'
+    if (typeof input === 'string' && /^relay:[A-Za-z0-9_-]{1,64}$/.test(input)) {
+      throw new CloudError(400, 'exit', 'Calling through the same exit as the phone is not available yet. The watch can call from Sideglass Cloud.')
+    }
+    throw new CloudError(400, 'exit', 'Pick where the watch calls from: Sideglass Cloud.')
+  }
+
+  async setWatchExit(principal: Principal, watchId: string, input: unknown) {
+    this.assertOwner(principal)
+    const watch = await this.mustWatch(principal, watchId)
+    watch.exit = this.parseExit((input as { exit?: unknown } | null)?.exit)
+    await this.store.watches.put(watch)
+    return this.publicWatch(watch, principal.workspace)
   }
 
   async getWatch(principal: Principal, watchId: string) {
@@ -1202,7 +1230,7 @@ export class CloudService {
     await this.mustWatch(principal, watchId)
     const view = await this.reconcile(principal.workspace)
     const cutoff = this.now() - (await this.limitsOf(view.plan)).historyDays * 86_400_000
-    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff }) => ({ id, at, status, bytes, error, diff }))
+    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff, exit }) => ({ id, at, status, bytes, error, diff, exit }))
   }
 
   async listChanges(principal: Principal, since: number) {
@@ -1838,6 +1866,83 @@ export class CloudService {
     return this.now() - (await this.limitsOf(view.plan)).historyDays * DAY_MS
   }
 
+  /** The ISO code for a watch's country, or null for none. A country with no relay is refused. */
+  private pickCountry(value: unknown): string | null {
+    if (value === undefined || value === null || value === '') return null
+    const code = geoCountry(value)
+    if (!code) throw new CloudError(400, 'country', 'Pick a country from the list.')
+    if (!this.exits?.countries().includes(code)) throw new CloudError(400, 'country', `There is no exit in ${GEO_COUNTRIES[code]} yet.`)
+    return code
+  }
+
+  /** Every call checks the address and each redirect hop, from the Worker or through the country's relay. */
+  private fetchFor(country: string | null): PublicFetch {
+    if (!country) return this.outboundFetch
+    if (!this.exits) throw new Error(`There is no exit in ${country}.`)
+    return makePublicFetch(this.exits.fetcher(country, (host) => this.resolve(host)), (host) => this.resolve(host))
+  }
+
+  /** Countries a watch can call from, with their names. Empty when no relay is configured. */
+  listExits(): { country: string; name: string }[] {
+    return (this.exits?.countries() ?? []).map((country) => ({ country, name: GEO_COUNTRIES[country] ?? country }))
+  }
+
+  /** Moves a watch to another exit (or back to the Worker with null). Its baseline is dropped: another country's answer is not a change. */
+  async setWatchCountry(principal: Principal, watchId: string, country: unknown) {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    const watch = await this.mustWatch(principal, watchId)
+    watch.country = this.pickCountry(country)
+    watch.lastBodyCipher = null
+    watch.streak = 0
+    watch.streakPaths = null
+    await this.store.watches.put(watch)
+    return this.publicWatch(watch, principal.workspace)
+  }
+
+  /**
+   * Calls the watch once from each country (P4-28) and lists what is not the same everywhere,
+   * price-like fields first. Nothing is stored and the watch's baseline is untouched. Each call
+   * takes the host's per-minute slot like a normal run; a country that cannot be reached is
+   * reported on its own and left out of the comparison.
+   */
+  async compareWatch(principal: Principal, watchId: string, countries: unknown) {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    const watch = await this.mustWatch(principal, watchId)
+    const list = Array.isArray(countries) ? [...new Set(countries.map(geoCountry))] : []
+    if (list.length < 2 || list.length > MAX_COMPARE || list.some((code) => !code)) {
+      throw new CloudError(400, 'countries', `Pick from 2 to ${MAX_COMPARE} countries to compare.`)
+    }
+    const codes = list as string[]
+    for (const code of codes) this.pickCountry(code)
+    if (await this.blocked(watch.host)) throw new CloudError(403, 'block', `${watch.host} is on the Sideglass block list, so it cannot be compared.`)
+    const headers: Record<string, string> = {}
+    for (const header of watch.headers) headers[header.name] = header.cipher ? await decryptText(this.masterKey, principal.workspace.wrappedKey, header.cipher) : (header.plain ?? '')
+    const body = watch.bodyCipher ? await decryptText(this.masterKey, principal.workspace.wrappedKey, watch.bodyCipher) : undefined
+    const results: CountryResult[] = []
+    for (const country of codes) {
+      const now = this.now()
+      const result: CountryResult = { country, status: null, error: null, body: null, exitIp: null }
+      try {
+        if (!(await this.store.hosts.take(watch.host, now, now - 60_000 + 1, this.hostRpm))) throw new Error(`${watch.host} is at its per-minute call limit. Try again in a minute.`)
+        const response = await this.fetchFor(country)(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, { host: watch.host }))
+        const text = await response.text()
+        result.status = response.status
+        result.exitIp = response.headers.get(EXIT_IP_HEADER)
+        try {
+          result.body = JSON.parse(text)
+        } catch {
+          result.body = text.slice(0, MAX_BODY)
+        }
+      } catch (error) {
+        result.error = (error as Error).message
+      }
+      results.push(result)
+    }
+    return { watchId: watch.id, results, differences: compareCountries(results, new Set(watch.ignoreKeys)) }
+  }
+
   private publicWatch(watch: Watch, workspace: Workspace) {
     return {
       id: watch.id,
@@ -1846,7 +1951,10 @@ export class CloudService {
       url: watch.url,
       host: watch.host,
       everySeconds: watch.everySeconds,
+      exit: watch.exit,
+      callsFrom: callsFrom(watch.exit),
       ignoreKeys: watch.ignoreKeys,
+      country: watch.country,
       headers: watch.headers.map((header) => ({ name: header.name, value: header.preview })),
       paused: watch.paused || Boolean(workspace.suspendedAt),
       pauseReason: workspace.suspendedAt ? 'suspended' : watch.pauseReason,
@@ -1891,15 +1999,17 @@ export class CloudService {
     }
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
+    let exit: WatchRun['exit'] = watch.country ? { country: watch.country, ip: null } : null
     // The host that sent the final response; hopGuard moves it along each redirect.
     const answered = { host: watch.host }
     try {
-      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
+      response = await this.fetchFor(watch.country)(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
     } catch (error) {
-      await this.finishRun(watch, now, null, 0, (error as Error).message, null)
+      await this.finishRun(watch, now, null, 0, (error as Error).message, null, exit)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
+    if (exit) exit = { country: exit.country, ip: response.headers.get(EXIT_IP_HEADER) }
     const text = await response.text()
     const bytes = text.length
     if (response.status === 429 || response.status >= 500) {
@@ -1908,7 +2018,7 @@ export class CloudService {
       const current = await this.store.hosts.backoff(answered.host)
       await this.store.hosts.putBackoff({ host: answered.host, until: current ? Math.max(current.until, until) : until })
       watch.nextRunAt = until
-      await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null)
+      await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null, exit)
       return
     }
     if (response.status === 401 || response.status === 403) {
@@ -1918,7 +2028,7 @@ export class CloudService {
         watch.pauseReason = 'auth'
         watch.pauseDetail = `${watch.host} answered ${response.status} three times in a row. Update the captured login, then resume the watch.`
       }
-      await this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null)
+      await this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null, exit)
       if (!watch.paused) watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1927,7 +2037,7 @@ export class CloudService {
     // The first response is the baseline. A diff starts on the next run.
     if (!watch.lastBodyCipher) {
       watch.lastBodyCipher = await encryptText(this.masterKey, workspace.wrappedKey, kept)
-      await this.finishRun(watch, now, response.status, bytes, null, null)
+      await this.finishRun(watch, now, response.status, bytes, null, null, exit)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1935,7 +2045,7 @@ export class CloudService {
     const diff = diffBody(previous, kept, watch.ignoreKeys)
     await this.noteDiff(workspace, watch, diff, now)
     watch.lastBodyCipher = await encryptText(this.masterKey, workspace.wrappedKey, kept)
-    await this.finishRun(watch, now, response.status, bytes, null, diff)
+    await this.finishRun(watch, now, response.status, bytes, null, diff, exit)
     watch.nextRunAt = now + watch.everySeconds * 1000
   }
 
@@ -1968,8 +2078,8 @@ export class CloudService {
     await this.deliver(workspace, 'watch', watch.id, 'response', change.summary, watch.id)
   }
 
-  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff): Promise<void> {
-    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff })
+  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff, exit: WatchRun['exit'] = null): Promise<void> {
+    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff, exit })
   }
 
   private async addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown): Promise<ChangeEvent> {

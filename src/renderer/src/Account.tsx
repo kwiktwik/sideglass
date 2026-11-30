@@ -146,7 +146,7 @@ export function AccountSettings() {
 
   if (!account) return null
   return (
-    <>
+    <section className="settings-section cloud-card">
       <h3>Sideglass Cloud</h3>
       {!account.signedIn && (
         <div className="account">
@@ -166,9 +166,12 @@ export function AccountSettings() {
       )}
       {account.signedIn && (
         <div className="account">
-          <p>
-            <b>{account.email}</b> · {account.planName}
-            {account.billingStatus && account.billingStatus !== 'active' ? ` (${account.billingStatus})` : ''}
+          <p className="account-who">
+            <b>{account.email}</b>
+            <span className="state-word">
+              {account.planName}
+              {account.billingStatus && account.billingStatus !== 'active' ? ` (${account.billingStatus})` : ''}
+            </span>
           </p>
           <p className="muted">Your watches run in Sideglass Cloud around the clock, even when this computer is off.</p>
           {!account.billingEnabled && <p className="muted">Free during early access.</p>}
@@ -180,12 +183,12 @@ export function AccountSettings() {
             <ul className="paused">
               {account.pausedWatches.map((watch) => (
                 <li key={watch.id}>
-                  {watch.name} — {watch.reason}
+                  {watch.name}: {watch.reason}
                 </li>
               ))}
               {account.pausedApps.map((app) => (
                 <li key={app.id}>
-                  {app.packageName} — {app.reason}
+                  {app.packageName}: {app.reason}
                 </li>
               ))}
             </ul>
@@ -240,7 +243,7 @@ export function AccountSettings() {
         </div>
       )}
       {error && <p className="save-error">{error}</p>}
-    </>
+    </section>
   )
 }
 
@@ -250,7 +253,7 @@ export function UpgradeNote({ id, sentence, onDismiss }: { id: UpgradePromptId; 
     <p className="upgrade">
       {sentence}{' '}
       <button type="button" className="link" onClick={onDismiss}>
-        Don't show again
+        Don’t show again
       </button>
     </p>
   )

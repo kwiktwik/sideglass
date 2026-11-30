@@ -1,4 +1,5 @@
 import type { Settings, Upstream } from '../shared'
+import { GEO_COUNTRIES, geoCountry } from '../shared-geo'
 
 /**
  * `user@host`, `host`, `user@host:2222`, a ~/.ssh/config alias (underscores allowed),
@@ -38,8 +39,14 @@ export function parseProxyUrl(input: string): string | null {
 }
 
 /** Why a saved setting cannot be used, or null when it can. */
-export function upstreamProblem(upstream: Upstream | undefined): string | null {
+export function upstreamProblem(upstream: Upstream | undefined, geoExits?: Record<string, string>): string | null {
   if (!upstream || upstream.kind === 'direct') return null
+  if (upstream.kind === 'geo') {
+    const code = geoCountry(upstream.country)
+    if (!code) return 'Pick a country from the list.'
+    // Only the lab or desktop knows its catalog; the settings form checks the code alone.
+    return geoExits && !geoExits[code] ? `There is no exit in ${GEO_COUNTRIES[code]} set up on this computer.` : null
+  }
   if (upstream.kind === 'ssh') return parseSshTarget(upstream.target) ? null : 'Enter the computer as user@host or user@host:port.'
   return parseProxyUrl(upstream.url) ? null : 'Enter a proxy URL with a host and port, such as socks5h://127.0.0.1:1080 or http://host:3128.'
 }
@@ -48,8 +55,8 @@ export function upstreamProblem(upstream: Upstream | undefined): string | null {
  * The settings to store for a network-exit change. An unusable value is not stored:
  * the previous exit stays in place and `error` is the message to show.
  */
-export function settingsWithUpstream(saved: Settings, next: Upstream): { settings: Settings } | { error: string } {
-  const problem = upstreamProblem(next)
+export function settingsWithUpstream(saved: Settings, next: Upstream, geoExits?: Record<string, string>): { settings: Settings } | { error: string } {
+  const problem = upstreamProblem(next, geoExits)
   if (problem) return { error: problem }
   return { settings: { ...saved, upstream: next.kind === 'direct' ? undefined : next } }
 }

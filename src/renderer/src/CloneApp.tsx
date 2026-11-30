@@ -58,7 +58,7 @@ export function CloneApp({
         <div className="modal-body">
           <p className="muted">
             Installs a second copy of an app on this phone with its own package name and name, so the original and the
-            clone run side by side with separate data. The copy is signed with Sideglass's own key.
+            clone run side by side with separate data. The copy is signed with Sideglass’s own key.
           </p>
           <label>
             App on the phone

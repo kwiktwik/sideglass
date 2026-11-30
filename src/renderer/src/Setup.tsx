@@ -10,6 +10,9 @@ const STEPS: Record<PhoneMode, [string, string][]> = {
   usb: [...COMMON, ['device', 'Find your phone'], ['route', 'Route traffic over adb'], ['trust', 'Certificate']],
 }
 
+/** Each step's state as a word, never a coloured dot. */
+const WORDS: Record<Progress['state'] | 'waiting', string> = { waiting: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed' }
+
 export function Setup({
   mode,
   progress,
@@ -37,7 +40,8 @@ export function Setup({
           const p = progress[id]
           return (
             <li key={id} className={p?.state ?? 'waiting'}>
-              <span className="dot" /> {label}
+              <span className="step-label">{label}</span>
+              <span className="state-word">{WORDS[p?.state ?? 'waiting']}</span>
               {p?.state === 'failed' && (
                 <div className="error">
                   {p.message}

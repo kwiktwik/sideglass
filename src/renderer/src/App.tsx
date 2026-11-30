@@ -17,6 +17,7 @@ import { ScreenMap } from './ScreenMap'
 import { WatchersButton } from './Watch'
 import { UpstreamBadge } from './NetworkExit'
 import { UpdateToast } from './Update'
+import { Icon } from './icons'
 import { AnalyticsPrompt, needsAnswer, useAnalyticsState } from './Analytics'
 
 type Tab = 'requests' | 'timeline' | 'notifications' | 'screens' | 'logs' | 'refused' | 'storage' | 'code' | 'versions' | 'profile' | 'events' | 'config'
@@ -154,75 +155,80 @@ export function App() {
   return (
     <div className="app">
       <section className="left">
-        <nav className="tabs">
-          <button className={tab === 'requests' ? 'on' : ''} onClick={() => setTab('requests')}>
-            Requests <span className="count">{list.length}</span>
-          </button>
-          <button className={tab === 'timeline' ? 'on' : ''} onClick={() => setTab('timeline')}>
-            Timeline <span className="count">{inputs.length}</span>
-          </button>
-          <button className={tab === 'notifications' ? 'on' : ''} onClick={() => setTab('notifications')}>
-            Notifications <span className="count">{notes.length}</span>
-          </button>
-          <button className={tab === 'screens' ? 'on' : ''} onClick={() => setTab('screens')} title="The screens visited, and the taps between them">
-            Screens
-          </button>
-          <button className={tab === 'events' ? 'on' : ''} onClick={() => setTab('events')} title="Analytics events the app's SDKs sent">
-            Analytics
-          </button>
-          <button className={tab === 'config' ? 'on' : ''} onClick={() => setTab('config')} title="Remote config, feature flags and experiments the app was served">
-            Config
-          </button>
-          <button className={tab === 'logs' ? 'on' : ''} onClick={() => setTab('logs')}>
-            Logs
-          </button>
-          <button className={tab === 'refused' ? 'on' : ''} onClick={() => setTab('refused')}>
-            Refused TLS <span className={refused.length ? 'count warn' : 'count'}>{refused.length}</span>
-          </button>
-          <button className={tab === 'storage' ? 'on' : ''} onClick={() => setTab('storage')}>
-            Storage
-          </button>
-          <button className={tab === 'code' ? 'on' : ''} onClick={() => setTab('code')} title="Decompile an app and read its code">
-            Code
-          </button>
-          <button className={tab === 'versions' ? 'on' : ''} onClick={() => setTab('versions')} title="Diff two versions of an app">
-            Versions
-          </button>
-          <button className={tab === 'profile' ? 'on' : ''} onClick={() => setTab('profile')} title="Permissions, exported components, deep links, SDKs and signing certificate of an app">
-            Profile
-          </button>
-          <div className="spacer" />
-          <DeviceSwitch current={settings} onSave={(s) => void choose(s)} />
-          <UpstreamBadge onOpen={() => setShowSettings(true)} />
-          <WatchersButton />
-          <button
-            onClick={async () => {
-              await window.api.clear()
-              setExchanges(new Map())
-              setRefused([])
-              setLogs([])
-              setInputs([])
-              setNotes([])
-            }}
-          >
-            Clear
-          </button>
-          <button title="Every request as HAR, including ones the filter hides. To save a filtered set, use Save on Requests." onClick={() => void window.api.exportHar()}>Export HAR</button>
-          <button
-            onClick={() =>
-              void window.api.openHar().then((rows) => {
-                if (!rows) return
-                setArchive(rows)
-                setTab('requests')
-              })
-            }
-          >
-            Open HAR
-          </button>
-          <button title="Settings" onClick={() => setShowSettings(true)}>
-            ⚙
-          </button>
-        </nav>
+        <header className="topbar">
+          <div className="topbar-actions">
+            <DeviceSwitch current={settings} onSave={(s) => void choose(s)} />
+            <UpstreamBadge onOpen={() => setShowSettings(true)} />
+            <div className="spacer" />
+            <WatchersButton />
+            <button
+              onClick={async () => {
+                await window.api.clear()
+                setExchanges(new Map())
+                setRefused([])
+                setLogs([])
+                setInputs([])
+                setNotes([])
+              }}
+            >
+              Clear
+            </button>
+            <button title="Every request as HAR, including ones the filter hides. To save a filtered set, use Save on Requests." onClick={() => void window.api.exportHar()}>Export HAR</button>
+            <button
+              onClick={() =>
+                void window.api.openHar().then((rows) => {
+                  if (!rows) return
+                  setArchive(rows)
+                  setTab('requests')
+                })
+              }
+            >
+              Open HAR
+            </button>
+            <button title="Settings" onClick={() => setShowSettings(true)}>
+              <Icon name="settings" />
+              Settings
+            </button>
+          </div>
+          <nav className="tabs">
+            <button className={tab === 'requests' ? 'on' : ''} onClick={() => setTab('requests')}>
+              Requests <span className="count">{list.length}</span>
+            </button>
+            <button className={tab === 'timeline' ? 'on' : ''} onClick={() => setTab('timeline')}>
+              Timeline <span className="count">{inputs.length}</span>
+            </button>
+            <button className={tab === 'notifications' ? 'on' : ''} onClick={() => setTab('notifications')}>
+              Notifications <span className="count">{notes.length}</span>
+            </button>
+            <button className={tab === 'screens' ? 'on' : ''} onClick={() => setTab('screens')} title="The screens visited, and the taps between them">
+              Screens
+            </button>
+            <button className={tab === 'events' ? 'on' : ''} onClick={() => setTab('events')} title="Analytics events the app's SDKs sent">
+              Analytics
+            </button>
+            <button className={tab === 'config' ? 'on' : ''} onClick={() => setTab('config')} title="Remote config, feature flags and experiments the app was served">
+              Config
+            </button>
+            <button className={tab === 'logs' ? 'on' : ''} onClick={() => setTab('logs')}>
+              Logs
+            </button>
+            <button className={tab === 'refused' ? 'on' : ''} onClick={() => setTab('refused')}>
+              Refused TLS <span className={refused.length ? 'count warn' : 'count'}>{refused.length}</span>
+            </button>
+            <button className={tab === 'storage' ? 'on' : ''} onClick={() => setTab('storage')}>
+              Storage
+            </button>
+            <button className={tab === 'code' ? 'on' : ''} onClick={() => setTab('code')} title="Decompile an app and read its code">
+              Code
+            </button>
+            <button className={tab === 'versions' ? 'on' : ''} onClick={() => setTab('versions')} title="Diff two versions of an app">
+              Versions
+            </button>
+            <button className={tab === 'profile' ? 'on' : ''} onClick={() => setTab('profile')} title="Permissions, exported components, deep links, SDKs and signing certificate of an app">
+              Profile
+            </button>
+          </nav>
+        </header>
         {tab === 'requests' && (
           <Requests
             list={archive ?? list}

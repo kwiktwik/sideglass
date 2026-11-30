@@ -94,7 +94,12 @@ export interface RendererCrash {
  * Network exit for captured traffic. `ssh` keeps a SOCKS tunnel open to another machine
  * (user@host[:port] or a ~/.ssh/config alias, so Cloudflare ProxyCommand setups work too).
  */
-export type Upstream = { kind: 'direct' } | { kind: 'ssh'; target: string } | { kind: 'proxy'; url: string }
+export type Upstream =
+  | { kind: 'direct' }
+  | { kind: 'ssh'; target: string }
+  | { kind: 'proxy'; url: string }
+  /** A managed exit chosen by country (ISO code). The lab maps it to a proxy from SIDEGLASS_GEO_EXITS. */
+  | { kind: 'geo'; country: string }
 export interface UpstreamExit {
   ip: string
   /** Two-letter country code, as ipinfo.io reports it. */
@@ -176,6 +181,8 @@ export interface Api {
   upstreamState(): Promise<UpstreamState>
   /** Looks up the exit IP and country again. */
   checkUpstream(): Promise<UpstreamState>
+  /** Countries this computer has a managed exit for, to pick from. */
+  upstreamCountries(): Promise<{ country: string; name: string }[]>
   getExchange(id: string): Promise<Exchange | null>
   clear(): Promise<void>
   tap(device: Device, x: number, y: number): Promise<string | null>

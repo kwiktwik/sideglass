@@ -149,12 +149,16 @@ export interface Watch {
   bodyCipher: string | null
   everySeconds: number
   ignoreKeys: string[]
+  /** Managed exit country (ISO code) the watch calls from, or null for the Worker's own network. */
+  country: string | null
   createdAt: number
   paused: boolean
   pauseReason: 'plan' | 'auth' | 'host' | 'user' | null
   pauseDetail: string | null
   authFails: number
   nextRunAt: number
+  /** Where the watch calls from: `cloud` (Cloudflare) or `relay:<id>` (a relay that forwards through the phone's exit). */
+  exit: string
   /** Diff paths that repeated. Three in a row means we suggest them as ignore keys. */
   streakPaths: string[] | null
   streak: number
@@ -181,6 +185,8 @@ export interface WatchRun {
   bytes: number
   error: string | null
   diff: RunDiff
+  /** The exit the run left from: country, and the IP the relay saw. Null when it went out directly. */
+  exit: { country: string; ip: string | null } | null
 }
 
 export interface AlertChannel {

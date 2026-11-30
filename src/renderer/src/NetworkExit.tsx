@@ -39,6 +39,17 @@ export function exitLabel(state: UpstreamState): string {
   return `${flag(exit.country)} ${exit.ip}${exit.city ? ` · ${exit.city}` : ''}`.trim()
 }
 
+/**
+ * How the phone's traffic leaves, for the Watch panel. A cloud watch always calls from Cloudflare, so it
+ * differs from every phone path: Direct, an exit that is up (even before the IP lookup), or one still connecting.
+ */
+export function captureVia(state: UpstreamState): { via: string; differs: boolean } {
+  if (state.state === 'off') return { via: 'Direct', differs: true }
+  if (state.state === 'up') return { via: exitLabel(state) || 'exit (IP unknown)', differs: true }
+  if (state.state === 'connecting') return { via: 'exit (connecting)', differs: true }
+  return { via: 'exit (down)', differs: true }
+}
+
 /** Top-bar text. An open exit with no IP lookup yet is not "down". */
 export function badgeText(state: UpstreamState): string | null {
   if (state.state === 'off') return null
@@ -80,6 +91,8 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
   const [kind, setKind] = useState<Kind>(initial?.kind ?? 'direct')
   const [target, setTarget] = useState(initial?.kind === 'ssh' ? initial.target : '')
   const [url, setUrl] = useState(initial?.kind === 'proxy' ? initial.url : '')
+  const [country, setCountry] = useState(initial?.kind === 'geo' ? initial.country : '')
+  const [countries, setCountries] = useState<{ country: string; name: string }[]>([])
   const [busy, setBusy] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   /** What is saved now; the dialog's `initial` goes stale once Apply saves without a restart. */
@@ -92,13 +105,15 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
         setKind(u.kind)
         if (u.kind === 'ssh') setTarget(u.target)
         if (u.kind === 'proxy') setUrl(u.url)
+        if (u.kind === 'geo') setCountry(u.country)
       },
       () => undefined,
     )
+    void window.api.upstreamCountries().then(setCountries, () => undefined)
   }, [])
 
   const next: Upstream =
-    kind === 'ssh' ? { kind, target: target.trim() } : kind === 'proxy' ? { kind, url: url.trim() } : { kind: 'direct' }
+    kind === 'ssh' ? { kind, target: target.trim() } : kind === 'proxy' ? { kind, url: url.trim() } : kind === 'geo' ? { kind, country } : { kind: 'direct' }
   const changed = JSON.stringify(next) !== JSON.stringify(saved)
   const problem = upstreamProblem(next)
   const showProblem = Boolean(problem && ((kind === 'ssh' && target.trim()) || (kind === 'proxy' && url.trim())))
@@ -139,7 +154,27 @@ export function NetworkExitSettings({ initial }: { initial?: Upstream }) {
           <input type="radio" name="network-exit" checked={kind === 'proxy'} onChange={() => setKind('proxy')} /> Through
           a proxy
         </label>
+        {countries.length > 0 && (
+          <label className="check">
+            <input type="radio" name="network-exit" checked={kind === 'geo'} onChange={() => setKind('geo')} /> From a
+            country
+          </label>
+        )}
       </div>
+      {kind === 'geo' && (
+        <label className="exit-field">
+          <span>Country</span>
+          <select value={country} onChange={(e) => setCountry(e.target.value)}>
+            <option value="">Pick a country…</option>
+            {countries.map((c) => (
+              <option key={c.country} value={c.country}>
+                {flag(c.country)} {c.name}
+              </option>
+            ))}
+          </select>
+          <span className="muted">Every captured call records which exit it left from.</span>
+        </label>
+      )}
       {kind === 'ssh' && (
         <label className="exit-field">
           <span>Computer</span>

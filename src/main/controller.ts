@@ -13,6 +13,7 @@ import { Batcher } from './batch'
 import { recordingName } from './recorder'
 import { Session, type Progress } from './session'
 import { loadSettings, saveSettings } from './settings'
+import { GEO_COUNTRIES } from '../shared-geo'
 import { settingsWithUpstream, UpstreamRoute } from './upstream'
 import { findAdbOnly } from './sdk'
 import { usbPhones } from './store/usb'
@@ -276,6 +277,7 @@ export class Controller {
     })
     current.proxy.on('tls-failure', (f) => send('tls-failure', f))
     current.proxy.upstream = () => this.upstream.proxyUrl()
+    current.proxy.exitUsed = () => this.upstream.exitUsed()
     try {
       await current.start()
     } catch (error) {
@@ -361,9 +363,10 @@ export class Controller {
         return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept, analytics, crashReports })
       },
       'upstream:state': () => this.upstream.state,
+      'upstream:countries': () => Object.keys(this.upstream.geoExits).sort().map((country) => ({ country, name: GEO_COUNTRIES[country] ?? country })),
       'upstream:set': async (next: Upstream) => {
         const saved = loadSettings(this.settingsFile)
-        const update = settingsWithUpstream(saved, next)
+        const update = settingsWithUpstream(saved, next, this.upstream.geoExits)
         // Keep the previous exit when the form cannot be used. Saving it would fail closed after restart.
         if ('error' in update) return { saved: false, state: { state: 'error' as const, message: update.error } }
         saveSettings(this.settingsFile, update.settings)
