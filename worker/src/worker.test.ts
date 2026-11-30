@@ -2500,6 +2500,7 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/apps/:id': { byId: 'app' },
   'GET /dashboard/apps/:id': { byId: 'app' },
   'GET /v1/workspaces/current/watches/:id': { byId: 'watch' },
+  'PATCH /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'DELETE /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/resume': { byId: 'watch' },
   'GET /v1/workspaces/current/watches/:id/runs': { byId: 'watch' },
@@ -2561,3 +2562,22 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
   assert.ok(await cloud.principalFromAuthorization(`Bearer ${aToken.token}`, null))
 })
 
+
+test('a watch calls from Sideglass Cloud by default; a relay exit is refused, and another workspace cannot change it', async () => {
+  const { cloud, mailer } = setup()
+  const a = await signUp(cloud, mailer, 'a@example.com')
+  const b = await signUp(cloud, mailer, 'b@example.com')
+  const whoA = await cloud.principalFromToken(a.token)
+  const whoB = await cloud.principalFromToken(b.token)
+  const make = (extra: object) => cloud.createWatch(whoA, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/x', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [], ...extra })
+  const watch = await make({})
+  const shown = await cloud.getWatch(whoA, watch.id)
+  assert.equal(shown.exit, 'cloud')
+  assert.equal(shown.callsFrom, 'Sideglass Cloud (Cloudflare)')
+  assert.equal((await watchRow(cloud, whoA.workspace.id, watch.id)).exit, 'cloud')
+  await assert.rejects(() => make({ exit: 'relay:abc' }), /not available yet/)
+  await assert.rejects(() => make({ exit: 'nonsense' }), /Pick where/)
+  assert.equal((await cloud.setWatchExit(whoA, watch.id, { exit: 'cloud' })).exit, 'cloud')
+  await assert.rejects(() => cloud.setWatchExit(whoA, watch.id, { exit: 'relay:abc' }), /not available yet/)
+  await assert.rejects(() => cloud.setWatchExit(whoB, watch.id, { exit: 'cloud' }), /No such watch/)
+})

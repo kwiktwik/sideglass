@@ -241,6 +241,7 @@ export interface WatchCard {
   method: string
   url: string
   everySeconds: number
+  callsFrom?: string
   paused: boolean
   pauseDetail: string | null
   nextRunAt: number
@@ -287,6 +288,7 @@ function watchCard(watch: WatchCard): string {
     <h3>${escapeHtml(watch.name)}</h3>
     <p><code>${escapeHtml(watch.method)} ${escapeHtml(watch.url)}</code></p>
     <p class="muted">Every ${escapeHtml(everyLabel(watch.everySeconds))} · ${last}</p>
+    <p class="muted">Calls from ${escapeHtml(watch.callsFrom ?? 'Sideglass Cloud (Cloudflare)')}</p>
     ${watch.paused ? `<p class="error">Paused. ${escapeHtml(watch.pauseDetail ?? '')}</p>` : ''}
     <ul>${changes || '<li class="muted">No changes yet.</li>'}</ul>
   </div>`

@@ -175,6 +175,7 @@ export const watches = sqliteTable('watches', {
   pauseDetail: text('pause_detail'),
   authFails: integer('auth_fails').notNull(),
   nextRunAt: integer('next_run_at').notNull(),
+  exit: text('exit').notNull().default('cloud'),
   streakPaths: json<string[]>('streak_paths'),
   streak: integer('streak').notNull(),
   suggestIgnoreKeys: json<string[]>('suggest_ignore_keys'),

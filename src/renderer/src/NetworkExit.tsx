@@ -39,6 +39,17 @@ export function exitLabel(state: UpstreamState): string {
   return `${flag(exit.country)} ${exit.ip}${exit.city ? ` · ${exit.city}` : ''}`.trim()
 }
 
+/**
+ * How the phone's traffic leaves, for the Watch panel. A cloud watch always calls from Cloudflare, so it
+ * differs from every phone path: Direct, an exit that is up (even before the IP lookup), or one still connecting.
+ */
+export function captureVia(state: UpstreamState): { via: string; differs: boolean } {
+  if (state.state === 'off') return { via: 'Direct', differs: true }
+  if (state.state === 'up') return { via: exitLabel(state) || 'exit (IP unknown)', differs: true }
+  if (state.state === 'connecting') return { via: 'exit (connecting)', differs: true }
+  return { via: 'exit (down)', differs: true }
+}
+
 /** Top-bar text. An open exit with no IP lookup yet is not "down". */
 export function badgeText(state: UpstreamState): string | null {
   if (state.state === 'off') return null
