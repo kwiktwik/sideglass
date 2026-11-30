@@ -2650,12 +2650,12 @@ test('relay exits: a relay failure is never the target answering, the exit IP co
   }
   const exits = relayExits({ DE: 'https://relay-de.test/' }, 'sek', send)
   const call = exits.fetcher('DE', async () => ['93.184.216.34'])
-  const envelope = (patch: Record<string, unknown>) => new Response(JSON.stringify({ status: 200, headers: {}, body: 'hi', exitIp: '198.51.100.9', ...patch }))
+  const envelope = (patch: Record<string, unknown>) => new Response(JSON.stringify({ status: 200, headers: {}, body: 'hi', exitIp: '8.8.4.4', ...patch }))
 
   reply = () => envelope({ headers: { 'x-sideglass-exit-ip': '6.6.6.6', 'content-type': 'text/plain' } })
   const ok = await call('https://api.example.com/p')
   assert.equal(await ok.text(), 'hi')
-  assert.equal(ok.headers.get('x-sideglass-exit-ip'), '198.51.100.9')
+  assert.equal(ok.headers.get('x-sideglass-exit-ip'), '8.8.4.4')
   assert.equal(ok.headers.get('content-type'), 'text/plain')
   assert.equal(sent[0].url, 'https://relay-de.test/fetch')
   assert.equal(sent[0].auth, 'Bearer sek')
@@ -2668,6 +2668,18 @@ test('relay exits: a relay failure is never the target answering, the exit IP co
   await assert.rejects(() => call('https://api.example.com/p'), /answered 403, not the watched host/)
   reply = () => new Response('not json')
   await assert.rejects(() => call('https://api.example.com/p'), /not valid/)
+
+  // An exit IP that is not a public address is not recorded.
+  reply = () => envelope({ exitIp: '10.0.0.5' })
+  assert.equal((await call('https://api.example.com/p')).headers.get('x-sideglass-exit-ip'), null)
+  reply = () => envelope({ exitIp: '....' })
+  assert.equal((await call('https://api.example.com/p')).headers.get('x-sideglass-exit-ip'), null)
+
+  // A relay answer past the wire cap is dropped as a relay failure, and a body over 4 MB is refused.
+  reply = () => new Response('x'.repeat(13 * 1024 * 1024))
+  await assert.rejects(() => call('https://api.example.com/p'), /more than the watched host may answer/)
+  reply = () => envelope({ body: 'y'.repeat(4 * 1024 * 1024 + 1) })
+  await assert.rejects(() => call('https://api.example.com/p'), /over 4 MB/)
 
   // A name that resolves to a private address here is refused before the relay is asked.
   const before = sent.length

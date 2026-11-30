@@ -27,7 +27,29 @@ export interface RelayEnvelope {
   exitIp: string | null
 }
 
-const IP = /^[0-9a-f:.]{2,45}$/i
+/** The target body a watch may read, as in net.ts. */
+const MAX_BODY = 4 * 1024 * 1024
+/** What one relay answer may be on the wire. JSON escaping makes it larger than the body, so this sits well above MAX_BODY. */
+const MAX_WIRE = 12 * 1024 * 1024
+
+/** Reads the relay's answer, stopping once it passes MAX_WIRE. Too big is a relay failure, like a non-200. */
+async function readWire(reply: Response, country: string): Promise<string> {
+  const reader = reply.body?.getReader()
+  if (!reader) return ''
+  const decoder = new TextDecoder()
+  let text = ''
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return text + decoder.decode()
+    size += value.byteLength
+    if (size > MAX_WIRE) {
+      await reader.cancel()
+      throw new Error(`The ${country} exit sent more than the watched host may answer with. The call was dropped.`)
+    }
+    text += decoder.decode(value, { stream: true })
+  }
+}
 
 /**
  * `relays` maps a country to the relay's https URL. Each request is a POST to `<relay>/fetch` with
@@ -69,20 +91,22 @@ export function relayExits(relays: Record<string, string>, secret: string, send:
           await reply.body?.cancel()
           throw new Error(`The ${country} exit answered ${reply.status}, not the watched host. The call did not happen.`)
         }
+        const wire = await readWire(reply, country)
         let envelope: RelayEnvelope
         try {
-          envelope = (await reply.json()) as RelayEnvelope
+          envelope = JSON.parse(wire) as RelayEnvelope
         } catch {
           throw new Error(`The ${country} exit sent an answer that is not valid.`)
         }
         if (!envelope || !Number.isInteger(envelope.status) || envelope.status < 200 || envelope.status > 599 || typeof envelope.body !== 'string' || !envelope.headers || typeof envelope.headers !== 'object') {
           throw new Error(`The ${country} exit sent an answer that is not valid.`)
         }
+        if (envelope.body.length > MAX_BODY) throw new Error(`The ${country} exit sent a body over 4 MB, too big to watch.`)
         const headers = new Headers()
         for (const [name, value] of Object.entries(envelope.headers)) {
           if (typeof value === 'string' && name.toLowerCase() !== EXIT_IP_HEADER) headers.set(name, value)
         }
-        if (typeof envelope.exitIp === 'string' && IP.test(envelope.exitIp)) headers.set(EXIT_IP_HEADER, envelope.exitIp)
+        if (typeof envelope.exitIp === 'string' && isPublicAddress(envelope.exitIp)) headers.set(EXIT_IP_HEADER, envelope.exitIp)
         const nullBody = envelope.status === 204 || envelope.status === 205 || envelope.status === 304
         return new Response(nullBody ? null : envelope.body, { status: envelope.status, headers })
       }
