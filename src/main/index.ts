@@ -7,6 +7,7 @@ import { classifyError, FEATURES } from './analytics-schema'
 import { CrashReports } from './crash-reports'
 import { startMcpHttp } from './mcp'
 import { appendLog, installQuietLog } from './quiet'
+import { safeStorageCipher } from './token-cipher'
 import { Updater } from './updater'
 import type { TokenCipher } from './watcher'
 
@@ -33,12 +34,8 @@ function createWindow(): void {
   else void window.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
-// The async safeStorage calls. The sync ones are deprecated in Electron 45.
-const tokenCipher: TokenCipher = {
-  available: () => safeStorage.isAsyncEncryptionAvailable(),
-  encrypt: async (text) => (await safeStorage.encryptStringAsync(text)).toString('base64'),
-  decrypt: async (stored) => (await safeStorage.decryptStringAsync(Buffer.from(stored, 'base64'))).result,
-}
+// The async safeStorage calls (the sync ones are deprecated in Electron 45), reading older sync tokens too.
+const tokenCipher: TokenCipher = safeStorageCipher(safeStorage)
 
 // The analytics endpoint, set at build time. Crash reports use it too.
 const analyticsConfig = buildConfig(

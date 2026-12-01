@@ -100,7 +100,17 @@ export async function loadAccount(file: string, cipher: TokenCipher): Promise<{ 
   try {
     const stored = JSON.parse(readFileSync(file, 'utf8')) as StoredAccount
     if (!stored.token || !stored.email) return null
-    const token = stored.encrypted ? await cipher.decrypt(stored.token) : stored.token
+    if (!stored.encrypted) return { token: stored.token, stored }
+    const { text: token, reEncrypt } = await cipher.decrypt(stored.token)
+    if (reEncrypt) {
+      // Read with an old key or the sync API: save it with the current one. If that fails, the
+      // token still works and the next read tries again.
+      try {
+        await saveAccount(file, cipher, { ...stored, token })
+      } catch {
+        // Keep the file as it was.
+      }
+    }
     return { token, stored }
   } catch {
     return null

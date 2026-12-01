@@ -30,7 +30,8 @@ export interface WatchCreated {
 export interface TokenCipher {
   available(): Promise<boolean>
   encrypt(text: string): Promise<string>
-  decrypt(stored: string): Promise<string>
+  /** `reEncrypt`: the token was read with an old key or API; save it again so the next read uses the current one. */
+  decrypt(stored: string): Promise<{ text: string; reEncrypt: boolean }>
 }
 
 /**

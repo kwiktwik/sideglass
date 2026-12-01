@@ -85,7 +85,7 @@ export class Slot implements Host {
     // No OS keychain on a server: the Sideglass Cloud account token is a file only this user can read.
     available: async () => false,
     encrypt: async (text: string) => text,
-    decrypt: async (stored: string) => stored,
+    decrypt: async (stored: string) => ({ text: stored, reEncrypt: false }),
   }
 
   constructor(

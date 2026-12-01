@@ -16,7 +16,7 @@ import type { TokenCipher as Cipher } from './watcher'
 const cipher: Cipher = {
   available: async () => true,
   encrypt: async (value) => Buffer.from(value).toString('base64'),
-  decrypt: async (value) => Buffer.from(value, 'base64').toString(),
+  decrypt: async (value) => ({ text: Buffer.from(value, 'base64').toString(), reEncrypt: false }),
 }
 
 class Inbox {
