@@ -95,12 +95,22 @@ export function emptyAccount(encrypted: boolean): AccountSnapshot {
   }
 }
 
-export function loadAccount(file: string, cipher: TokenCipher): { token: string; stored: StoredAccount } | null {
+export async function loadAccount(file: string, cipher: TokenCipher): Promise<{ token: string; stored: StoredAccount } | null> {
   if (!existsSync(file)) return null
   try {
     const stored = JSON.parse(readFileSync(file, 'utf8')) as StoredAccount
     if (!stored.token || !stored.email) return null
-    const token = stored.encrypted ? cipher.decrypt(stored.token) : stored.token
+    if (!stored.encrypted) return { token: stored.token, stored }
+    const { text: token, reEncrypt } = await cipher.decrypt(stored.token)
+    if (reEncrypt) {
+      // Read with an old key or the sync API: save it with the current one. If that fails, the
+      // token still works and the next read tries again.
+      try {
+        await saveAccount(file, cipher, { ...stored, token })
+      } catch {
+        // Keep the file as it was.
+      }
+    }
     return { token, stored }
   } catch {
     return null
@@ -110,8 +120,8 @@ export function loadAccount(file: string, cipher: TokenCipher): { token: string;
 export const WATCHES_PATH = '/dashboard/watches'
 
 /** The Cloud watches page (each watch, its response changes, and alert channels) on the signed-in account's cloud, or the default one. */
-export function cloudDashboardUrl(file: string, cipher: TokenCipher): string {
-  return `${loadAccount(file, cipher)?.stored.origin || cloudOrigin()}${WATCHES_PATH}`
+export async function cloudDashboardUrl(file: string, cipher: TokenCipher): Promise<string> {
+  return `${(await loadAccount(file, cipher))?.stored.origin || cloudOrigin()}${WATCHES_PATH}`
 }
 
 /**
@@ -120,7 +130,7 @@ export function cloudDashboardUrl(file: string, cipher: TokenCipher): string {
  * when the cloud cannot be reached, it is the plain page, which asks the browser to sign in.
  */
 export async function openWatchesUrl(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<string> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) return cloudDashboardUrl(file, cipher)
   const origin = loaded.stored.origin || cloudOrigin()
   try {
@@ -133,10 +143,10 @@ export async function openWatchesUrl(file: string, cipher: TokenCipher, fetcher:
   return `${origin}${WATCHES_PATH}`
 }
 
-export function saveAccount(file: string, cipher: TokenCipher, stored: StoredAccount & { token: string }): void {
+export async function saveAccount(file: string, cipher: TokenCipher, stored: StoredAccount & { token: string }): Promise<void> {
   mkdirSync(dirname(file), { recursive: true })
-  const encrypted = cipher.available()
-  const written: StoredAccount = { ...stored, token: encrypted ? cipher.encrypt(stored.token) : stored.token, encrypted }
+  const encrypted = await cipher.available()
+  const written: StoredAccount = { ...stored, token: encrypted ? await cipher.encrypt(stored.token) : stored.token, encrypted }
   writeFileSync(file, JSON.stringify(written, null, 2), { mode: 0o600 })
 }
 
@@ -235,7 +245,7 @@ export async function pollDeviceSignIn(file: string, cipher: TokenCipher, origin
   const data = await cloudJson<{ status: string; accessToken?: string }>(origin, '/v1/auth/device/token', '', { method: 'POST', body: JSON.stringify({ device_code: deviceCode }) }, fetcher)
   if (data.status !== 'approved' || !data.accessToken) return { pending: true }
   const me = await cloudJson<MeResponse>(origin, '/v1/me', data.accessToken, {}, fetcher)
-  saveAccount(file, cipher, storedFromMe(origin, data.accessToken, me, Date.now()))
+  await saveAccount(file, cipher, storedFromMe(origin, data.accessToken, me, Date.now()))
   return readAccount(file, cipher, fetcher, { refresh: false })
 }
 
@@ -243,7 +253,7 @@ export async function pollDeviceSignIn(file: string, cipher: TokenCipher, origin
  * Deletes the local token either way, so sign-out works offline. Revokes it on the server when the network answers.
  */
 export async function signOutAccount(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<{ revoked: boolean }> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   clearAccount(file)
   if (!loaded) return { revoked: true }
   try {
@@ -256,15 +266,15 @@ export async function signOutAccount(file: string, cipher: TokenCipher, fetcher:
 
 /** The account panel. A failed refresh shows the last entitlements and when they were fetched. */
 export async function readAccount(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch, options: { refresh?: boolean } = {}): Promise<AccountSnapshot> {
-  const loaded = loadAccount(file, cipher)
-  const encrypted = cipher.available()
+  const loaded = await loadAccount(file, cipher)
+  const encrypted = await cipher.available()
   if (!loaded) return emptyAccount(encrypted)
   const cached = snapshotFrom(loaded.stored, loaded.stored.encrypted ?? encrypted, false)
   if (options.refresh === false) return cached
   try {
     const origin = loaded.stored.origin || cloudOrigin()
     const me = await cloudJson<MeResponse>(origin, '/v1/me', loaded.token, {}, fetcher)
-    saveAccount(file, cipher, storedFromMe(origin, loaded.token, me, Date.now()))
+    await saveAccount(file, cipher, storedFromMe(origin, loaded.token, me, Date.now()))
     return snapshotFrom(storedFromMe(origin, loaded.token, me, Date.now()), encrypted, false)
   } catch {
     return { ...cached, offline: true }
@@ -272,7 +282,7 @@ export async function readAccount(file: string, cipher: TokenCipher, fetcher: ty
 }
 
 export async function openPortal(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<string> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
   const origin = loaded.stored.origin || cloudOrigin()
   const data = await cloudJson<{ url: string }>(origin, '/v1/workspaces/current/billing/portal', loaded.token, { method: 'POST', body: '{}' }, fetcher)
@@ -294,7 +304,7 @@ function capacityFrom(data: CapacityResponse): AccountCapacity {
 }
 
 export async function readCapacity(file: string, cipher: TokenCipher, fetcher: typeof fetch = fetch): Promise<AccountCapacity> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
   const origin = loaded.stored.origin || cloudOrigin()
   return capacityFrom(await cloudJson<CapacityResponse>(origin, '/v1/workspaces/current/capacity', loaded.token, {}, fetcher))
@@ -302,7 +312,7 @@ export async function readCapacity(file: string, cipher: TokenCipher, fetcher: t
 
 /** Keeps the chosen watches and apps active and pauses the rest. The server refuses a choice over the plan's limits; nothing is deleted. */
 export async function chooseActive(file: string, cipher: TokenCipher, choice: { watchIds: string[]; appIds: string[] }, fetcher: typeof fetch = fetch): Promise<AccountCapacity> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
   const origin = loaded.stored.origin || cloudOrigin()
   const data = await cloudJson<CapacityResponse>(origin, '/v1/workspaces/current/capacity', loaded.token, { method: 'POST', body: JSON.stringify(choice) }, fetcher)
@@ -310,7 +320,7 @@ export async function chooseActive(file: string, cipher: TokenCipher, choice: { 
 }
 
 export async function createCloudWatch(file: string, cipher: TokenCipher, exchange: Exchange, options: WatchOptions, fetcher: typeof fetch = fetch): Promise<{ id: string; name: string }> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
   const origin = loaded.stored.origin || cloudOrigin()
   const request = watchRequestOf(exchange)
@@ -321,7 +331,7 @@ export async function createCloudWatch(file: string, cipher: TokenCipher, exchan
 }
 
 export async function createShareLink(file: string, cipher: TokenCipher, title: string, calls: { method: string; host: string; template: string }[], fetcher: typeof fetch = fetch): Promise<string> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud first.')
   const origin = loaded.stored.origin || cloudOrigin()
   const data = await cloudJson<{ url: string }>(origin, '/v1/workspaces/current/shares', loaded.token, { method: 'POST', body: JSON.stringify({ title, calls }) }, fetcher)
@@ -329,7 +339,7 @@ export async function createShareLink(file: string, cipher: TokenCipher, title: 
 }
 
 export async function pushAnalysis(file: string, cipher: TokenCipher, body: unknown, fetcher: typeof fetch = fetch): Promise<{ id: string }> {
-  const loaded = loadAccount(file, cipher)
+  const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud to keep this analysis.')
   const origin = loaded.stored.origin || cloudOrigin()
   return cloudJson(origin, '/v1/workspaces/current/analyses', loaded.token, { method: 'POST', body: JSON.stringify(body) }, fetcher)

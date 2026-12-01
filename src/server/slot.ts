@@ -83,9 +83,9 @@ export class Slot implements Host {
   private readonly screenMode = new Map<string, unknown>()
   readonly tokenCipher = {
     // No OS keychain on a server: the Sideglass Cloud account token is a file only this user can read.
-    available: () => false,
-    encrypt: (text: string) => text,
-    decrypt: (stored: string) => stored,
+    available: async () => false,
+    encrypt: async (text: string) => text,
+    decrypt: async (stored: string) => ({ text: stored, reEncrypt: false }),
   }
 
   constructor(

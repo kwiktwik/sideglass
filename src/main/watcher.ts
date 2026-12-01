@@ -28,9 +28,10 @@ export interface WatchCreated {
 
 /** Encrypts the account token at rest when the OS keychain is available (Electron safeStorage). */
 export interface TokenCipher {
-  available(): boolean
-  encrypt(text: string): string
-  decrypt(stored: string): string
+  available(): Promise<boolean>
+  encrypt(text: string): Promise<string>
+  /** `reEncrypt`: the token was read with an old key or API; save it again so the next read uses the current one. */
+  decrypt(stored: string): Promise<{ text: string; reEncrypt: boolean }>
 }
 
 /**
