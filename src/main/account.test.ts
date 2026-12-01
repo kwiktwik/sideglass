@@ -14,9 +14,9 @@ import { promptToShow } from './prompts'
 import type { TokenCipher as Cipher } from './watcher'
 
 const cipher: Cipher = {
-  available: () => true,
-  encrypt: (value) => Buffer.from(value).toString('base64'),
-  decrypt: (value) => Buffer.from(value, 'base64').toString(),
+  available: async () => true,
+  encrypt: async (value) => Buffer.from(value).toString('base64'),
+  decrypt: async (value) => Buffer.from(value, 'base64').toString(),
 }
 
 class Inbox {
@@ -49,7 +49,7 @@ test('device sign-in stores the token in the keychain file, and sign-out deletes
     const account = await pollDeviceSignIn(file, cipher, 'https://cloud.test', started.deviceCode, fetcher)
     assert.equal('email' in account && account.email, 'desk@example.com')
     assert.equal(readFileSync(file, 'utf8').includes('sg_sess_'), false)
-    const loaded = loadAccount(file, cipher)
+    const loaded = (await loadAccount(file, cipher))
     assert.match(loaded?.token ?? '', /^sg_sess_/)
     const offline = await readAccount(file, cipher, (async () => { throw new Error('offline') }) as typeof fetch)
     assert.equal(offline.offline, true)
@@ -57,7 +57,7 @@ test('device sign-in stores the token in the keychain file, and sign-out deletes
     assert.ok(offline.fetchedAt)
     const signedOut = await signOutAccount(file, cipher, fetcher)
     assert.equal(signedOut.revoked, true)
-    assert.equal(loadAccount(file, cipher), null)
+    assert.equal((await loadAccount(file, cipher)), null)
     await assert.rejects(() => cloud.me(loaded?.token ?? ''), /Sign in again/)
     clearAccount(file)
   } finally {
@@ -116,7 +116,7 @@ test('after a downgrade the account panel lists paused watches and apps and keep
   const dir = mkdtempSync(join(tmpdir(), 'sg-capacity-'))
   const file = join(dir, 'account.json')
   try {
-    saveAccount(file, cipher, { origin: 'https://cloud.test', email: 'down@example.com', token: session.token })
+    await saveAccount(file, cipher, { origin: 'https://cloud.test', email: 'down@example.com', token: session.token })
     const account = await readAccount(file, cipher, fetcher)
     assert.equal(account.plan, 'free')
     assert.equal(account.usage.watches, 4)
@@ -147,13 +147,13 @@ test('after a downgrade the account panel lists paused watches and apps and keep
   }
 })
 
-test('the Watchers page is on the signed-in cloud, or the default cloud when signed out', () => {
+test('the Watchers page is on the signed-in cloud, or the default cloud when signed out', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sg-dashboard-'))
   const file = join(dir, 'account.json')
   try {
-    assert.equal(cloudDashboardUrl(file, cipher), `${cloudOrigin()}/dashboard/watches`)
-    saveAccount(file, cipher, { origin: 'http://127.0.0.1:8787', email: 'a@example.com', token: 'sgt_x' })
-    assert.equal(cloudDashboardUrl(file, cipher), 'http://127.0.0.1:8787/dashboard/watches')
+    assert.equal(await cloudDashboardUrl(file, cipher), `${cloudOrigin()}/dashboard/watches`)
+    await saveAccount(file, cipher, { origin: 'http://127.0.0.1:8787', email: 'a@example.com', token: 'sgt_x' })
+    assert.equal(await cloudDashboardUrl(file, cipher), 'http://127.0.0.1:8787/dashboard/watches')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -171,7 +171,7 @@ test('Watchers opens a signed-in link minted from the account token, and falls b
     assert.equal(await openWatchesUrl(file, cipher, never), `${cloudOrigin()}/dashboard/watches`)
     assert.equal(fetched, 0, 'signed out does not call the cloud')
 
-    saveAccount(file, cipher, { origin: 'https://cloud.test', email: 'a@example.com', token: 'sg_sess_x' })
+    await saveAccount(file, cipher, { origin: 'https://cloud.test', email: 'a@example.com', token: 'sg_sess_x' })
     const seen: { url: string; auth: string | null; body: string }[] = []
     const ok: typeof fetch = async (input, init) => {
       seen.push({ url: String(input), auth: new Headers(init?.headers).get('authorization'), body: String(init?.body) })

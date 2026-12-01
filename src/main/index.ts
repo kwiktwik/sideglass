@@ -33,10 +33,11 @@ function createWindow(): void {
   else void window.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+// The async safeStorage calls. The sync ones are deprecated in Electron 45.
 const tokenCipher: TokenCipher = {
-  available: () => safeStorage.isEncryptionAvailable(),
-  encrypt: (text) => safeStorage.encryptString(text).toString('base64'),
-  decrypt: (stored) => safeStorage.decryptString(Buffer.from(stored, 'base64')),
+  available: () => safeStorage.isAsyncEncryptionAvailable(),
+  encrypt: async (text) => (await safeStorage.encryptStringAsync(text)).toString('base64'),
+  decrypt: async (stored) => (await safeStorage.decryptStringAsync(Buffer.from(stored, 'base64'))).result,
 }
 
 // The analytics endpoint, set at build time. Crash reports use it too.
