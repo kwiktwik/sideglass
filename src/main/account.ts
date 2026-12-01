@@ -11,9 +11,21 @@ import type { Exchange } from './proxy'
  * With no account file, nothing here contacts the network.
  */
 
+export const CLOUD_DOMAIN_ORIGIN = 'https://sideglass.kwiktwik.com'
+
 export function cloudOrigin(): string {
   // Sideglass Cloud, served by the sideglass-worker on its custom domain.
-  return (process.env.SIDEGLASS_CLOUD_URL || 'https://sideglass.kwiktwik.com').replace(/\/+$/, '')
+  return (process.env.SIDEGLASS_CLOUD_URL || CLOUD_DOMAIN_ORIGIN).replace(/\/+$/, '')
+}
+
+/** The worker's workers.dev address. Accounts signed in before the custom domain saved it. */
+const WORKER_DEV_ORIGINS = ['https://sideglass-worker.kwiktwik-ai.workers.dev']
+
+/** A saved account origin, with the old workers.dev address moved to the custom domain (same worker, same tokens). */
+export function accountOrigin(origin: string | undefined): string | undefined {
+  if (!origin) return origin
+  const trimmed = origin.replace(/\/+$/, '')
+  return WORKER_DEV_ORIGINS.includes(trimmed) ? CLOUD_DOMAIN_ORIGIN : trimmed
 }
 
 export interface AccountUsage {
@@ -100,6 +112,7 @@ export async function loadAccount(file: string, cipher: TokenCipher): Promise<{ 
   try {
     const stored = JSON.parse(readFileSync(file, 'utf8')) as StoredAccount
     if (!stored.token || !stored.email) return null
+    stored.origin = accountOrigin(stored.origin)
     if (!stored.encrypted) return { token: stored.token, stored }
     const { text: token, reEncrypt } = await cipher.decrypt(stored.token)
     if (reEncrypt) {

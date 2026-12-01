@@ -9,7 +9,7 @@ import { LEGAL } from '../../worker/src/legal'
 import { CloudService, type Mail } from '../../worker/src/service'
 import { testStore } from '../../worker/test/d1-sqlite'
 import { FakeAuth } from '../../worker/test/fake-auth'
-import { beginDeviceSignIn, chooseActive, clearAccount, cloudDashboardUrl, cloudOrigin, dismissPrompt, loadAccount, openWatchesUrl, pollDeviceSignIn, readAccount, readCapacity, saveAccount, signOutAccount, visiblePrompts } from './account'
+import { accountOrigin, beginDeviceSignIn, chooseActive, clearAccount, cloudDashboardUrl, cloudOrigin, dismissPrompt, loadAccount, openWatchesUrl, pollDeviceSignIn, readAccount, readCapacity, saveAccount, signOutAccount, visiblePrompts } from './account'
 import { promptToShow } from './prompts'
 import type { TokenCipher as Cipher } from './watcher'
 
@@ -190,6 +190,21 @@ test('Watchers opens a signed-in link minted from the account token, and falls b
     assert.equal(await openWatchesUrl(file, cipher, down), 'https://cloud.test/dashboard/watches')
     const old: typeof fetch = async () => new Response(JSON.stringify({ error: 'No such page.' }), { status: 404 })
     assert.equal(await openWatchesUrl(file, cipher, old), 'https://cloud.test/dashboard/watches')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an account saved on the workers.dev address loads on the custom domain', async () => {
+  assert.equal(accountOrigin('https://sideglass-worker.kwiktwik-ai.workers.dev/'), 'https://sideglass.kwiktwik.com')
+  assert.equal(accountOrigin('http://127.0.0.1:8787'), 'http://127.0.0.1:8787')
+  assert.equal(accountOrigin(undefined), undefined)
+  const dir = mkdtempSync(join(tmpdir(), 'sg-origin-'))
+  const file = join(dir, 'account.json')
+  try {
+    await saveAccount(file, cipher, { origin: 'https://sideglass-worker.kwiktwik-ai.workers.dev', email: 'a@example.com', token: 'sgt_x' })
+    assert.equal((await loadAccount(file, cipher))?.stored.origin, 'https://sideglass.kwiktwik.com')
+    assert.equal(await cloudDashboardUrl(file, cipher), 'https://sideglass.kwiktwik.com/dashboard/watches')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

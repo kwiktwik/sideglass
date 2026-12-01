@@ -133,7 +133,7 @@ pnpm --dir worker deploy:dry      # bundles to worker/dist, uploads nothing
 pnpm --dir worker exec wrangler deploy
 ```
 
-It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins.
+It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins. The desktop app moves an account saved on the workers.dev address to the custom domain when it loads it.
 
 ## Secrets and variables
 

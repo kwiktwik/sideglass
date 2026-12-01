@@ -72,6 +72,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Fixed
 
+- A desktop account signed in on the old workers.dev address now talks to `https://sideglass.kwiktwik.com`, so Watchers, the account panel and every cloud call use the custom domain.
 - The account token is read and written with Electron's async `safeStorage` calls; the sync ones are deprecated in Electron 45 and printed warnings on start.
 - "Could not attach to zygote" now says why for each zygote (Frida's error), so a failed hooks start can be diagnosed from the message.
 - Choosing which watches stay active no longer pauses a watch you could not tick (failing auth, the block list, or paused by hand). Once resumed, it runs again if a slot is free. A suspended workspace can no longer save an empty pick, and a watch or tracked app added after a pick stays active. The picker has a Cancel button and closes if it fails to load.
