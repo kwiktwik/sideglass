@@ -79,6 +79,8 @@ async function wifiOff(adb: Adb): Promise<boolean> {
 
 /** Where one session's phone and ports live. A lab server runs one session per slot. */
 export interface SessionOptions {
+  /** Cloud phones: the only adb device this session may use, list or copy apps from (the slot's own Redroid). */
+  pinSerial?: string
   /** 0 for the desktop app. Each slot gets its own AVD, emulator port, proxy port and hooks port. */
   slot?: number
 }
@@ -133,6 +135,7 @@ export class Session extends EventEmitter {
 
   readonly slot: number
   private readonly phone: PhoneSpec
+  private readonly pinSerial?: string
 
   constructor(
     private readonly dataDir: string,
@@ -141,6 +144,7 @@ export class Session extends EventEmitter {
   ) {
     super()
     this.slot = options.slot ?? 0
+    this.pinSerial = options.pinSerial
     this.phone = capturePhoneFor(this.slot)
   }
 
@@ -373,7 +377,9 @@ export class Session extends EventEmitter {
       if (wantedSerial && /:\d+$/.test(wantedSerial) && !hiddenDevices().has(wantedSerial) && !(await Adb.devices(sdk.adb)).some((d) => d.serial === wantedSerial && d.state === 'device')) {
         await new Adb(sdk.adb, wantedSerial).exec(['connect', wantedSerial], 20_000).catch(() => undefined)
       }
-      const phones = await usbPhones(sdk.adb)
+      // A pinned session sees its own device only, and never falls back to another one.
+      const phones = (await usbPhones(sdk.adb)).filter((p) => !this.pinSerial || p.serial === this.pinSerial)
+      if (!phones.length && this.pinSerial) throw new Error('This phone is not connected.')
       if (!phones.length) {
         throw new Error(
           'No phone found. Connect it with a USB cable, turn on USB debugging (Settings → Developer options) and allow this computer on the phone, or start another emulator.',
@@ -572,11 +578,17 @@ export class Session extends EventEmitter {
     this.playCancelled = true
   }
 
+  private assertSerial(serial: string): void {
+    if (this.pinSerial && serial !== this.pinSerial) throw new Error('This phone can only use its own device.')
+  }
+
   usbApps(serial: string) {
+    this.assertSerial(serial)
     return userApps(new Adb(this.sdk!.adb, serial))
   }
 
   async installFromUsb(serial: string, pkg: string): Promise<string> {
+    this.assertSerial(serial)
     this.requirePackage(pkg)
     this.emit('store-log', `Copying ${pkg} from ${serial}…`)
     const apks = await pullApp(new Adb(this.sdk!.adb, serial), pkg, join(this.downloads, 'usb'))

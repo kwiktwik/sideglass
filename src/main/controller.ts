@@ -13,6 +13,7 @@ import { Batcher } from './batch'
 import { recordingName } from './recorder'
 import { Session, type Progress } from './session'
 import { loadSettings, saveSettings } from './settings'
+import { GEO_COUNTRIES } from '../shared-geo'
 import { settingsWithUpstream, UpstreamRoute } from './upstream'
 import { findAdbOnly } from './sdk'
 import { usbPhones } from './store/usb'
@@ -141,6 +142,8 @@ export class Controller {
   /** Every setup step's latest state, so a browser that joins late can draw the setup screen. */
   readonly progressSteps = new Map<string, Progress>()
   readonly setupLog: string[] = []
+  /** Cloud phones: the one adb serial this phone may use. Whatever the browser or an agent asks for, it is this one. */
+  pinSerial: string | null = null
   /** True while start() runs, from its first line: a second tab or start_phone must not boot another session meanwhile. */
   get starting(): boolean {
     return this.starts > 0
@@ -220,6 +223,7 @@ export class Controller {
    */
   settings(): Settings {
     const saved = loadSettings(this.settingsFile)
+    if (this.pinSerial) return { ...saved, phone: 'usb', usbSerial: this.pinSerial }
     return saved.phone === 'virtual' && virtualPhoneUnsupported() ? { ...saved, phone: undefined } : saved
   }
 
@@ -234,7 +238,7 @@ export class Controller {
     }
     const settings = this.settings()
     if (!settings.phone) return
-    const current = new Session(join(host.dataDir, 'data'), settings, { slot: this.slot })
+    const current = new Session(join(host.dataDir, 'data'), settings, { slot: this.slot, pinSerial: this.pinSerial ?? undefined })
     this.session = current
     this.progress = null
     this.progressSteps.clear()
@@ -276,6 +280,7 @@ export class Controller {
     })
     current.proxy.on('tls-failure', (f) => send('tls-failure', f))
     current.proxy.upstream = () => this.upstream.proxyUrl()
+    current.proxy.exitUsed = () => this.upstream.exitUsed()
     try {
       await current.start()
     } catch (error) {
@@ -347,7 +352,8 @@ export class Controller {
       // Whether the virtual phone can run here. The phone choices only offer what works.
       'phone:virtual': () => virtualPhoneUnsupported() === null,
       // Saving stops the current session; the window then starts a new one with the new choice.
-      'settings:save': async (settings: Settings) => {
+      'settings:save': async (given: Settings) => {
+        const settings: Settings = this.pinSerial ? { ...given, phone: 'usb', usbSerial: this.pinSerial } : given
         if (settings?.phone === 'virtual') {
           const why = virtualPhoneUnsupported()
           if (why) throw new Error(why)
@@ -361,9 +367,10 @@ export class Controller {
         return saveSettings(this.settingsFile, { ...settings, upstream: settings.upstream ?? kept, analytics, crashReports })
       },
       'upstream:state': () => this.upstream.state,
+      'upstream:countries': () => Object.keys(this.upstream.geoExits).sort().map((country) => ({ country, name: GEO_COUNTRIES[country] ?? country })),
       'upstream:set': async (next: Upstream) => {
         const saved = loadSettings(this.settingsFile)
-        const update = settingsWithUpstream(saved, next)
+        const update = settingsWithUpstream(saved, next, this.upstream.geoExits)
         // Keep the previous exit when the form cannot be used. Saving it would fail closed after restart.
         if ('error' in update) return { saved: false, state: { state: 'error' as const, message: update.error } }
         saveSettings(this.settingsFile, update.settings)
@@ -459,7 +466,9 @@ export class Controller {
       // Also used before any session exists (first-run choice, settings), so it only needs the SDK.
       'usb:phones': () => {
         const sdk = findAdbOnly()
-        return sdk && existsSync(sdk.adb) ? usbPhones(sdk.adb) : []
+        if (!sdk || !existsSync(sdk.adb)) return []
+        const pin = this.pinSerial
+        return usbPhones(sdk.adb).then((list) => (pin ? list.filter((p) => p.serial === pin) : list))
       },
       'usb:apps': (serial: string) => req().usbApps(serial),
       'usb:install': (serial: string, pkg: string) => req().installFromUsb(serial, pkg),

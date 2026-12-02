@@ -5,14 +5,18 @@ import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqu
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
 import { maskBody, maskChange, maskText, snapshotKey } from './snapshots'
+import { EXIT_IP_HEADER, type GeoExits } from './exits'
+import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from '../../src/shared-geo'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
+import { Phones, type Allowance, type HeartbeatReply, type PhoneHost, type PhoneTokens } from './phones'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
   AdminAction,
   AdminActionKind,
   AlertChannel,
   AlertRule,
+  AlertSend,
   Analysis,
   BillingNotice,
   ChangeEvent,
@@ -25,10 +29,11 @@ import type {
   User,
   Watch,
   WatchSnapshot,
+  WatchRun,
   Workspace,
 } from './model'
 import type { AuthApi, AuthCredential } from './auth'
-import { DEFAULT_PLANS, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
+import { DEFAULT_PLANS, callsFrom, everyLabel, isPlan, limitsFrom, validPlans, type PlanId, type PlanLimits, type PlanRecord } from './plans'
 import { DEFAULT_FINGERPRINTS, matchSdks, validFingerprints } from './sdk'
 import { alarmFor, scheduledStore, type WatchScheduler } from './scheduler'
 import type { Store } from './store'
@@ -36,6 +41,8 @@ import { CRONS } from './tick'
 
 const MIN_INTERVAL = 10
 const MAX_INTERVAL = 30 * 86_400
+/** Countries one comparison may call. Each is a real call to the watched host. */
+const MAX_COMPARE = 6
 const MAX_BODY = 256 * 1024
 const AUTH_FAILS = 3
 const SESSION_MS = 30 * 86_400_000
@@ -119,6 +126,8 @@ export interface CloudDeps {
   fetch?: typeof fetch
   /** Watches and alert webhooks: addresses a workspace names. Defaults to fetch. Always wrapped so every hop is checked against resolve. */
   outboundFetch?: typeof fetch
+  /** Relays that let a watch call from another country. Without them no country is offered. */
+  exits?: GeoExits
   /** Resolves a watch or webhook host when it is saved, to refuse private addresses early. */
   resolve?: Resolver
   digest?: DigestWriter
@@ -131,6 +140,10 @@ export interface CloudDeps {
   deletionQueue?: DeletionQueue
   /** R2: account exports. Without one, an export is returned in the response. */
   bucket?: ExportBucket
+  /** Ed25519 JWK (d and x) that signs cloud phone tokens. The Worker secret SIDEGLASS_PHONE_SIGNING_KEY. */
+  phoneKey?: string
+  /** Lab hosts that run cloud phones. Without them no phone can be opened. */
+  phoneHosts?: PhoneHost[]
 }
 
 export interface DeletionQueue {
@@ -145,7 +158,7 @@ export interface ExportBucket {
   list(options: { prefix: string; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>
 }
 
-type Job = 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest'
+type Job = 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest' | 'phones'
 
 export class CloudService {
   readonly store: Store
@@ -167,15 +180,19 @@ export class CloudService {
   hostRpm: number
   readonly enforcePlans: boolean
   readonly scheduler: WatchScheduler | null
+  readonly exits: GeoExits | null
   readonly deletionQueue: DeletionQueue | null
   readonly bucket: ExportBucket | null
+  readonly phones: Phones
 
   constructor(deps: CloudDeps) {
     if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
     this.scheduler = deps.scheduler ?? null
+    this.exits = deps.exits ?? null
     this.store = deps.scheduler ? scheduledStore(deps.store, deps.scheduler) : deps.store
     this.deletionQueue = deps.deletionQueue ?? null
     this.bucket = deps.bucket ?? null
+    this.phones = new Phones(this.store, () => this.now(), deps.phoneKey, deps.phoneHosts ?? [])
     this.mailer = deps.mailer ?? null
     this.auth = deps.auth ?? null
     this.billing = deps.billing ?? null
@@ -512,6 +529,7 @@ export class CloudService {
         historyDays: limits.historyDays,
         alertsPerHour: limits.alertsPerHour,
         phones: limits.phones,
+        phoneMinutes: limits.phoneMinutes,
         shareLinks: limits.shareLinks,
       },
       usage: {
@@ -519,6 +537,7 @@ export class CloudService {
         activeWatches: watches.filter((watch) => !watch.paused && !principal.workspace.suspendedAt).length,
         trackedApps: apps.length,
         activeApps: apps.filter((app) => !app.paused && !principal.workspace.suspendedAt).length,
+        phoneMinutes: await this.phones.usedMinutes(principal.workspace.id),
       },
       paused: {
         watches: watches.filter((watch) => watch.paused || principal.workspace.suspendedAt).map((watch) => ({ id: watch.id, name: watch.name, reason: this.pauseText(watch, principal.workspace) })),
@@ -527,6 +546,45 @@ export class CloudService {
       phonesRunning: await this.phonesRunning(principal.workspace, view.plan),
       asOf: this.now(),
     }
+  }
+
+  // --- cloud phones (P4-01 to P4-04) ---
+
+  private async phoneAllowance(workspace: Workspace): Promise<Allowance> {
+    const view = await this.reconcile(workspace)
+    const limits = await this.limitsOf(view.plan)
+    return { phones: limits.phones, minutes: limits.phoneMinutes, running: await this.phonesRunning(workspace, view.plan) }
+  }
+
+  /** Rents a phone: checks the plan and the month's minutes, picks a free slot, and returns tokens for the lab. */
+  async openPhone(principal: Principal): Promise<PhoneTokens> {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    return this.phones.open(principal.workspace, await this.phoneAllowance(principal.workspace))
+  }
+
+  /** Fresh tokens for a phone in use. The 15-minute tokens are renewed this way while the phone is open. */
+  async refreshPhone(principal: Principal, id: string): Promise<PhoneTokens> {
+    this.assertOwner(principal)
+    return this.phones.refresh(principal.workspace, id, await this.phoneAllowance(principal.workspace))
+  }
+
+  async closePhone(principal: Principal, id: string) {
+    this.assertOwner(principal)
+    return this.phones.close(principal.workspace.id, id, 'closed by you')
+  }
+
+  /** The lab's heartbeat, authorised by the phone token alone. */
+  async phoneHeartbeat(authorization: string | null, input: Record<string, unknown>): Promise<HeartbeatReply> {
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
+    return this.phones.heartbeat(token, { host: input.host, phone: input.phone, state: input.state, reason: input.reason }, async (workspaceId) => {
+      const workspace = await this.store.workspaces.byId(workspaceId)
+      return workspace ? { workspace, allowance: await this.phoneAllowance(workspace) } : null
+    })
+  }
+
+  phoneKeys() {
+    return this.phones.publicKeys()
   }
 
   async checkout(principal: Principal, plan: unknown): Promise<{ url: string }> {
@@ -820,7 +878,7 @@ export class CloudService {
         snapshots: await this.store.snapshots.list(id),
         changes: await this.store.changes.list(id),
         watches: watches.map((watch) => this.publicWatch(watch, workspace)),
-        runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff }) => ({ id: runId, watchId, at, status, bytes, error, diff })),
+        runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff, exit }) => ({ id: runId, watchId, at, status, bytes, error, diff, exit })),
         analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
         alertChannels: (await this.store.channels.list(id)).map(({ id: channelId, kind, target, createdAt }) => ({ id: channelId, kind, target, createdAt })),
         alertRules: await this.store.rules.list(id),
@@ -1152,12 +1210,14 @@ export class CloudService {
       bodyCipher: rawBody ? await encryptText(this.masterKey, principal.workspace.wrappedKey, rawBody) : null,
       everySeconds: seconds,
       ignoreKeys: stringList(body.ignoreKeys).slice(0, 100),
+      country: this.pickCountry(body.country),
       createdAt: this.now(),
       paused: false,
       pauseReason: null,
       pauseDetail: null,
       authFails: 0,
       nextRunAt: this.now(),
+      exit: this.parseExit(body.exit),
       streakPaths: null,
       streak: 0,
       suggestIgnoreKeys: null,
@@ -1175,6 +1235,23 @@ export class CloudService {
   async listWatches(principal: Principal) {
     this.assertOwner(principal)
     return (await this.store.watches.list(principal.workspace.id)).map((watch) => this.publicWatch(watch, principal.workspace))
+  }
+
+  /** Only `cloud` is runnable today. `relay:<id>` is a valid shape but refused until a relay exists (KWIK-1130 proposal). */
+  private parseExit(input: unknown): string {
+    if (input === undefined || input === null || input === 'cloud') return 'cloud'
+    if (typeof input === 'string' && /^relay:[A-Za-z0-9_-]{1,64}$/.test(input)) {
+      throw new CloudError(400, 'exit', 'Calling through the same exit as the phone is not available yet. The watch can call from Sideglass Cloud.')
+    }
+    throw new CloudError(400, 'exit', 'Pick where the watch calls from: Sideglass Cloud.')
+  }
+
+  async setWatchExit(principal: Principal, watchId: string, input: unknown) {
+    this.assertOwner(principal)
+    const watch = await this.mustWatch(principal, watchId)
+    watch.exit = this.parseExit((input as { exit?: unknown } | null)?.exit)
+    await this.store.watches.put(watch)
+    return this.publicWatch(watch, principal.workspace)
   }
 
   async getWatch(principal: Principal, watchId: string) {
@@ -1208,7 +1285,7 @@ export class CloudService {
     await this.mustWatch(principal, watchId)
     const view = await this.reconcile(principal.workspace)
     const cutoff = this.now() - (await this.limitsOf(view.plan)).historyDays * 86_400_000
-    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff, snapshotId }) => ({ id, at, status, bytes, error, diff, snapshotId }))
+    return newestFirst(await this.store.runs.list(principal.workspace.id, { watchId, from: cutoff }), (run) => run.at).map(({ id, at, status, bytes, error, diff, exit, snapshotId }) => ({ id, at, status, bytes, error, diff, exit, snapshotId }))
   }
 
   async listChanges(principal: Principal, since: number) {
@@ -1368,6 +1445,121 @@ export class CloudService {
     return board
   }
 
+  /** The dashboard's watches list: each watch with its last run and its changes inside the plan's history. */
+  async watchSummaries(principal: Principal) {
+    const watches = await this.listWatches(principal)
+    const changes = await this.store.changes.list(principal.workspace.id, { subject: 'watch', from: await this.historyFrom(principal.workspace) })
+    const summaries = []
+    for (const watch of watches) {
+      const last = await this.store.runs.latest(principal.workspace.id, watch.id)
+      const own = changes.filter((change) => change.subjectId === watch.id)
+      summaries.push({
+        ...watch,
+        lastRun: last ? { at: last.at, status: last.status, error: last.error } : null,
+        changes: own.length,
+        lastChangeAt: own.length ? Math.max(...own.map((change) => change.at)) : null,
+      })
+    }
+    return summaries
+  }
+
+  /** The dashboard's overview: counts the workspace's own records, nothing estimated. */
+  async overview(principal: Principal) {
+    this.assertOwner(principal)
+    const workspace = principal.workspace
+    const now = this.now()
+    const watches = await this.store.watches.list(workspace.id)
+    const apps = await this.store.apps.list(workspace.id)
+    const channels = await this.store.channels.list(workspace.id)
+    // Failing means an active watch whose last check failed. A paused one counts as paused only, as the dashboard lists it.
+    let failing = 0
+    for (const watch of watches) {
+      if (watch.paused || workspace.suspendedAt) continue
+      const last = await this.store.runs.latest(workspace.id, watch.id)
+      if (last && (last.error || (last.status !== null && last.status >= 400))) failing++
+    }
+    const week = await this.store.changes.list(workspace.id, { from: now - 7 * DAY_MS })
+    const sends = await this.store.alertSends.list(workspace.id, { from: now - DAY_MS, limit: 1000 })
+    const paused = watches.filter((watch) => watch.paused || workspace.suspendedAt).length
+    return {
+      watches: { total: watches.length, active: watches.length - paused, paused, failing },
+      apps: { total: apps.length, paused: apps.filter((app) => app.paused).length },
+      changes: { day: week.filter((change) => change.at >= now - DAY_MS).length, week: week.length },
+      alerts: { channels: channels.length, failing: channels.filter((channel) => channel.lastError).length, sentDay: sends.filter((send) => !isTestSend(send)).length },
+      lastChangeAt: week.length ? Math.max(...week.map((change) => change.at)) : null,
+      asOf: now,
+    }
+  }
+
+  /**
+   * Changes across watches and apps, newest first, inside the plan's history. `before` is the `next`
+   * cursor of the page before (`<at>_<id>`), so changes made in the same millisecond are not skipped.
+   */
+  async feed(principal: Principal, input: { subject?: string; id?: string; before?: string; limit?: number }) {
+    this.assertOwner(principal)
+    const workspaceId = principal.workspace.id
+    const subject = input.subject === 'watch' || input.subject === 'app' ? input.subject : undefined
+    const limit = Number.isInteger(input.limit) && input.limit! > 0 ? Math.min(input.limit!, 100) : 50
+    const cursor = /^(\d+)_(.+)$/.exec(input.before ?? '')
+    const all = (await this.store.changes.list(workspaceId, {
+      subject,
+      subjectId: subject && input.id ? input.id : undefined,
+      from: await this.historyFrom(principal.workspace),
+      to: cursor ? Number(cursor[1]) : undefined,
+    }))
+      .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .filter((change) => !cursor || change.at < Number(cursor[1]) || change.id < cursor[2])
+    const page = all.slice(0, limit)
+    const names = new Map<string, { name: string; where: string }>()
+    // `where` is the line under the name: the watch's request without its scheme, or the listing an app change came from.
+    for (const watch of await this.store.watches.list(workspaceId)) names.set(`watch:${watch.id}`, { name: watch.name, where: `${watch.method} ${watch.url.replace(/^https?:\/\//, '')}` })
+    for (const app of await this.store.apps.list(workspaceId)) names.set(`app:${app.id}`, { name: app.packageName, where: 'Play Store listing' })
+    const last = page.at(-1)
+    return {
+      changes: page.map((change) => ({
+        id: change.id,
+        subject: change.subject,
+        subjectId: change.subjectId,
+        name: names.get(`${change.subject}:${change.subjectId}`)?.name ?? null,
+        where: names.get(`${change.subject}:${change.subjectId}`)?.where ?? null,
+        at: change.at,
+        type: change.type,
+        summary: change.summary,
+        // A watch change keeps its JSON diff in `before` and its text diff in `after`; an app change, the two listing values.
+        ...(change.subject === 'watch'
+          ? { json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null, lines: Array.isArray(change.after) ? (change.after as string[]) : null }
+          : { before: change.before, after: change.after }),
+      })),
+      next: last && all.length > limit ? `${last.at}_${last.id}` : null,
+    }
+  }
+
+  /** The alerts screen: each channel with its last send and last test, and the week's sends. Webhook URLs are masked. */
+  async alertsView(principal: Principal) {
+    this.assertOwner(principal)
+    const workspaceId = principal.workspace.id
+    const now = this.now()
+    const channels = await this.store.channels.list(workspaceId)
+    const sends = await this.store.alertSends.list(workspaceId, { from: now - 7 * DAY_MS, limit: 500 })
+    return {
+      channels: channels.map((channel) => {
+        const own = sends.filter((send) => send.channelId === channel.id)
+        return {
+          id: channel.id,
+          kind: channel.kind,
+          target: maskedTarget(channel),
+          createdAt: channel.createdAt,
+          lastError: channel.lastError ?? null,
+          lastErrorAt: channel.lastErrorAt ?? null,
+          lastSentAt: own.find((send) => !isTestSend(send))?.at ?? null,
+          lastTestAt: own.find(isTestSend)?.at ?? null,
+          sentLastHour: own.filter((send) => send.at > now - 3600_000).length,
+        }
+      }),
+      sends: sends.slice(0, 50).map((send) => ({ id: send.id, at: send.at, channelId: send.channelId, test: isTestSend(send), text: send.text })),
+    }
+  }
+
   async testChannel(principal: Principal, channelId: string): Promise<{ sent: true }> {
     const channel = await this.store.channels.get(principal.workspace.id, channelId)
     if (!channel) throw new CloudError(404, 'channel', 'No such alert channel.')
@@ -1377,7 +1569,15 @@ export class CloudService {
     const recent = await this.store.alertSends.countForChannel(principal.workspace.id, channel.id, this.now() - 3600_000)
     if (recent >= max) throw new CloudError(429, 'limit', `This channel already sent ${recent} alerts in the last hour. Try the test again later.`)
     const text = 'Sideglass Cloud test. If you can read this, the channel works.'
-    await this.sendChannel(channel, text)
+    try {
+      await this.sendChannel(channel, text)
+    } catch (error) {
+      // A failed test shows on the alerts screen like any failed send.
+      channel.lastError = (error as Error).message
+      channel.lastErrorAt = this.now()
+      await this.store.channels.put(channel)
+      throw error
+    }
     await this.store.alertSends.add({ id: randomId('al'), workspaceId: principal.workspace.id, channelId: channel.id, watchId: null, subjectId: `test:${channel.id}`, at: this.now(), text })
     return { sent: true }
   }
@@ -1485,7 +1685,7 @@ export class CloudService {
    */
   async cron(schedule: string, now = this.now()): Promise<{ skipped: boolean }> {
     const jobs: Job[] | undefined = {
-      [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms'] as Job[],
+      [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms', 'phones'] as Job[],
       [CRONS.hourly]: ['billing', 'purge', 'runs', 'exports'] as Job[],
       [CRONS.weekly]: ['digest'] as Job[],
     }[schedule]
@@ -1512,6 +1712,7 @@ export class CloudService {
       listings: () => this.fetchDueListings(now),
       watches: () => (this.scheduler ? this.resyncLateAlarms(now) : this.runDue(now)),
       alarms: () => this.resyncLateAlarms(now),
+      phones: () => this.phones.reap(),
       hosts: () => this.store.hosts.pruneHits(now - 60_000 + 1),
       'held alerts': () => this.flushHeld(now),
       runs: () => this.pruneRuns(now),
@@ -1717,6 +1918,92 @@ export class CloudService {
     return watch.pauseDetail ?? watch.pauseReason ?? 'Paused'
   }
 
+  /** The oldest time the workspace's plan keeps history for. */
+  private async historyFrom(workspace: Workspace): Promise<number> {
+    const view = await this.reconcile(workspace)
+    return this.now() - (await this.limitsOf(view.plan)).historyDays * DAY_MS
+  }
+
+  /** The ISO code for a watch's country, or null for none. A country with no relay is refused. */
+  private pickCountry(value: unknown): string | null {
+    if (value === undefined || value === null || value === '') return null
+    const code = geoCountry(value)
+    if (!code) throw new CloudError(400, 'country', 'Pick a country from the list.')
+    if (!this.exits?.countries().includes(code)) throw new CloudError(400, 'country', `There is no exit in ${GEO_COUNTRIES[code]} yet.`)
+    return code
+  }
+
+  /** Every call checks the address and each redirect hop, from the Worker or through the country's relay. */
+  private fetchFor(country: string | null): PublicFetch {
+    if (!country) return this.outboundFetch
+    if (!this.exits) throw new Error(`There is no exit in ${country}.`)
+    return makePublicFetch(this.exits.fetcher(country, (host) => this.resolve(host)), (host) => this.resolve(host))
+  }
+
+  /** Countries a watch can call from, with their names. Empty when no relay is configured. */
+  listExits(): { country: string; name: string }[] {
+    return (this.exits?.countries() ?? []).map((country) => ({ country, name: GEO_COUNTRIES[country] ?? country }))
+  }
+
+  /** Moves a watch to another exit (or back to the Worker with null). Its baseline is dropped: another country's answer is not a change. */
+  async setWatchCountry(principal: Principal, watchId: string, country: unknown) {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    const watch = await this.mustWatch(principal, watchId)
+    watch.country = this.pickCountry(country)
+    watch.lastBodyCipher = null
+    watch.streak = 0
+    watch.streakPaths = null
+    await this.store.watches.put(watch)
+    // The next response is the new baseline; earlier snapshots stay to compare against.
+    watch.baselineSnapshotId = null
+    await this.store.watches.setBaseline(principal.workspace.id, watchId, null)
+    return this.publicWatch(watch, principal.workspace)
+  }
+
+  /**
+   * Calls the watch once from each country (P4-28) and lists what is not the same everywhere,
+   * price-like fields first. Nothing is stored and the watch's baseline is untouched. Each call
+   * takes the host's per-minute slot like a normal run; a country that cannot be reached is
+   * reported on its own and left out of the comparison.
+   */
+  async compareWatch(principal: Principal, watchId: string, countries: unknown) {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    const watch = await this.mustWatch(principal, watchId)
+    const list = Array.isArray(countries) ? [...new Set(countries.map(geoCountry))] : []
+    if (list.length < 2 || list.length > MAX_COMPARE || list.some((code) => !code)) {
+      throw new CloudError(400, 'countries', `Pick from 2 to ${MAX_COMPARE} countries to compare.`)
+    }
+    const codes = list as string[]
+    for (const code of codes) this.pickCountry(code)
+    if (await this.blocked(watch.host)) throw new CloudError(403, 'block', `${watch.host} is on the Sideglass block list, so it cannot be compared.`)
+    const headers: Record<string, string> = {}
+    for (const header of watch.headers) headers[header.name] = header.cipher ? await decryptText(this.masterKey, principal.workspace.wrappedKey, header.cipher) : (header.plain ?? '')
+    const body = watch.bodyCipher ? await decryptText(this.masterKey, principal.workspace.wrappedKey, watch.bodyCipher) : undefined
+    const results: CountryResult[] = []
+    for (const country of codes) {
+      const now = this.now()
+      const result: CountryResult = { country, status: null, error: null, body: null, exitIp: null }
+      try {
+        if (!(await this.store.hosts.take(watch.host, now, now - 60_000 + 1, this.hostRpm))) throw new Error(`${watch.host} is at its per-minute call limit. Try again in a minute.`)
+        const response = await this.fetchFor(country)(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, { host: watch.host }))
+        const text = await response.text()
+        result.status = response.status
+        result.exitIp = response.headers.get(EXIT_IP_HEADER)
+        try {
+          result.body = JSON.parse(text)
+        } catch {
+          result.body = text.slice(0, MAX_BODY)
+        }
+      } catch (error) {
+        result.error = (error as Error).message
+      }
+      results.push(result)
+    }
+    return { watchId: watch.id, results, differences: compareCountries(results, new Set(watch.ignoreKeys)) }
+  }
+
   private publicWatch(watch: Watch, workspace: Workspace) {
     return {
       id: watch.id,
@@ -1725,7 +2012,10 @@ export class CloudService {
       url: watch.url,
       host: watch.host,
       everySeconds: watch.everySeconds,
+      exit: watch.exit,
+      callsFrom: callsFrom(watch.exit),
       ignoreKeys: watch.ignoreKeys,
+      country: watch.country,
       headers: watch.headers.map((header) => ({ name: header.name, value: header.preview })),
       paused: watch.paused || Boolean(workspace.suspendedAt),
       pauseReason: workspace.suspendedAt ? 'suspended' : watch.pauseReason,
@@ -1771,15 +2061,17 @@ export class CloudService {
     }
     const body = watch.bodyCipher ? await decryptText(this.masterKey, workspace.wrappedKey, watch.bodyCipher) : undefined
     let response: Response
+    let exit: WatchRun['exit'] = watch.country ? { country: watch.country, ip: null } : null
     // The host that sent the final response; hopGuard moves it along each redirect.
     const answered = { host: watch.host }
     try {
-      response = await this.outboundFetch(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
+      response = await this.fetchFor(watch.country)(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
     } catch (error) {
-      await this.finishRun(watch, now, null, 0, (error as Error).message, null)
+      await this.finishRun(watch, now, null, 0, (error as Error).message, null, exit)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
+    if (exit) exit = { country: exit.country, ip: response.headers.get(EXIT_IP_HEADER) }
     const text = await response.text()
     const bytes = text.length
     if (response.status === 429 || response.status >= 500) {
@@ -1788,7 +2080,7 @@ export class CloudService {
       const current = await this.store.hosts.backoff(answered.host)
       await this.store.hosts.putBackoff({ host: answered.host, until: current ? Math.max(current.until, until) : until })
       watch.nextRunAt = until
-      await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null)
+      await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null, exit)
       return
     }
     if (response.status === 401 || response.status === 403) {
@@ -1798,7 +2090,7 @@ export class CloudService {
         watch.pauseReason = 'auth'
         watch.pauseDetail = `${watch.host} answered ${response.status} three times in a row. Update the captured login, then resume the watch.`
       }
-      await this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null)
+      await this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null, exit)
       if (!watch.paused) watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1810,10 +2102,10 @@ export class CloudService {
       latest = await this.saveSnapshot(workspace, watch, await decryptText(this.masterKey, workspace.wrappedKey, watch.lastBodyCipher), null, now)
       watch.lastBodyCipher = null
     }
-    // The first response is the baseline. A diff starts on the next run.
-    if (!latest) {
+    // The first response is the baseline. A diff starts on the next run. No baseline (the exit moved): start again.
+    if (!latest || !watch.baselineSnapshotId) {
       const first = await this.saveSnapshot(workspace, watch, kept, response.status, now)
-      await this.finishRun(watch, now, response.status, bytes, null, null, first.id)
+      await this.finishRun(watch, now, response.status, bytes, null, null, exit, first.id)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -1822,7 +2114,7 @@ export class CloudService {
     await this.noteDiff(workspace, watch, diff, now)
     // A new snapshot only when the response differs from the last one, ignore keys aside.
     const current = diff ? await this.saveSnapshot(workspace, watch, kept, response.status, now) : latest
-    await this.finishRun(watch, now, response.status, bytes, null, diff, current.id)
+    await this.finishRun(watch, now, response.status, bytes, null, diff, exit, current.id)
     watch.nextRunAt = now + watch.everySeconds * 1000
   }
 
@@ -1855,8 +2147,8 @@ export class CloudService {
     await this.deliver(workspace, 'watch', watch.id, 'response', change.summary, watch.id)
   }
 
-  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff, snapshotId: string | null = null): Promise<void> {
-    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff, snapshotId })
+  private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff, exit: WatchRun['exit'] = null, snapshotId: string | null = null): Promise<void> {
+    await this.store.runs.add({ id: randomId('run'), watchId: watch.id, workspaceId: watch.workspaceId, at, status, bytes, error, diff, exit, snapshotId })
   }
 
   /** Stores a body encrypted (R2 when bound, else in the row) and records it. The first one becomes the baseline. */
@@ -1908,7 +2200,7 @@ export class CloudService {
       if (!found) throw new CloudError(404, 'snapshot', 'No such snapshot on this watch. It may have aged out of the plan history.')
       return found
     }
-    const from = await pick(fromId, watch.baselineSnapshotId)
+    const from = await pick(fromId, watch.baselineSnapshotId ?? latest?.id ?? null)
     const to = await pick(toId, latest?.id ?? null)
     const [before, after] = [await this.snapshotBody(workspace, from), await this.snapshotBody(workspace, to)]
     const diff = diffBody(before, after, watch.ignoreKeys)
@@ -2182,6 +2474,23 @@ function latest<T>(rows: T[], time: (row: T) => number): T | undefined {
     }
   }
   return best
+}
+
+const DAY_MS = 86_400_000
+
+function isTestSend(send: AlertSend): boolean {
+  return send.subjectId === `test:${send.channelId}`
+}
+
+/** A webhook URL is a credential. Show its host and the start of the path only. */
+export function maskedTarget(channel: Pick<AlertChannel, 'kind' | 'target'>): string {
+  if (channel.kind === 'email') return channel.target
+  try {
+    const url = new URL(channel.target)
+    return `${url.host}${url.pathname.slice(0, 12)}…`
+  } catch {
+    return '…'
+  }
 }
 
 function newestFirst<T>(rows: T[], time: (row: T) => number): T[] {

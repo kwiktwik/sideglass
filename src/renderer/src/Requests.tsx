@@ -40,7 +40,7 @@ const GOOGLE_HOST = /(^|\.)(google(apis)?\.com|gstatic\.com|gvt1\.com|googleuser
 const isGoogle = (host: string) => GOOGLE_HOST.test(host.replace(/:\d+$/, ''))
 
 /** Must match `.rows .row` height in the stylesheet. Only the rows on screen are drawn. */
-const ROW_HEIGHT = 22
+const ROW_HEIGHT = 28
 const OVERSCAN = 12
 
 const shortApp = (pkg?: string) => (pkg ? (pkg.split('.').pop() ?? pkg) : '')
@@ -444,7 +444,7 @@ export function Requests({
         <div className="compare">
           <span>Added {compared.added.length}</span>
           <span>Removed {compared.removed.length}</span>
-          <span>Changed {compared.changed.length}</span>
+          <span className="changed">Changed {compared.changed.length}</span>
           {compared.screens && (
             <span>
               Screens +{compared.screens.added.length} −{compared.screens.removed.length}
@@ -519,7 +519,10 @@ export function Requests({
       {detail && (
         <div className="detail">
           <div className="detail-title">
-            <b>{detail.method}</b> {detail.url}
+            <b>{detail.method}</b>
+            <span className="detail-url" title={detail.url}>
+              {detail.url}
+            </span>
             <button className="close" onClick={() => setSelected(null)}>
               ×
             </button>

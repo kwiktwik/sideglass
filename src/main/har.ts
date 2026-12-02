@@ -48,7 +48,7 @@ export function toHar(exchanges: Exchange[], inputs: PhoneInput[] = []): object 
           },
           cache: {},
           timings: { send: 0, wait: e.durationMs ?? 0, receive: 0 },
-          _sideglass: { app: e.app, inputId: e.inputId },
+          _sideglass: { app: e.app, inputId: e.inputId, exit: e.exit },
         }
       }),
     },
@@ -76,7 +76,7 @@ interface HarEntry {
     headers?: HarHeader[]
     content?: { size?: number; mimeType?: string; text?: string }
   }
-  _sideglass?: { app?: string; inputId?: string }
+  _sideglass?: { app?: string; inputId?: string; exit?: { country: string; ip: string | null } }
 }
 
 /** Entries from a HAR 1.2 file, so an exported capture can be opened again. */
@@ -115,6 +115,7 @@ export function fromHar(text: string): Exchange[] {
       contentType: entry.response?.content?.mimeType,
       app: entry._sideglass?.app,
       inputId: entry._sideglass?.inputId,
+      exit: entry._sideglass?.exit,
     }
   })
 }

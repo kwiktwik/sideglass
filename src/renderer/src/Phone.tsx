@@ -3,6 +3,7 @@ import type { Device, LaunchResult, PhoneMode, RecordingState, Refusal, RefusalK
 import { AddApp } from './AddApp'
 import { CloneApp } from './CloneApp'
 import { DeviceScreen, NavKeys, TypeBar } from './DeviceScreen'
+import { Icon } from './icons'
 
 const REASONS: Record<RefusalKind, string> = {
   integrity: 'an integrity check (Play Integrity or Play Protect)',
@@ -166,7 +167,7 @@ export function Phone({
           <input type="checkbox" checked={unpin} onChange={(e) => setUnpin(e.target.checked)} />
           Unpin
         </label>
-        <button onClick={() => void window.api.apps().then(setApps)}>↻</button>
+        <button className="icon-button" title="Refresh the app list" aria-label="Refresh the app list" onClick={() => void window.api.apps().then(setApps)}><Icon name="refresh" /></button>
         {activeDevice === 'play' && (
           <button
             onClick={() => {
@@ -188,7 +189,7 @@ export function Phone({
       </div>
       {refusal && (
         <div className="banner needs-user">
-          <strong>{refusal.pkg} refused to run</strong> — {REASONS[refusal.kind]}. What it did before the check is still
+          <strong>{refusal.pkg} refused to run:</strong> {REASONS[refusal.kind]}. What it did before the check is still
           captured
           {refusal.kind === 'integrity' ? '; a verdict its own server verifies cannot be unlocked from here' : ''}.{' '}
           <span className="muted">{refusal.sample}</span>
@@ -262,7 +263,7 @@ export function Phone({
       )}
       <div className="status">
         {status && hooksMsg && !status.includes(hooksMsg)
-          ? `${status} — ${hooksMsg}`
+          ? `${status} (${hooksMsg})`
           : status || hooksMsg || 'Drop an APK here to install it.'}
       </div>
     </section>
@@ -319,7 +320,8 @@ function RecordButton({ onStatus }: { onStatus: (message: string) => void }) {
       }
       onClick={() => void toggle()}
     >
-      {state?.recording ? `■ ${ended ? 'Save recording' : `Stop ${clock(elapsed)}`}` : '● Record'}
+      <Icon name={state?.recording ? 'stop' : 'record'} />
+      {state?.recording ? (ended ? 'Save recording' : `Stop ${clock(elapsed)}`) : 'Record'}
     </button>
   )
 }

@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "af9213e9-c56f-4646-bbe5-3101151a149f",
+  "id": "0905b12e-add7-49cc-9631-27708132f484",
   "prevId": "db49a5fc-01ea-4bbf-99f3-24038d8329a5",
   "tables": {
     "admin_actions": {
@@ -1509,13 +1509,6 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
-        },
-        "snapshot_id": {
-          "name": "snapshot_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
         }
       },
       "indexes": {
@@ -1532,89 +1525,6 @@
           "name": "watch_runs_at",
           "columns": [
             "workspace_id",
-            "at"
-          ],
-          "isUnique": false
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "checkConstraints": {}
-    },
-    "watch_snapshots": {
-      "name": "watch_snapshots",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "watch_id": {
-          "name": "watch_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "at": {
-          "name": "at",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "sha256": {
-          "name": "sha256",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "bytes": {
-          "name": "bytes",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "status": {
-          "name": "status",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "r2_key": {
-          "name": "r2_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "body_cipher": {
-          "name": "body_cipher",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        }
-      },
-      "indexes": {
-        "watch_snapshots_watch": {
-          "name": "watch_snapshots_watch",
-          "columns": [
-            "workspace_id",
-            "watch_id",
             "at"
           ],
           "isUnique": false
@@ -1775,12 +1685,13 @@
           "notNull": false,
           "autoincrement": false
         },
-        "baseline_snapshot_id": {
-          "name": "baseline_snapshot_id",
+        "exit": {
+          "name": "exit",
           "type": "text",
           "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
+          "notNull": true,
+          "autoincrement": false,
+          "default": "'cloud'"
         }
       },
       "indexes": {

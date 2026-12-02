@@ -14,12 +14,51 @@ pnpm package, so Hono, Drizzle and wrangler stay out of the desktop app.
 | `src/scheduler.ts` | Watch alarms: the store wrapper that sets or clears an alarm on every watch write, and the Durable Object logic |
 | `src/tick.ts` | The cron schedules and which jobs each runs |
 | `src/net.ts` | The public-address check: DNS-over-HTTPS, refused ranges, redirects checked hop by hop |
-| `src/app.ts` | Routes, cookies, Zod body checks |
+| `src/app.ts` | Routes, cookies, Zod body checks, and the dashboard shell route |
+| `src/pages.ts` | The server-rendered pages: sign-in, magic link, welcome, policies, device approval, share links, admin |
+| `dashboard/` | The dashboard: React + Vite, built to static assets this Worker serves at `/dashboard/*` (below) |
 | `src/service.ts` | Everything the routes do |
 | `src/store.ts` | The `Store` interface and its D1 implementation. Tenant queries always filter on the workspace id |
 | `src/schema.ts` | D1 tables (Drizzle) |
 | `migrations/` | SQL migrations, generated from `schema.ts` |
 | `test/d1-sqlite.ts` | A D1 stand-in on `node:sqlite`, so tests run the real store and migrations |
+
+## Dashboard
+
+`https://sideglass.kwiktwik.com/dashboard/*` is a React app in `worker/dashboard`, built by Vite to
+`worker/dashboard/dist` and served by this Worker's static assets (`assets` in `wrangler.jsonc`, binding `ASSETS`).
+`/dashboard/assets/*` and `/dashboard/static/*` (fonts, tokens) are files; every other `/dashboard` path runs the
+Worker first, which checks the session (no session: `/login?next=…`; no account yet: `/welcome`) and answers with
+`index.html`. The app reads `/v1` with the session cookie.
+
+| Screen | Path | Reads |
+|---|---|---|
+| Overview | `/dashboard` | `GET /v1/workspaces/current/overview`, `feed?limit=20`, `board` |
+| Changes | `/dashboard/changes?subject=watch\|app&id=&open=` | `GET /v1/workspaces/current/feed` (cursor `before=<at>_<id>`), `apps/:id` |
+| Watches | `/dashboard/watches?show=all\|changed\|attention\|paused&q=` | `GET /v1/workspaces/current/board` |
+| Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id`, `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline` |
+| Tracked apps | `/dashboard/changes?subject=app` | the feed, app updates only |
+| Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (webhook URLs masked) |
+| Account | `/dashboard/account?billing=` | `/v1/me`, `tokens`; billing buttons post to `/dashboard/billing*` |
+
+The old `/dashboard/apps/:id` redirects to `/dashboard/changes?subject=app&id=:id`. Sign-in, the magic link,
+welcome, policies, device approval, share links and admin stay server-rendered: they work without the bundle and
+keep their CSRF and fragment handling in one place. They take the dashboard's tokens and Geist fonts from
+`/dashboard/static`. Compare picks any two stored responses (baseline against latest by default), shows both
+masked bodies and the field diff, and can set either as the baseline (KWIK-1132). Moving a watch to another
+country drops its baseline, so the next answer starts a new one. "Calls from" is Sideglass Cloud only until KWIK-1130.
+
+```bash
+pnpm --dir worker/dashboard dev:mock    # fixture API, no account: http://localhost:5173/dashboard/
+                                        # add ?mock=empty, ?mock=error or ?mock=loading to see the other states
+pnpm --dir worker/dashboard dev         # proxies /v1 and sign-in to wrangler dev on :8787
+pnpm --dir worker/dashboard build       # dist/dashboard; `pnpm --dir worker dev` and `deploy:dry` build it first
+pnpm --dir worker/dashboard test        # routes and formatting
+```
+
+The screens are ported from the design export attached to KWIK-1135 (Hallmark, Coral theme, app scope; Geist and Geist Mono, self-hosted). Each stylesheet starts
+with the Hallmark stamp. `node <hallmark>/skills/hallmark/scripts/sloplint.mjs worker/dashboard/dist/dashboard --scope app --render`
+checks the build.
 
 ## Run it locally
 
@@ -27,7 +66,7 @@ pnpm package, so Hono, Drizzle and wrangler stay out of the desktop app.
 pnpm install
 cp worker/.dev.vars.example worker/.dev.vars     # a master key for local use
 pnpm --dir worker db:migrate:local              # wrangler d1 migrations apply sideglass-worker-db --local
-pnpm worker                                     # wrangler dev on http://localhost:8787
+pnpm worker                                     # builds the dashboard, then wrangler dev on http://localhost:8787
 ```
 
 `wrangler dev` keeps a local D1 under `worker/.wrangler`. Point the desktop at it with
@@ -95,7 +134,7 @@ pnpm --dir worker deploy:dry      # bundles to worker/dist, uploads nothing
 pnpm --dir worker exec wrangler deploy
 ```
 
-It stays on `workers.dev` (https://sideglass-worker.kwiktwik-ai.workers.dev) until a domain is picked.
+It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins. The desktop app moves an account saved on the workers.dev address to the custom domain when it loads it.
 
 ## Secrets and variables
 
@@ -108,6 +147,8 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 | `SIDEGLASS_CLOUD_ORIGIN` | Public origin in emails and links. When it is `https://`, the session cookie is `Secure` (so is a request with `x-forwarded-proto: https`) |
 | `RESEND_API_KEY`, `SIDEGLASS_CLOUD_MAIL_FROM` | Sends sign-in links, alert emails, the digest, and deletion notices through Resend. Without both, email sign-in and email alerts are refused (503) instead of dropped |
 | `SIDEGLASS_CLOUD_ADMIN_TOKEN` | The admin console and `/v1/admin/*` (see below) |
+| `SIDEGLASS_GEO_EXITS`, `SIDEGLASS_GEO_SECRET` | Managed geo exits (P4-27, P4-28). JSON `{ "DE": "https://relay-de.example" }` of relay hosts, and the bearer secret they check. A watch with a `country` (`PUT /v1/workspaces/current/watches/:id/country`, or `country` when created) sends each call as `POST <relay>/fetch` `{ url, method, headers, body }`; the body also carries `addresses`, the public addresses the Worker resolved, and the relay must connect only to those (never resolve the name itself) and refuse any that is not public. The relay must not follow redirects and answers 200 with a JSON envelope `{ status, headers, body, exitIp }`; any other relay answer is a relay failure, never the target's. The Worker checks every address and hop first, and each run records `{ country, ip }` with the IP from the envelope. `POST …/watches/:id/compare` `{ "countries": ["IN","US"] }` calls once per country (2 to 6) and returns the answers with the differing paths, price-like ones first; nothing is stored. Unset, no country is offered. The relay hosts are not part of this repo and need to be set up (and paid for) separately |
+| `SIDEGLASS_PHONE_SIGNING_KEY`, `SIDEGLASS_PHONE_HOSTS` | Cloud phones (P4-01 to P4-07). The secret is an Ed25519 JWK with `d` and `x` (make one with `newPhoneKey()` in `src/shared-phone-token.ts`); labs get only the public half from `/.well-known/sideglass-phone-keys.json`. The hosts are JSON `[{ "id": "https://lab1.example", "slots": [1,2,3,4] }]`. `POST /v1/workspaces/current/phones` checks the plan (`phones` at once, `phoneMinutes` a month, UTC), picks a free slot and returns 15-minute `ui` and `mcp` tokens; `POST …/phones/:id/refresh` renews them; `DELETE …/phones/:id` closes. The lab beats `POST /cloud/heartbeat` every 60 s with the token; minutes are whole, rounded up, at least 1 per session, and a session with no beat for 150 s ends at its last beat. A slot is given to someone else only after the lab reports the phone rebuilt, or the session's newest token has expired (the lab stops the phone by then). Unset, no phone is offered |
 | `SIDEGLASS_CLOUD_CRON_SECRET` | `POST /v1/cron/tick` runs every scheduled job at once by hand. Watches stay on their alarms (late ones are set again) |
 | `BILLING_WEBHOOK_SECRET` | HMAC billing notices (`x-sideglass-signature`) |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM` | Stripe Checkout and the customer portal over `fetch`; the webhook signature is checked with Web Crypto HMAC. Plan change, cancel, invoices, and the payment method are the provider's hosted pages. Test keys only until Rajat says otherwise |

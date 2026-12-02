@@ -1,7 +1,7 @@
 # The Electron app is the root package. worker/ is the Cloudflare Worker, its own package so
-# Hono, Drizzle and wrangler stay out of the app. pnpm 11 also reads lifecycle-script approvals
-# from here.
-packages: [ '.', 'worker' ]
+# Hono, Drizzle and wrangler stay out of the app. worker/dashboard is the React dashboard the
+# Worker serves as static assets. pnpm 11 also reads lifecycle-script approvals from here.
+packages: [ '.', 'worker', 'worker/dashboard' ]
 
 allowBuilds:
   electron: true

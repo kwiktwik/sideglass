@@ -10,6 +10,8 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Managed geo exits (P4-27, P4-28): pick a country for the phone (Settings, or `set_network_exit` with kind `country`) or for a cloud watch; every capture and watch run records the exit used, and a watch can be compared across countries with differences (prices first) highlighted.
+
 - App profile (T-6, **Profile** tab, MCP `app_profile`): one page per app with permissions, exported components and why, deep links as a route map, SDKs and libraries, native libraries, and the signing certificate (v1/v2/v3/v3.1 schemes, SHA-256/SHA-1/MD5, key-rotation lineage) read from the APK Signing Block. Exports JSON and Markdown.
 - Analytics and remote-config decoders (T-5): an **Analytics** tab lists the events Firebase / GA4 (protobuf `app-measurement` batches), AppsFlyer, Adjust and Amplitude sent, with properties and user properties, and a **Config** tab lists Firebase Remote Config and Amplitude Experiment values (latest per key) plus the experiment, rollout and flag variants assigned. Both read the live session or a saved one. One decoder per SDK in a small registry. New MCP tools `analytics_events` and `remote_config`.
 - Native code in the Code tab (T-7): decompile lists an app's `.so` libraries, Unity IL2CPP metadata, .NET assemblies, Dart AOT snapshot and Hermes bundle under `native/`. With [REA](https://github.com/morluto/rea) installed (optional, not bundled), a library shows its functions and each one as pseudocode (Ghidra, Hopper, IDA or Kuna), IL2CPP shows type and method names, .NET shows method signatures and Dart shows its `package:` URIs. Results are labelled static and link to the Timeline. New MCP tool `read_native_code`.
@@ -54,7 +56,8 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Changed
 
-- Plain cloud wording in the desktop app: Settings, Watch… and Watchers say that watches run in Sideglass Cloud around the clock (this computer can be off) and point to one **Open dashboard** button. Network exit is now **Phone network (advanced)**, with **Direct (default)**, and says it does not affect cloud watches. **Manage plan** shows only once billing is on. The default cloud address is the live `sideglass-worker.kwiktwik-ai.workers.dev` until the custom domain exists.
+- New look for the desktop app, shared with the Sideglass Cloud dashboard (Hallmark Coral, locked in `design.md`): warm paper, Geist and Geist Mono bundled for offline use, an ink primary button, card secondaries, groove switches and outlined status words. Light and dark both ship and follow the OS; Settings → Appearance overrides it. The top bar puts the actions above the tabs, so no tab is cut off. Settings opens on Sideglass Cloud, with Phone network and Phone under Advanced. Icons are drawn, not emoji, so they show on every system.
+- Plain cloud wording in the desktop app: Settings, Watch… and Watchers say that watches run in Sideglass Cloud around the clock (this computer can be off) and point to one **Open dashboard** button. Network exit is now **Phone network (advanced)**, with **Direct (default)**, and says it does not affect cloud watches. **Manage plan** shows only once billing is on. The default cloud address is `https://sideglass.kwiktwik.com`.
 - `TODO.md` brought up to date with what has shipped.
 - Add app → APK file has its own drop area and a **Choose APK files** button, and shows the result
   in the dialog. `docs/manual-tests.md` lists the hand-tested paths and their results.
@@ -69,6 +72,9 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Fixed
 
+- A desktop account signed in on the old workers.dev address now talks to `https://sideglass.kwiktwik.com`, so Watchers, the account panel and every cloud call use the custom domain.
+- The account token is read and written with Electron's async `safeStorage` calls; the sync ones are deprecated in Electron 45 and printed warnings on start.
+- "Could not attach to zygote" now says why for each zygote (Frida's error), so a failed hooks start can be diagnosed from the message.
 - Choosing which watches stay active no longer pauses a watch you could not tick (failing auth, the block list, or paused by hand). Once resumed, it runs again if a slot is free. A suspended workspace can no longer save an empty pick, and a watch or tracked app added after a pick stays active. The picker has a Cancel button and closes if it fails to load.
 - Add app → Play Store link showed a blank phone, so you could not sign in to Google Play from
   that dialog.

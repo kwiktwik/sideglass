@@ -83,9 +83,9 @@ export class Slot implements Host {
   private readonly screenMode = new Map<string, unknown>()
   readonly tokenCipher = {
     // No OS keychain on a server: the Sideglass Cloud account token is a file only this user can read.
-    available: () => false,
-    encrypt: (text: string) => text,
-    decrypt: (stored: string) => stored,
+    available: async () => false,
+    encrypt: async (text: string) => text,
+    decrypt: async (stored: string) => ({ text: stored, reEncrypt: false }),
   }
 
   constructor(
@@ -124,6 +124,24 @@ export class Slot implements Host {
     } else if (cache.gop.length > 0 && cache.gop.length < 900) {
       cache.gop.push(args)
     }
+  }
+
+  /**
+   * Forget everything the last customer left (cloud phones): the whole data folder (the Sideglass Cloud
+   * account token, capture history, settings with their upstream proxy, screen maps, uploads, downloads)
+   * and the state kept in memory (video, setup steps, the network exit). The phone must be stopped first.
+   */
+  wipe(): void {
+    rmSync(this.dataDir, { recursive: true, force: true })
+    mkdirSync(this.uploadsDir, { recursive: true })
+    mkdirSync(this.downloadsDir, { recursive: true })
+    this.video.clear()
+    this.screenMode.clear()
+    const c = this.controller
+    c.progress = null
+    c.progressSteps.clear()
+    c.setupLog.length = 0
+    void c.upstream.apply(undefined)
   }
 
   /** Run a call from one browser. */

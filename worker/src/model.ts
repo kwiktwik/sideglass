@@ -149,12 +149,16 @@ export interface Watch {
   bodyCipher: string | null
   everySeconds: number
   ignoreKeys: string[]
+  /** Managed exit country (ISO code) the watch calls from, or null for the Worker's own network. */
+  country: string | null
   createdAt: number
   paused: boolean
   pauseReason: 'plan' | 'auth' | 'host' | 'user' | null
   pauseDetail: string | null
   authFails: number
   nextRunAt: number
+  /** Where the watch calls from: `cloud` (Cloudflare) or `relay:<id>` (a relay that forwards through the phone's exit). */
+  exit: string
   /** Diff paths that repeated. Three in a row means we suggest them as ignore keys. */
   streakPaths: string[] | null
   streak: number
@@ -196,6 +200,8 @@ export interface WatchRun {
   bytes: number
   error: string | null
   diff: RunDiff
+  /** The exit the run left from: country, and the IP the relay saw. Null when it went out directly. */
+  exit: { country: string; ip: string | null } | null
   /** The snapshot this run's response matched or created. Null for a run that got no usable response. */
   snapshotId: string | null
 }
@@ -325,3 +331,22 @@ export interface AdminAction {
 }
 
 export type AdminActionKind = 'workspace.lookup' | 'workspace.suspend' | 'workspace.unsuspend' | 'plans.set' | 'fingerprints.set' | 'block.add' | 'block-requests.list'
+
+/** One rented cloud phone (P4-01, P4-03). Its id is the `jti` of the tokens minted for it. */
+export interface PhoneSession {
+  id: string
+  workspaceId: string
+  /** Lab host id: its public origin. */
+  host: string
+  /** Slot on that host: the `n` in /d/<n>/. */
+  slot: number
+  openedAt: number
+  /** The last signed heartbeat from the lab. Minutes are metered up to this. */
+  lastBeatAt: number
+  endedAt: number | null
+  endReason: string | null
+  /** The newest token's expiry. The lab stops the phone by then at the latest, so the slot is safe to give away after it. */
+  leaseUntil: number
+  /** When the lab reported the phone rebuilt (or the lease ran out and a cron noticed). Until then the slot is taken. */
+  releasedAt: number | null
+}

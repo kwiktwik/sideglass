@@ -17,6 +17,7 @@ import { presentFrames } from './ws-frames'
 import { CONFIG_DECODERS, EVENT_DECODERS } from './sdk-events'
 import type { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
+import { geoCountry } from '../shared-geo'
 import { virtualPhoneUnsupported } from './emulator'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
@@ -112,9 +113,10 @@ function requestLine(r: ExchangeSummary): string {
 }
 
 /** The network exit an agent asks for, in the form Settings keeps. A string is what is wrong with it. */
-export function upstreamFromTool(kind: 'off' | 'ssh' | 'socks' | 'http', target?: string): Upstream | string {
+export function upstreamFromTool(kind: 'off' | 'ssh' | 'socks' | 'http' | 'country', target?: string): Upstream | string {
   if (kind === 'off') return { kind: 'direct' }
   const given = target?.trim()
+  if (kind === 'country') return geoCountry(given) ? { kind: 'geo', country: geoCountry(given)! } : 'Give target as a two-letter country code, such as DE or JP.'
   if (!given) return kind === 'ssh' ? 'Give target as user@host[:port] or an ~/.ssh/config alias.' : 'Give target as host:port.'
   if (kind === 'ssh') return { kind: 'ssh', target: given }
   const scheme = kind === 'socks' ? 'socks5h' : 'http'
@@ -900,8 +902,8 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
         'ssh needs key-based login from the Sideglass computer. It fails closed: while the exit is down, requests fail instead of leaving ' +
         'from this computer. Applies at once, no phone restart. Waits up to 20 s for the exit to come up, then reports its IP and country.',
       inputSchema: {
-        kind: z.enum(['off', 'ssh', 'socks', 'http']),
-        target: z.string().optional().describe('ssh: user@host[:port] or an ~/.ssh/config alias. socks/http: host:port (or a full proxy URL)'),
+        kind: z.enum(['off', 'ssh', 'socks', 'http', 'country']),
+        target: z.string().optional().describe('ssh: user@host[:port] or an ~/.ssh/config alias. socks/http: host:port (or a full proxy URL). country: a two-letter code with a managed exit, such as DE'),
       },
     },
     ({ kind, target }) =>

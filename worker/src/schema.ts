@@ -8,6 +8,7 @@ import type {
   RunDiff,
   SecretView,
   StoredHeader,
+  WatchRun,
   User,
   Watch,
 } from './model'
@@ -169,12 +170,14 @@ export const watches = sqliteTable('watches', {
   bodyCipher: text('body_cipher'),
   everySeconds: integer('every_seconds').notNull(),
   ignoreKeys: json<string[]>('ignore_keys').notNull(),
+  country: text('country'),
   createdAt: integer('created_at').notNull(),
   paused: bool('paused').notNull(),
   pauseReason: text('pause_reason').$type<Watch['pauseReason']>(),
   pauseDetail: text('pause_detail'),
   authFails: integer('auth_fails').notNull(),
   nextRunAt: integer('next_run_at').notNull(),
+  exit: text('exit').notNull().default('cloud'),
   streakPaths: json<string[]>('streak_paths'),
   streak: integer('streak').notNull(),
   suggestIgnoreKeys: json<string[]>('suggest_ignore_keys'),
@@ -192,6 +195,7 @@ export const watchRuns = sqliteTable('watch_runs', {
   bytes: integer('bytes').notNull(),
   error: text('error'),
   diff: json<RunDiff>('diff'),
+  exit: json<WatchRun['exit']>('exit'),
   snapshotId: text('snapshot_id'),
 }, (t) => [index('watch_runs_watch').on(t.workspaceId, t.watchId, t.at), index('watch_runs_at').on(t.workspaceId, t.at)])
 
@@ -312,3 +316,17 @@ export const adminActions = sqliteTable('admin_actions', {
   workspaceId: text('workspace_id'),
   detail: text('detail').notNull(),
 }, (t) => [index('admin_actions_workspace').on(t.workspaceId, t.at), index('admin_actions_at').on(t.at)])
+
+/** Cloud phone sessions: what a workspace rented, and the heartbeats that meter its minutes (P4-03, P4-04). */
+export const phoneSessions = sqliteTable('phone_sessions', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  host: text('host').notNull(),
+  slot: integer('slot').notNull(),
+  openedAt: integer('opened_at').notNull(),
+  lastBeatAt: integer('last_beat_at').notNull(),
+  endedAt: integer('ended_at'),
+  endReason: text('end_reason'),
+  leaseUntil: integer('lease_until').notNull(),
+  releasedAt: integer('released_at'),
+}, (t) => [index('phone_sessions_workspace').on(t.workspaceId, t.openedAt), index('phone_sessions_open').on(t.endedAt)])

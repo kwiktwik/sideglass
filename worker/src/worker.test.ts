@@ -23,8 +23,14 @@ import { WatchAlarmCore, durableScheduler, type AlarmStorage } from './scheduler
 import type { ExportBucket } from './service'
 import { DEFAULT_FINGERPRINTS } from './sdk'
 import { DEFAULT_PLANS, validPlans } from './plans'
+import { BEAT_LIVE_MS, parsePhoneHosts } from './phones'
+import { newPhoneKey, verifyPhoneToken } from '../../src/shared-phone-token'
 
 const legal = { ...LEGAL }
+
+/** The dashboard's index.html, as the ASSETS binding serves it from worker/dashboard/dist. */
+const SHELL = '<!doctype html><title>Sideglass Cloud</title><div id="root"></div>'
+const assets = { fetch: async (request: Request) => (new URL(request.url).pathname === '/dashboard/' ? new Response(SHELL, { headers: { 'content-type': 'text/html' } }) : new Response('Not found', { status: 404 })) }
 const SECRET = 'billing-test-secret'
 
 class Inbox {
@@ -66,7 +72,7 @@ async function patchWatch(cloud: CloudService, workspaceId: string, id: string, 
   await cloud.store.watches.put({ ...(await watchRow(cloud, workspaceId, id)), ...patch })
 }
 
-function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) => Promise<string[]> = async () => ['93.184.216.34']) {
+function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) => Promise<string[]> = async () => ['93.184.216.34'], extra: Partial<CloudDeps> = {}) {
   const mailer = new Inbox()
   const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
   const billing = new HmacBilling(SECRET, 'https://billing.test')
@@ -84,6 +90,7 @@ function setup(fetchImpl?: typeof fetch, hostRpm = 100, resolve: (host: string) 
     hostRpm,
     enforcePlans: true,
     auth,
+    ...extra,
   })
   return { cloud, mailer, clock, billing, auth }
 }
@@ -522,11 +529,11 @@ test('the HTML sign-up refuses without acceptance, and the dashboard asks for a 
   const cookie = opened.cookie
   const signedUp = (await cloud.store.users.byEmail('html@example.com'))!
   assert.equal(signedUp.legal.terms, LEGAL.terms)
-  assert.doesNotMatch(await (await call('/dashboard', { headers: { cookie } })).text(), /action="\/dashboard\/legal"/)
+  // The dashboard asks for the policies /v1/me lists as out of date.
+  const me = async () => (await (await call('/v1/me', { headers: { cookie } })).json()) as { legalOutdated: string[] }
+  assert.deepEqual((await me()).legalOutdated, [])
   await cloud.store.users.put({ ...signedUp, legal: { ...signedUp.legal, privacy: '2025-01-01' } })
-  const asked = await (await call('/dashboard', { headers: { cookie } })).text()
-  assert.match(asked, /action="\/dashboard\/legal"/)
-  assert.match(asked, /privacy policy/)
+  assert.deepEqual((await me()).legalOutdated, ['privacy'])
   const accepted = await call('/dashboard/legal', { ...form({ accept: 'yes', ...legal }), headers: { ...form({}).headers, cookie } })
   assert.equal(accepted.status, 303)
   assert.equal((await cloud.store.users.byEmail('html@example.com'))!.legal.privacy, LEGAL.privacy)
@@ -557,11 +564,12 @@ test('HTML sign-in lands on a dashboard that shows the email', async () => {
   const welcomed = await call('/welcome', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test', cookie }, body: new URLSearchParams({ accept: 'yes', ...legal, next: '/dashboard' }).toString() })
   assert.equal(welcomed.status, 303)
   assert.equal(welcomed.headers.get('location'), '/dashboard')
-  const dashboard = await call('/dashboard', { headers: { cookie } })
-  const html = await dashboard.text()
+  const dashboard = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud, assets)
   assert.equal(dashboard.status, 200)
-  assert.match(html, /page@example.com/)
-  assert.match(html, /Upgrade to Pro/)
+  assert.equal(await dashboard.text(), SHELL)
+  const me = (await (await call('/v1/me', { headers: { cookie } })).json()) as { email: string; entitlements: { plan: string } }
+  assert.equal(me.email, 'page@example.com')
+  assert.equal(me.entitlements.plan, 'free')
   const terms = await call('/legal/terms')
   assert.match(await terms.text(), new RegExp(LEGAL.terms))
 })
@@ -690,8 +698,8 @@ test('entitlements and every limit come from the stored plan records, so a data 
   const first = await (await call('/v1/workspaces/current/entitlements', { headers: auth })).json()
   assert.equal(first.plan, 'free')
   assert.equal(first.priceUsdMonthPerUser, 0)
-  assert.deepEqual(first.limits, { watches: 3, minIntervalSeconds: 3600, trackedApps: 2, listing: 'weekly', historyDays: 7, alertsPerHour: 5, phones: 0, shareLinks: false })
-  assert.deepEqual(first.usage, { watches: 0, activeWatches: 0, trackedApps: 0, activeApps: 0 })
+  assert.deepEqual(first.limits, { watches: 3, minIntervalSeconds: 3600, trackedApps: 2, listing: 'weekly', historyDays: 7, alertsPerHour: 5, phones: 0, phoneMinutes: 0, shareLinks: false })
+  assert.deepEqual(first.usage, { watches: 0, activeWatches: 0, trackedApps: 0, activeApps: 0, phoneMinutes: 0 })
   await watch('one')
   await watch('two')
   assert.equal((await cloud.entitlements(who)).usage.watches, 2)
@@ -1216,16 +1224,30 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   assert.match(cookie, /^__Host-sg_session=/)
   assert.equal((await openLink(call, link.toString())).status, 400, 'the link works once')
 
-  const page = await call('/dashboard/watches', { headers: { cookie } })
-  const html = await page.text()
+  const page = await handle(new Request('https://cloud.test/dashboard/watches', { headers: { cookie } }), cloud, assets)
   assert.equal(page.status, 200)
-  assert.match(html, /Prices/)
-  assert.match(html, /GET https:\/\/api\.example\.com\/prices/)
-  assert.match(html, /<code>price<\/code>: <code>1<\/code> → <code>2<\/code>/)
-  assert.match(html, /No alert channels yet/)
+  assert.equal(await page.text(), SHELL)
+  // The Watches screen: each watch with its last run and its kept changes.
+  const read = async <T>(path: string): Promise<T> => (await (await call(path, { headers: { cookie } })).json()) as T
+  const board = await read<{ watches: { id: string; name: string; method: string; url: string; lastRun: { status: number } | null; changes: number; lastChangeAt: number | null }[] }>('/v1/workspaces/current/board')
+  assert.equal(board.watches.length, 1)
+  assert.equal(board.watches[0].name, 'Prices')
+  assert.equal(`${board.watches[0].method} ${board.watches[0].url}`, 'GET https://api.example.com/prices')
+  assert.equal(board.watches[0].lastRun?.status, 200)
+  assert.equal(board.watches[0].changes, 1)
+  // The Changes screen and the watch's Compare tab: the field-level diff.
+  const feed = await read<{ changes: { subject: string; name: string; json: { path: string; old: unknown; new: unknown }[] }[]; next: string | null }>(`/v1/workspaces/current/feed?subject=watch&id=${board.watches[0].id}`)
+  assert.equal(feed.changes.length, 1)
+  assert.equal(feed.changes[0].name, 'Prices')
+  assert.equal((feed.changes[0] as unknown as { where: string }).where, 'GET api.example.com/prices')
+  assert.deepEqual(feed.changes[0].json.find((change) => change.path === 'price'), { path: 'price', old: 1, new: 2 })
+  const runs = await read<{ runs: { diff: { kind: string } | null }[] }>(`/v1/workspaces/current/watches/${board.watches[0].id}/runs`)
+  assert.equal(runs.runs.find((run) => run.diff)?.diff?.kind, 'json')
+  assert.deepEqual((await read<{ channels: unknown[] }>('/v1/workspaces/current/alerts')).channels, [])
 
   const added = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=email&target=alerts%40example.com' })
   assert.equal(added.status, 303)
+  assert.equal(added.headers.get('location'), '/dashboard/alerts?done=added')
   assert.deepEqual((await cloud.listChannels(who)).map((channel) => channel.target), ['alerts@example.com'])
   const bad = await call('/dashboard/channels', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'kind=webhook&target=http%3A%2F%2Fexample.com' })
   assert.equal(bad.status, 400)
@@ -1235,9 +1257,13 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   const tested = await call('/dashboard/channels/test', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(tested.status, 303)
   assert.equal(mailer.sent.at(-1)?.to, 'alerts@example.com')
-  const after = await (await call('/dashboard/watches?done=tested', { headers: { cookie } })).text()
-  assert.match(after, /alerts@example.com/)
-  assert.match(after, /Test sent\./)
+  assert.equal(tested.headers.get('location'), '/dashboard/alerts?done=tested')
+  // The Alerts screen: the channel, its last test, and the test in the week's sends.
+  const alerts = await read<{ channels: { target: string; lastTestAt: number | null; lastSentAt: number | null; lastError: string | null }[]; sends: { test: boolean }[] }>('/v1/workspaces/current/alerts')
+  assert.equal(alerts.channels[0].target, 'alerts@example.com')
+  assert.equal(alerts.channels[0].lastTestAt, clock.t)
+  assert.equal(alerts.channels[0].lastSentAt, null)
+  assert.deepEqual(alerts.sends.map((send) => send.test), [true])
 
   // The next change goes to the new channel.
   body = JSON.stringify({ price: 3, at: 'c' })
@@ -1245,12 +1271,80 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   const sentBefore = mailer.sent.length
   await cloud.runDue(clock.t)
   assert.ok(mailer.sent.slice(sentBefore).some((mail) => mail.to === 'alerts@example.com' && /Prices/.test(mail.text)))
+  assert.equal((await read<{ channels: { lastSentAt: number | null }[] }>('/v1/workspaces/current/alerts')).channels[0].lastSentAt, clock.t)
+  const overview = await read<{ watches: { total: number; active: number; failing: number }; changes: { day: number; week: number }; alerts: { channels: number; sentDay: number } }>('/v1/workspaces/current/overview')
+  assert.deepEqual(overview.watches, { total: 1, active: 1, paused: 0, failing: 0 })
+  assert.equal(overview.changes.day, 2)
+  assert.equal(overview.changes.week, 2)
+  assert.deepEqual({ channels: overview.alerts.channels, sentDay: overview.alerts.sentDay }, { channels: 1, sentDay: 1 })
+  // A watch that is paused after failing counts once, as paused, never also as failing.
+  const watchId = board.watches[0].id
+  await cloud.store.runs.add({ id: 'run_fail', watchId, workspaceId: who.workspace.id, at: clock.t + 1, status: 401, bytes: 0, error: null, diff: null, exit: null, snapshotId: null })
+  assert.equal((await read<{ watches: { failing: number } }>('/v1/workspaces/current/overview')).watches.failing, 1)
+  await patchWatch(cloud, who.workspace.id, watchId, { paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers.' })
+  assert.deepEqual((await read<{ watches: { failing: number; paused: number } }>('/v1/workspaces/current/overview')).watches, { total: 1, active: 0, paused: 1, failing: 0 })
 
   const removed = await call('/dashboard/channels/remove', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: `id=${channelId}` })
   assert.equal(removed.status, 303)
+  assert.equal(removed.headers.get('location'), '/dashboard/alerts')
   assert.equal((await cloud.listChannels(who)).length, 0)
-  const dashboard = await (await call('/dashboard', { headers: { cookie } })).text()
-  assert.match(dashboard, /href="\/dashboard\/watches"/)
+})
+
+test('the dashboard: its shell, the changes feed in pages, masked webhooks, and a failed test on the alerts screen', async () => {
+  const { cloud, mailer, clock } = setup(async (url) => {
+    if (String(url).includes('play.google.com')) return new Response(listing('1.0.0'), { status: 200 })
+    return new Response('nope', { status: 404 })
+  })
+  const session = await signUp(cloud, mailer, 'feed@example.com')
+  const cookie = `__Host-sg_session=${session.token}`
+  const who = await cloud.principalFromToken(session.token)
+  const call = (path: string) => handle(new Request(`https://cloud.test${path}`, { headers: { cookie } }), cloud, assets)
+
+  // Every dashboard path is the same index.html, never cached as a page of data; without a build it says so.
+  const shell = await call('/dashboard/watches/w_anything?tab=history')
+  assert.equal(shell.status, 200)
+  assert.equal(await shell.text(), SHELL)
+  assert.equal(shell.headers.get('cache-control'), 'no-cache')
+  assert.match(shell.headers.get('content-security-policy') ?? '', /default-src 'self'/)
+  const unbuilt = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud)
+  assert.equal(unbuilt.status, 503)
+  // The old app page moved to the changes feed filtered to that app.
+  const tracked = await cloud.addApp(who, 'com.demo.app')
+  const moved = await call(`/dashboard/apps/${tracked.id}`)
+  assert.equal(moved.status, 303)
+  assert.equal(moved.headers.get('location'), `/dashboard/changes?subject=app&id=${tracked.id}`)
+
+  // Five changes in one millisecond and one older: pages of two never skip or repeat one.
+  for (let index = 0; index < 5; index++) {
+    await cloud.store.changes.add({ id: `chg_${index}`, workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t, type: 'version', summary: `change ${index}`, before: '1', after: '2' })
+  }
+  await cloud.store.changes.add({ id: 'chg_old', workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t - 1000, type: 'version', summary: 'older', before: '0', after: '1' })
+  const seen: string[] = []
+  let before: string | undefined
+  do {
+    const page = (await (await call(`/v1/workspaces/current/feed?limit=2${before ? `&before=${before}` : ''}`)).json()) as { changes: { id: string; name: string; before: unknown }[]; next: string | null }
+    assert.ok(page.changes.length <= 2)
+    for (const change of page.changes) assert.equal(change.name, 'com.demo.app')
+    seen.push(...page.changes.map((change) => change.id))
+    before = page.next ?? undefined
+  } while (before)
+  assert.deepEqual(seen, ['chg_4', 'chg_3', 'chg_2', 'chg_1', 'chg_0', 'chg_old'])
+  // Outside the plan's history the feed has nothing.
+  const later = clock.t
+  clock.t += 400 * 86_400_000
+  assert.deepEqual((await cloud.feed(who, {})).changes, [])
+  clock.t = later
+
+  // A webhook URL is a credential: the alerts screen shows its host and the start of the path.
+  const hook = await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/services/T000/B000/secretsecret' })
+  await assert.rejects(() => cloud.testChannel(who, hook.id), /answered 404/)
+  const alerts = (await (await call('/v1/workspaces/current/alerts')).json()) as { channels: { target: string; lastError: string | null; lastErrorAt: number | null; lastTestAt: number | null }[] }
+  assert.equal(alerts.channels[0].target, 'hooks.example.com/services/T0…')
+  assert.ok(!JSON.stringify(alerts).includes('secretsecret'))
+  // A failed test shows on the channel like any failed send.
+  assert.equal(alerts.channels[0].lastError, 'The channel answered 404.')
+  assert.equal(alerts.channels[0].lastErrorAt, clock.t)
+  assert.equal(alerts.channels[0].lastTestAt, null)
 })
 
 // --- single-use credentials when D1 round trips overlap (review round 1) ---
@@ -1865,14 +1959,13 @@ test('the dashboard schedules a deletion, shows it, and Keep my account cancels 
   const scheduled = await call('/account/delete', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(scheduled.status, 200)
   assert.match(await scheduled.text(), /Keep my account/)
-  const pendingPage = await (await call('/dashboard', { headers: { cookie } })).text()
-  assert.match(pendingPage, /will be deleted by 2026-07-01/)
-  assert.ok(!pendingPage.includes('Create token'))
-  assert.ok(!pendingPage.includes('Manage plan'))
+  const pending = (await (await call('/v1/me', { headers: { cookie } })).json()) as { deletionDueAt: number | null }
+  assert.equal(new Date(pending.deletionDueAt!).toISOString().slice(0, 10), '2026-07-01')
   const kept = await call('/account/delete/cancel', { method: 'POST', headers: { cookie, origin: 'https://cloud.test' } })
   assert.equal(kept.status, 303)
+  assert.equal(kept.headers.get('location'), '/dashboard/account')
   assert.equal((await cloud.principalFromToken(session.token)).user.deletion, null)
-  assert.match(await (await call('/dashboard', { headers: { cookie } })).text(), /Delete account/)
+  assert.equal(((await (await call('/v1/me', { headers: { cookie } })).json()) as { deletionDueAt: number | null }).deletionDueAt, null)
 })
 
 test('a deletion request that stopped part way is finished by asking again, with the same date and no second email', async () => {
@@ -1979,7 +2072,7 @@ test('Stripe checkout returns to a page that confirms it, and the portal opens o
     assert.equal(sent.get('configuration'), 'bpc_1')
     assert.equal(sent.get('flow_data[type]'), type, String(flow))
     if (type === 'subscription_update' || type === 'subscription_cancel') assert.equal(sent.get(`flow_data[${type}][subscription]`), 'sub_1')
-    if (type) assert.equal(sent.get('flow_data[after_completion][redirect][return_url]'), 'https://cloud.test/dashboard')
+    if (type) assert.equal(sent.get('flow_data[after_completion][redirect][return_url]'), 'https://cloud.test/dashboard/account')
   }
   // Without a subscription there is nothing to change or cancel: the portal home page opens instead.
   calls.length = 0
@@ -2037,18 +2130,15 @@ test('returning from checkout applies the plan at once, only for the workspace t
   // The browser comes back from Stripe: the plan is in force before any webhook.
   const back = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_b', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)
   assert.equal(back.status, 303)
-  assert.equal(back.headers.get('location'), '/dashboard?billing=return')
+  // The Account screen says "updated" for billing=return and "not confirmed yet" for pending (dashboard/src/screens/Account.tsx).
+  assert.equal(back.headers.get('location'), '/dashboard/account?billing=return')
   let view = await cloud.entitlements(who)
   assert.equal(view.plan, 'team')
   assert.equal(view.status, 'active')
-  const thanks = await (await handle(new Request('https://cloud.test/dashboard?billing=return', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).text()
-  assert.match(thanks, /Your plan is updated/)
   // A session Stripe has not confirmed as paid (or a Stripe error) is "pending", never "updated".
   const unpaid = await handle(new Request('https://cloud.test/dashboard/billing/return?session_id=cs_test_unpaid', { headers: { cookie: `__Host-sg_session=${other.token}` } }), cloud)
-  assert.equal(unpaid.headers.get('location'), '/dashboard?billing=pending')
-  const pending = await (await handle(new Request('https://cloud.test/dashboard?billing=pending', { headers: { cookie: `__Host-sg_session=${other.token}` } }), cloud)).text()
-  assert.match(pending, /Payment is not confirmed yet/)
-  assert.doesNotMatch(pending, /Your plan is updated/)
+  assert.equal(unpaid.headers.get('location'), '/dashboard/account?billing=pending')
+  assert.equal((await cloud.entitlements(stranger)).plan, 'free')
   // Coming back twice, and the webhook for the same checkout, leave it as it is.
   assert.deepEqual(await cloud.confirmCheckout(who, 'cs_test_b'), { confirmed: true, plan: 'team', status: 'active' })
   const t = Math.floor(clock.t / 1000)
@@ -2081,9 +2171,10 @@ test('returning from checkout applies the plan at once, only for the workspace t
   assert.equal(view.plan, 'pro')
   assert.equal(view.status, 'canceled')
   assert.equal(view.periodEnd, end * 1000)
-  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).text()
-  assert.match(page, /Canceled\. The plan stays until/)
-  assert.match(page, /Renew plan/)
+  // The Account screen reads this from /v1/me: "Ends <date>" and a Renew plan button.
+  const me = (await (await handle(new Request('https://cloud.test/v1/me', { headers: { cookie: `__Host-sg_session=${buyer.token}` } }), cloud)).json()) as { entitlements: { status: string; periodEnd: number } }
+  assert.equal(me.entitlements.status, 'canceled')
+  assert.equal(me.entitlements.periodEnd, end * 1000)
   // A plan change while the cancel is still scheduled lands, and the cancel date stays.
   const changedWhileEnding = await sub('evt_switch_ending', t + 90, 'price_team', { cancel_at_period_end: true, cancel_at: end })
   await cloud.ingestWebhook(changedWhileEnding.body, changedWhileEnding.signature)
@@ -2108,9 +2199,9 @@ test('the dashboard buttons open a fresh hosted page each time', async () => {
   const { cloud, mailer } = stripeSetup()
   const session = await signUp(cloud, mailer, 'buttons@example.com')
   const post = (path: string, form: string) => handle(new Request(`https://cloud.test${path}`, { method: 'POST', headers: { cookie: `__Host-sg_session=${session.token}`, 'content-type': 'application/x-www-form-urlencoded' }, body: form }), cloud)
-  const page = await (await handle(new Request('https://cloud.test/dashboard', { headers: { cookie: `__Host-sg_session=${session.token}` } }), cloud)).text()
-  assert.match(page, /Upgrade to Pro/)
-  assert.match(page, /Upgrade to Team/)
+  // A free workspace sees Upgrade to Pro and Upgrade to Team, which post here.
+  const me = (await (await handle(new Request('https://cloud.test/v1/me', { headers: { cookie: `__Host-sg_session=${session.token}` } }), cloud)).json()) as { entitlements: { plan: string } }
+  assert.equal(me.entitlements.plan, 'free')
   const upgrade = await post('/dashboard/billing/checkout', 'plan=team')
   assert.equal(upgrade.status, 303)
   assert.equal(upgrade.headers.get('location'), 'https://stripe.test/checkout')
@@ -2281,6 +2372,9 @@ test('a new user goes from the sign-in page to the dashboard in a few requests',
   const page = await (await call('/login')).text()
   assert.match(page, /Email me a sign-in link/)
   assert.match(page, /Continue with Google/)
+  // One form: the email button posts to /login, Google to /auth/google without the email field's check.
+  assert.match(page, /<form class="signin-form" method="post" action="\/login"/)
+  assert.match(page, /formaction="\/auth\/google" formnovalidate>Continue with Google/)
   assert.doesNotMatch(page, /GitHub/i)
   const sent = await call('/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test' }, body: new URLSearchParams({ email: 'new@example.com', accept: 'yes', ...legal }).toString() })
   assert.equal(sent.status, 200)
@@ -2288,11 +2382,11 @@ test('a new user goes from the sign-in page to the dashboard in a few requests',
   assert.match(linkIn(mailer.sent[0]), /^https:\/\/cloud\.test\/auth\/magic#token=[0-9a-f]+$/)
   const opened = await openLink(call, linkIn(mailer.sent[0]), { cookie: (sent.headers.get('set-cookie') ?? '').split(';')[0] })
   assert.equal(opened.next, '/dashboard')
-  const dashboard = await call(opened.next ?? '', { headers: { cookie: opened.cookie } })
+  const dashboard = await handle(new Request(`https://cloud.test${opened.next}`, { headers: { cookie: opened.cookie } }), cloud, assets)
   assert.equal(dashboard.status, 200)
-  assert.match(await dashboard.text(), /new@example\.com/)
   assert.ok(Date.now() - started < 60_000, 'well inside the one-minute target')
-  const me = (await (await call('/v1/me', { headers: { cookie: opened.cookie } })).json()) as { workspaceId: string }
+  const me = (await (await call('/v1/me', { headers: { cookie: opened.cookie } })).json()) as { email: string; workspaceId: string }
+  assert.equal(me.email, 'new@example.com')
   assert.equal((await cloud.store.workspaces.byId(me.workspaceId))?.name, 'Personal')
 })
 
@@ -2329,7 +2423,7 @@ test('sign-out revokes the thecurio-auth session; a near-expiry session is slid'
   assert.equal((await call('/v1/me', { headers: { cookie } })).status, 200)
   assert.equal(auth.calls.includes('refreshSession'), false, 'a fresh session is not refreshed')
   clock.t += 20 * 86_400_000
-  const slid = await call('/dashboard', { headers: { cookie } })
+  const slid = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud, assets)
   assert.equal(slid.status, 200)
   assert.match(slid.headers.get('set-cookie') ?? '', /^__Host-sg_session=.*Max-Age=\d+/)
   assert.ok(auth.calls.includes('refreshSession'))
@@ -2431,6 +2525,9 @@ const ROUTES: Record<string, Isolation> = {
   'POST /device/approve': 'public',
   'POST /logout': 'public',
   'GET /legal/terms': 'public',
+  'GET /.well-known/sideglass-phone-keys.json': 'public',
+  // The lab's heartbeat: the signed phone token is the credential (see the phone heartbeat test).
+  'POST /cloud/heartbeat': 'public',
   'GET /legal/privacy': 'public',
   'GET /legal/acceptable-use': 'public',
   'GET /s/:id': 'public',
@@ -2460,8 +2557,9 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/exports/:workspace/:file': 'system',
   'GET /v1/me': 'signed-in',
   'POST /v1/auth/web-link': 'signed-in',
+  // The dashboard shell (index.html from ASSETS) for every /dashboard page; the data comes from /v1.
   'GET /dashboard': 'signed-in',
-  'GET /dashboard/watches': 'signed-in',
+  'GET /dashboard/*': 'signed-in',
   'POST /dashboard/legal': 'signed-in',
   'POST /dashboard/channels': 'signed-in',
   'POST /dashboard/tokens': 'signed-in',
@@ -2490,24 +2588,35 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/analyses': 'signed-in',
   'GET /v1/workspaces/current/watches': 'signed-in',
   'POST /v1/workspaces/current/watches': 'signed-in',
+  'GET /v1/workspaces/current/exits': 'signed-in',
   'GET /v1/workspaces/current/changes': 'signed-in',
+  'GET /v1/workspaces/current/overview': 'signed-in',
+  'GET /v1/workspaces/current/board': 'signed-in',
+  // ?subject=watch|app&id= filters inside the caller's workspace; another workspace's id finds nothing (below).
+  'GET /v1/workspaces/current/feed': 'signed-in',
+  'GET /v1/workspaces/current/alerts': 'signed-in',
   'GET /v1/workspaces/current/channels': 'signed-in',
   'POST /v1/workspaces/current/channels': 'signed-in',
   'GET /v1/workspaces/current/rules': 'signed-in',
   'PUT /v1/workspaces/current/rules': 'signed-in',
   'POST /v1/workspaces/current/shares': 'signed-in',
+  // Phones are reached by session id, scoped to the caller's workspace in the store; see the phone test for B on A's id.
+  'POST /v1/workspaces/current/phones': 'signed-in',
+  'POST /v1/workspaces/current/phones/:id/refresh': 'signed-in',
+  'DELETE /v1/workspaces/current/phones/:id': 'signed-in',
   'DELETE /v1/workspaces/current/tokens/:id': { byId: 'token' },
   'GET /v1/workspaces/current/apps/:id': { byId: 'app' },
   'GET /dashboard/apps/:id': { byId: 'app' },
   'GET /v1/workspaces/current/watches/:id': { byId: 'watch' },
+  'PATCH /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'DELETE /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/resume': { byId: 'watch' },
   'GET /v1/workspaces/current/watches/:id/runs': { byId: 'watch' },
   'GET /v1/workspaces/current/watches/:id/snapshots': { byId: 'watch' },
   'GET /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/baseline': { byId: 'watch' },
-  'GET /dashboard/watches/:id/compare': { byId: 'watch' },
-  'POST /dashboard/watches/baseline': { byId: 'watch', form: true },
+  'PUT /v1/workspaces/current/watches/:id/country': { byId: 'watch' },
+  'POST /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
   'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
   'POST /dashboard/channels/remove': { byId: 'channel', form: true },
@@ -2558,6 +2667,15 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     if (!rule.form) assert.ok(res.status >= 400, `${route} as B on A's ${rule.byId} answered ${res.status}`)
     for (const secret of ['alice-watch', 'alice-token', 'alice-alerts', 'com.demo.app']) assert.ok(!text.includes(secret), `${route} showed A's ${secret} to B`)
   }
+
+  // The dashboard's reads, as B with A's ids: the feed filter finds nothing, the summaries hold only B's own.
+  const asB = async (path: string) => (await call(path, { headers: { cookie: cookieB } })).text()
+  for (const path of [`/v1/workspaces/current/feed?subject=watch&id=${ids.watch}`, `/v1/workspaces/current/feed?subject=app&id=${ids.app}`, '/v1/workspaces/current/feed', '/v1/workspaces/current/board', '/v1/workspaces/current/overview', '/v1/workspaces/current/alerts']) {
+    const text = await asB(path)
+    for (const secret of ['alice-watch', 'alice-alerts', 'com.demo.app']) assert.ok(!text.includes(secret), `${path} showed A's ${secret} to B`)
+  }
+  assert.deepEqual(JSON.parse(await asB(`/v1/workspaces/current/feed?subject=app&id=${ids.app}`)), { changes: [], next: null })
+  assert.equal((await call(`/dashboard/apps/${ids.app}`, { headers: { cookie: cookieB } })).status, 404)
 
   assert.equal((await cloud.getWatch(whoA, ids.watch)).name, 'alice-watch')
   assert.ok((await cloud.listTokens(whoA)).some((token) => token.id === ids.token))
@@ -2700,19 +2818,6 @@ test('snapshots: deleting the account removes the R2 objects', async () => {
   assert.equal(rows(cloud, 'watch_snapshots').length, 0)
 })
 
-test('snapshots: the dashboard Compare tab shows both bodies and sets the baseline', async () => {
-  const { cloud, who, id, check } = await snapshotWatch()
-  await check('{"price":1}')
-  await check('{"price":2}')
-  const list = await cloud.listSnapshots(who, id)
-  const compared = await cloud.compareSnapshots(who, id)
-  const { comparePage } = await import('./pages')
-  const html = comparePage({ watch: { id, name: 'snap', method: 'GET', url: 'https://api.example.com/snap' }, list, compared })
-  assert.match(html, /Set as baseline/)
-  assert.match(html, /&quot;price&quot;: 2/)
-  assert.match(html, /name="from"/)
-})
-
 test('snapshots: pruning keeps a snapshot that a run still inside the history points at, and drops an unreferenced one', async () => {
   // scheduledSetup runs with plans off, so history is the team plan's 365 days.
   const { cloud, who, id, check, clock } = await snapshotWatch()
@@ -2764,4 +2869,364 @@ test('snapshots: a stale copy of the watch row cannot move the baseline back, an
   bucket.delete = real
   await cloud.removeWatch(who, id)
   assert.equal(bucket.objects.size, 0)
+})
+
+/** A relay for each country that answers with that country's price and the IP it used. */
+function fakeExits(countries: string[], seen: { url: string; country: string }[] = []) {
+  const price: Record<string, { amount: number; currency: string }> = { IN: { amount: 199, currency: 'INR' }, US: { amount: 2.99, currency: 'USD' }, DE: { amount: 2.99, currency: 'USD' } }
+  return {
+    countries: () => countries,
+    fetcher: (country: string, _resolve?: unknown): typeof fetch => async (input) => {
+      seen.push({ url: String(input), country })
+      if (country === 'JP') throw new TypeError('relay unreachable')
+      return new Response(JSON.stringify({ title: 'Pro', price: price[country] }), { status: 200, headers: { 'x-sideglass-exit-ip': `198.51.100.${countries.indexOf(country) + 1}` } })
+    },
+  }
+}
+
+test('a watch calls from its chosen country and every run records the exit used (P4-27)', async () => {
+  const seen: { url: string; country: string }[] = []
+  const { cloud, mailer, clock } = setup(async () => new Response(JSON.stringify({ title: 'Pro', price: { amount: 0 } }), { status: 200 }))
+  Object.assign(cloud, { exits: fakeExits(['IN', 'US', 'DE'], seen) })
+  const session = await signUp(cloud, mailer, 'geo@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  assert.deepEqual(cloud.listExits().map((e) => e.country), ['IN', 'US', 'DE'])
+  await assert.rejects(() => cloud.createWatch(who, { name: 'x', country: 'JP', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] }), /no exit in Japan/i)
+  await assert.rejects(() => cloud.createWatch(who, { name: 'x', country: 'ZZ', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] }), /Pick a country/)
+  const made = await cloud.createWatch(who, { name: 'price', country: 'in', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  assert.equal((await cloud.getWatch(who, made.id)).country, 'IN')
+  assert.equal(await cloud.runDue(clock.t), 1)
+  assert.deepEqual(seen, [{ url: 'https://api.example.com/p', country: 'IN' }])
+  const [run] = await cloud.listRuns(who, made.id)
+  assert.deepEqual(run.exit, { country: 'IN', ip: '198.51.100.1' })
+
+  // Moving to another country starts a new baseline instead of reporting the country change as a diff.
+  const inBaseline = (await cloud.listSnapshots(who, made.id)).baselineSnapshotId
+  const moved = await cloud.setWatchCountry(who, made.id, 'US')
+  assert.equal(moved.country, 'US')
+  assert.equal(moved.baselineSnapshotId, null)
+  clock.t += 3600_000
+  assert.equal(await cloud.runDue(clock.t), 1)
+  const runs = await cloud.listRuns(who, made.id)
+  assert.equal(runs[0].diff, null)
+  // The US answer is the new baseline; the IN one stays to compare against.
+  const afterMove = await cloud.listSnapshots(who, made.id)
+  assert.equal(afterMove.snapshots.length, 2)
+  assert.equal(afterMove.baselineSnapshotId, runs[0].snapshotId)
+  assert.notEqual(afterMove.baselineSnapshotId, inBaseline)
+  assert.deepEqual(runs[0].exit, { country: 'US', ip: '198.51.100.2' })
+
+  // Back to the Worker's own network: no exit recorded.
+  await cloud.setWatchCountry(who, made.id, null)
+  clock.t += 3600_000
+  await cloud.runDue(clock.t)
+  assert.equal((await cloud.listRuns(who, made.id))[0].exit, null)
+})
+
+test('comparing a watch across countries highlights price differences and reports an unreachable country (P4-28)', async () => {
+  const { cloud, mailer, clock } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: fakeExits(['IN', 'US', 'DE', 'JP']) })
+  const session = await signUp(cloud, mailer, 'cmp@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const made = await cloud.createWatch(who, { name: 'price', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const before = (await cloud.store.watches.get(who.workspace.id, made.id))!
+  const out = await cloud.compareWatch(who, made.id, ['IN', 'US', 'DE', 'JP'])
+  assert.deepEqual(out.results.map((r) => [r.country, r.status, r.exitIp]), [['IN', 200, '198.51.100.1'], ['US', 200, '198.51.100.2'], ['DE', 200, '198.51.100.3'], ['JP', null, null]])
+  assert.match(out.results[3].error ?? '', /relay unreachable/)
+  assert.deepEqual(out.differences.map((d) => [d.path, d.price]), [['price.amount', true], ['price.currency', true]])
+  assert.deepEqual(out.differences[0].values, { IN: 199, US: 2.99, DE: 2.99 })
+  // Nothing was stored: no run, and the baseline is as it was.
+  assert.equal((await cloud.listRuns(who, made.id)).length, 0)
+  assert.equal((await cloud.store.watches.get(who.workspace.id, made.id))!.lastBodyCipher, before.lastBodyCipher)
+  await assert.rejects(() => cloud.compareWatch(who, made.id, ['IN']), /2 to 6/)
+  await assert.rejects(() => cloud.compareWatch(who, made.id, ['IN', 'ZZ']), /2 to 6/)
+  void clock
+})
+
+test('a watch in another workspace cannot be compared or moved (X-01)', async () => {
+  const { cloud, mailer } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: fakeExits(['IN', 'US']) })
+  const a = await cloud.principalFromToken((await signUp(cloud, mailer, 'a-geo@example.com')).token)
+  const b = await cloud.principalFromToken((await signUp(cloud, mailer, 'b-geo@example.com')).token)
+  const made = await cloud.createWatch(a, { name: 'price', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await assert.rejects(() => cloud.compareWatch(b, made.id, ['IN', 'US']), /watch/i)
+  await assert.rejects(() => cloud.setWatchCountry(b, made.id, 'US'), /watch/i)
+})
+
+test('relay exits: a relay failure is never the target answering, the exit IP comes from the envelope, and the Worker pins public addresses (review round 1)', async () => {
+  const { relayExits } = await import('./exits')
+  const sent: { url: string; body: Record<string, unknown>; auth: string | null }[] = []
+  let reply: () => Response = () => new Response('{}')
+  const send: typeof fetch = async (url, init) => {
+    sent.push({ url: String(url), body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get('authorization') })
+    return reply()
+  }
+  const exits = relayExits({ DE: 'https://relay-de.test/' }, 'sek', send)
+  const call = exits.fetcher('DE', async () => ['93.184.216.34'])
+  const envelope = (patch: Record<string, unknown>) => new Response(JSON.stringify({ status: 200, headers: {}, body: 'hi', exitIp: '8.8.4.4', ...patch }))
+
+  reply = () => envelope({ headers: { 'x-sideglass-exit-ip': '6.6.6.6', 'content-type': 'text/plain' } })
+  const ok = await call('https://api.example.com/p')
+  assert.equal(await ok.text(), 'hi')
+  assert.equal(ok.headers.get('x-sideglass-exit-ip'), '8.8.4.4')
+  assert.equal(ok.headers.get('content-type'), 'text/plain')
+  assert.equal(sent[0].url, 'https://relay-de.test/fetch')
+  assert.equal(sent[0].auth, 'Bearer sek')
+  assert.deepEqual(sent[0].body.addresses, ['93.184.216.34'])
+
+  // The target's own 403 comes back as a 403; the relay's does not.
+  reply = () => envelope({ status: 403, body: 'nope' })
+  assert.equal((await call('https://api.example.com/p')).status, 403)
+  reply = () => new Response('forbidden', { status: 403 })
+  await assert.rejects(() => call('https://api.example.com/p'), /answered 403, not the watched host/)
+  reply = () => new Response('not json')
+  await assert.rejects(() => call('https://api.example.com/p'), /not valid/)
+
+  // An exit IP that is not a public address is not recorded.
+  reply = () => envelope({ exitIp: '10.0.0.5' })
+  assert.equal((await call('https://api.example.com/p')).headers.get('x-sideglass-exit-ip'), null)
+  reply = () => envelope({ exitIp: '....' })
+  assert.equal((await call('https://api.example.com/p')).headers.get('x-sideglass-exit-ip'), null)
+
+  // A relay answer past the wire cap is dropped as a relay failure, and a body over 4 MB is refused.
+  reply = () => new Response('x'.repeat(13 * 1024 * 1024))
+  await assert.rejects(() => call('https://api.example.com/p'), /more than the watched host may answer/)
+  reply = () => envelope({ body: 'y'.repeat(4 * 1024 * 1024 + 1) })
+  await assert.rejects(() => call('https://api.example.com/p'), /over 4 MB/)
+
+  // A name that resolves to a private address here is refused before the relay is asked.
+  const before = sent.length
+  const priv = exits.fetcher('DE', async () => ['93.184.216.34', '169.254.169.254'])
+  await assert.rejects(() => priv('https://api.example.com/p'), /public address/)
+  assert.equal(sent.length, before)
+})
+
+test('a relay that answers 403 does not pause the watch as a login failure', async () => {
+  const { relayExits } = await import('./exits')
+  const { cloud, mailer, clock } = setup(async () => new Response('{}'))
+  Object.assign(cloud, { exits: relayExits({ DE: 'https://relay-de.test' }, 'sek', async () => new Response('gateway', { status: 403 })) })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'relay403@example.com')).token)
+  const made = await cloud.createWatch(who, { name: 'p', country: 'DE', request: { method: 'GET', url: 'https://api.example.com/p', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  for (let i = 0; i < 4; i++) {
+    clock.t += 3600_000
+    await cloud.runDue(clock.t)
+  }
+  const watch = await cloud.getWatch(who, made.id)
+  assert.equal(watch.paused, false)
+  assert.match((await cloud.listRuns(who, made.id))[0].error ?? '', /not the watched host/)
+})
+
+test('a watch calls from Sideglass Cloud by default; a relay exit is refused, and another workspace cannot change it', async () => {
+  const { cloud, mailer } = setup()
+  const a = await signUp(cloud, mailer, 'a@example.com')
+  const b = await signUp(cloud, mailer, 'b@example.com')
+  const whoA = await cloud.principalFromToken(a.token)
+  const whoB = await cloud.principalFromToken(b.token)
+  const make = (extra: object) => cloud.createWatch(whoA, { name: 'w', request: { method: 'GET', url: 'https://api.example.com/x', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [], ...extra })
+  const watch = await make({})
+  const shown = await cloud.getWatch(whoA, watch.id)
+  assert.equal(shown.exit, 'cloud')
+  assert.equal(shown.callsFrom, 'Sideglass Cloud (Cloudflare)')
+  assert.equal((await watchRow(cloud, whoA.workspace.id, watch.id)).exit, 'cloud')
+  await assert.rejects(() => make({ exit: 'relay:abc' }), /not available yet/)
+  await assert.rejects(() => make({ exit: 'nonsense' }), /Pick where/)
+  assert.equal((await cloud.setWatchExit(whoA, watch.id, { exit: 'cloud' })).exit, 'cloud')
+  await assert.rejects(() => cloud.setWatchExit(whoA, watch.id, { exit: 'relay:abc' }), /not available yet/)
+  await assert.rejects(() => cloud.setWatchExit(whoB, watch.id, { exit: 'cloud' }), /No such watch/)
+})
+
+const PHONE_HOSTS = parsePhoneHosts('[{"id":"https://lab1.test","slots":[1,2]}]')
+
+async function phoneSetup(plan: 'pro' | 'team' | 'free' = 'pro') {
+  const key = await newPhoneKey()
+  const env = setup(undefined, 100, undefined, { phoneKey: key.privateKey, phoneHosts: PHONE_HOSTS })
+  const session = await signUp(env.cloud, env.mailer, `phone-${plan}@example.com`)
+  const who = await env.cloud.principalFromToken(session.token)
+  if (plan !== 'free') {
+    const bought = { id: `evt_${plan}`, occurredAt: env.clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan, customerId: 'cus' }
+    await env.cloud.ingestWebhook(JSON.stringify(bought), await env.billing.sign(JSON.stringify(bought)))
+  }
+  return { ...env, who, key, session }
+}
+
+const beat = (cloud: CloudService, token: string, tokens: { host: string; slot: number }, state = 'running') =>
+  cloud.phoneHeartbeat(`Bearer ${token}`, { host: tokens.host, phone: tokens.slot, state })
+
+test('a Pro workspace opens a phone with a signed token the lab verifies with the public key only (P4-01, P4-02)', async () => {
+  const { cloud, clock, who, key } = await phoneSetup('pro')
+  const phone = await cloud.openPhone(who)
+  assert.equal(phone.host, 'https://lab1.test')
+  assert.equal(phone.url, `https://lab1.test/d/${phone.slot}/`)
+  assert.equal(phone.minutesLeft, 300)
+  const keys = (await cloud.phoneKeys()).keys.map((k) => k.x)
+  assert.deepEqual(keys, [key.publicX])
+  const ui = await verifyPhoneToken(keys, phone.uiToken, clock.t)
+  assert.ok(ui.ok && ui.claims.scope === 'ui' && ui.claims.ws === who.workspace.id && ui.claims.phone === phone.slot && ui.claims.jti === phone.id)
+  const mcp = await verifyPhoneToken(keys, phone.mcpToken, clock.t)
+  assert.ok(mcp.ok && mcp.claims.scope === 'mcp')
+  // Expiry, a tampered body and another key are all refused.
+  assert.deepEqual(await verifyPhoneToken(keys, phone.uiToken, clock.t + 16 * 60_000), { ok: false, reason: 'expired' })
+  const [head, body, sig] = phone.uiToken.split('.')
+  const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body, 'base64url').toString()), ws: 'ws_other' })).toString('base64url')
+  assert.deepEqual(await verifyPhoneToken(keys, `${head}.${forged}.${sig}`, clock.t), { ok: false, reason: 'bad signature' })
+  assert.deepEqual(await verifyPhoneToken([(await newPhoneKey()).publicX], phone.uiToken, clock.t), { ok: false, reason: 'bad signature' })
+})
+
+test('free workspaces get no phone, and a plan runs only as many as it allows (P4-07)', async () => {
+  const free = await phoneSetup('free')
+  await assert.rejects(() => free.cloud.openPhone(free.who), /no cloud phones/)
+  const pro = await phoneSetup('pro')
+  const first = await pro.cloud.openPhone(pro.who)
+  await assert.rejects(() => pro.cloud.openPhone(pro.who), /1 phone at a time/)
+  await pro.cloud.closePhone(pro.who, first.id)
+  assert.ok(await pro.cloud.openPhone(pro.who))
+})
+
+test('without a signing key or hosts, phones are not offered', async () => {
+  const { cloud, mailer } = setup()
+  const session = await signUp(cloud, mailer, 'nophones@example.com')
+  await assert.rejects(async () => cloud.openPhone(await cloud.principalFromToken(session.token)), /not set up/)
+})
+
+test('two workspaces never share a slot, and a slot is only given on after the lab lets go (P4-05)', async () => {
+  const { cloud, mailer, billing, clock, who } = await phoneSetup('team')
+  const a = await cloud.openPhone(who)
+  const b = await cloud.openPhone(who)
+  assert.notEqual(a.slot, b.slot)
+  await assert.rejects(() => cloud.openPhone(who), /Every cloud phone is busy/)
+  const other = await signUp(cloud, mailer, 'second@example.com')
+  const otherWho = await cloud.principalFromToken(other.token)
+  const bought = { id: 'evt_pro2', occurredAt: clock.t, type: 'checkout.completed', workspaceId: otherWho.workspace.id, plan: 'pro', customerId: 'cus2' }
+  await cloud.ingestWebhook(JSON.stringify(bought), await billing.sign(JSON.stringify(bought)))
+  // Going quiet does not free it: the lab may still hold the phone until its token lease runs out.
+  clock.t += BEAT_LIVE_MS + 1
+  assert.equal(await cloud.phones.reap(), 0)
+  await assert.rejects(() => cloud.openPhone(otherWho), /Every cloud phone is busy/)
+  // Closing does not free it either, until the lab reports the rebuilt phone...
+  await cloud.closePhone(who, a.id)
+  await assert.rejects(() => cloud.openPhone(otherWho), /Every cloud phone is busy/)
+  const reported = await cloud.phoneHeartbeat(`Bearer ${a.uiToken}`, { host: a.host, phone: a.slot, state: 'ended' })
+  assert.deepEqual(reported, { ok: false, stop: 'ended', revoke: [a.id] })
+  assert.equal((await cloud.openPhone(otherWho)).slot, a.slot)
+  // ...and a quiet session is released once its lease has passed.
+  clock.t += 16 * 60_000
+  assert.equal(await cloud.phones.reap(), 2)
+  assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, b.id))?.endReason, 'no heartbeat')
+  assert.ok(await cloud.openPhone(who))
+})
+
+test('an old session cannot come back next to a new one, and its end can be reported on an expired token (P4-04, P4-05)', async () => {
+  const { cloud, clock, who } = await phoneSetup('team')
+  const old = await cloud.openPhone(who)
+  const second = await cloud.openPhone(who)
+  clock.t += 20 * 60_000
+  // Tokens have expired; the lab still reports the phone ended, and the slot frees.
+  assert.deepEqual(await cloud.phoneHeartbeat(`Bearer ${old.uiToken}`, { host: old.host, phone: old.slot, state: 'ended', reason: 'token expired' }), { ok: false, stop: 'ended', revoke: [old.id] })
+  const taken = await cloud.openPhone(who)
+  assert.equal(taken.slot, old.slot)
+  // A late running heartbeat for the old session only gets "stop", and refresh is refused.
+  const live = await cloud.refreshPhone(who, second.id)
+  assert.equal((await cloud.phoneHeartbeat(`Bearer ${live.uiToken}`, { host: second.host, phone: second.slot, state: 'running' })).ok, true)
+  // The old token is expired, and with the old session ended it could only ever get "stop".
+  await assert.rejects(() => cloud.phoneHeartbeat(`Bearer ${old.uiToken}`, { host: old.host, phone: old.slot, state: 'running' }), /expired/)
+  await assert.rejects(() => cloud.refreshPhone(who, old.id), /has ended/)
+  const row = await cloud.store.phoneSessions.get(who.workspace.id, old.id)
+  assert.equal(row?.endedAt !== null && row?.releasedAt !== null, true)
+})
+
+test('two opens at once cannot go past the plan cap on two free slots (P4-07)', async () => {
+  const { cloud, who } = await phoneSetup('pro')
+  const results = await Promise.allSettled([cloud.openPhone(who), cloud.openPhone(who)])
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.equal((await cloud.store.phoneSessions.open(who.workspace.id)).length, 1)
+})
+
+test('two opens at once cannot both take the last slot (P4-05)', async () => {
+  const key = await newPhoneKey()
+  const { cloud, mailer, billing, clock } = setup(undefined, 100, undefined, { phoneKey: key.privateKey, phoneHosts: parsePhoneHosts('[{"id":"https://lab1.test","slots":[1]}]') })
+  const session = await signUp(cloud, mailer, 'race@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const bought = { id: 'evt_team_r', occurredAt: clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan: 'team', customerId: 'cus' }
+  await cloud.ingestWebhook(JSON.stringify(bought), await billing.sign(JSON.stringify(bought)))
+  const results = await Promise.allSettled([cloud.openPhone(who), cloud.openPhone(who), cloud.openPhone(who)])
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.equal((await cloud.store.phoneSessions.open()).length, 1)
+})
+
+test('heartbeats meter whole minutes and stop the phone at the plan limit (P4-03, P4-04, P4-07)', async () => {
+  const { cloud, clock, who } = await phoneSetup('pro')
+  const phone = await cloud.openPhone(who)
+  clock.t += 60_000
+  assert.deepEqual(await beat(cloud, phone.uiToken, phone), { ok: true, minutesLeft: 299 })
+  clock.t += 30_000
+  assert.deepEqual(await beat(cloud, phone.uiToken, phone), { ok: true, minutesLeft: 298 })
+  assert.equal((await cloud.entitlements(who)).usage.phoneMinutes, 2)
+  // 298 more minutes of beats use the rest up. Tokens last 15 minutes, so the browser refreshes them on the way.
+  let token = phone.uiToken
+  let reply: Awaited<ReturnType<typeof beat>> = { ok: true, minutesLeft: 298 }
+  for (let i = 0; i < 298 && reply.ok; i += 10) {
+    clock.t += Math.min(10, 298 - i) * 60_000
+    token = (await cloud.refreshPhone(who, phone.id).catch(() => ({ uiToken: token }))).uiToken
+    reply = await beat(cloud, token, phone)
+  }
+  assert.deepEqual(reply, { ok: false, stop: 'out of minutes', revoke: [phone.id] })
+  assert.deepEqual(await beat(cloud, token, phone), { ok: false, stop: 'out of minutes', revoke: [phone.id] })
+  await assert.rejects(() => cloud.openPhone(who), /No phone minutes left/)
+  // Next month the meter starts again.
+  clock.t = Date.parse('2026-07-01T00:00:01Z')
+  assert.ok(await cloud.openPhone(who))
+})
+
+test('a heartbeat needs a valid token for that host and slot, and the right session (X-02)', async () => {
+  const { cloud, clock, who } = await phoneSetup('team')
+  const phone = await cloud.openPhone(who)
+  await assert.rejects(() => cloud.phoneHeartbeat('Bearer nope', { host: phone.host, phone: phone.slot, state: 'running' }), /refused/)
+  await assert.rejects(() => cloud.phoneHeartbeat(null, { host: phone.host, phone: phone.slot, state: 'running' }), /refused/)
+  await assert.rejects(() => beat(cloud, phone.uiToken, { host: phone.host, slot: phone.slot + 1 }), /another phone/)
+  await assert.rejects(() => beat(cloud, phone.uiToken, { host: 'https://evil.test', slot: phone.slot }), /another phone/)
+  clock.t += 16 * 60_000
+  await assert.rejects(() => beat(cloud, phone.uiToken, phone), /expired/)
+})
+
+test('closing, suspending or going quiet ends billing and tells the lab to stop (P4-03, P4-06)', async () => {
+  const { cloud, clock, who, session } = await phoneSetup('team')
+  const closed = await cloud.openPhone(who)
+  clock.t += 2 * 60_000
+  assert.deepEqual(await cloud.closePhone(who, closed.id), { closed: true, minutes: 2 })
+  assert.deepEqual(await beat(cloud, closed.uiToken, closed), { ok: false, stop: 'closed by you', revoke: [closed.id] })
+  const quiet = await cloud.openPhone(who)
+  clock.t += 20 * 60_000
+  assert.equal(await cloud.phones.reap(), 1)
+  await assert.rejects(() => beat(cloud, quiet.uiToken, quiet), /expired/)
+  assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, quiet.id))?.endReason, 'no heartbeat')
+  // A quiet session is billed to its last beat, not to when it was noticed: the minimum of one minute here.
+  const used = (await cloud.entitlements(who)).usage.phoneMinutes
+  assert.equal(used, 3)
+  const live = await cloud.openPhone(who)
+  await cloud.suspend('admin-secret', who.workspace.id, 'abuse')
+  assert.deepEqual(await beat(cloud, live.uiToken, live), { ok: false, stop: 'workspace stopped', revoke: [live.id] })
+  await assert.rejects(async () => cloud.openPhone(await cloud.principalFromToken(session.token)), /suspended/)
+})
+
+test('the public keys are served for the labs and the phone routes check the session', async () => {
+  const { cloud, who, key } = await phoneSetup('pro')
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const keys = (await (await call('/.well-known/sideglass-phone-keys.json')).json()) as { keys: { x: string }[] }
+  assert.equal(keys.keys[0].x, key.publicX)
+  assert.equal((await call('/v1/workspaces/current/phones', { method: 'POST' })).status, 401)
+  const opened = await call('/v1/workspaces/current/phones', { method: 'POST', headers: { authorization: `Bearer ${(await cloud.createToken(who, 'cli')).token}` } })
+  assert.equal(opened.status, 201)
+  const phone = (await opened.json()) as { id: string; uiToken: string; host: string; slot: number }
+  const beatRes = await call('/cloud/heartbeat', { method: 'POST', headers: { authorization: `Bearer ${phone.uiToken}`, 'content-type': 'application/json' }, body: JSON.stringify({ host: phone.host, phone: phone.slot, state: 'running' }) })
+  assert.equal(beatRes.status, 200)
+  assert.equal(((await beatRes.json()) as { ok: boolean }).ok, true)
+})
+
+test('another workspace cannot refresh or close a phone it did not open (X-01)', async () => {
+  const { cloud, mailer, who } = await phoneSetup('pro')
+  const phone = await cloud.openPhone(who)
+  const other = await cloud.principalFromToken((await signUp(cloud, mailer, 'intruder@example.com')).token)
+  await assert.rejects(() => cloud.refreshPhone(other, phone.id), /has ended/)
+  await assert.rejects(() => cloud.closePhone(other, phone.id), /No such phone session/)
+  assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, phone.id))?.endedAt, null)
 })

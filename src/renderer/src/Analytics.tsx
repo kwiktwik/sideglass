@@ -95,7 +95,7 @@ export function AnalyticsSettings() {
         Send anonymous usage data
       </label>
       <p className="muted">
-        {WHAT} {NEVER} Turning it off also forgets this computer's random install id.
+        {WHAT} {NEVER} Turning it off also forgets this computer’s random install id.
       </p>
       <label className="check">
         <input

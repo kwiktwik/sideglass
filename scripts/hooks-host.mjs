@@ -267,6 +267,7 @@ async function startGate(message) {
   // connect() returns nothing. disconnect() takes the same function.
   signal.connect(onChild)
   const attached = []
+  const reasons = []
   try {
     for (const name of ['zygote64', 'zygote']) {
       try {
@@ -276,10 +277,12 @@ async function startGate(message) {
         attached.push(session)
         process.stderr.write(`Watching ${name} for app starts\n`)
       } catch (error) {
-        process.stderr.write(`${name}: ${error instanceof Error ? error.message : error}\n`)
+        const reason = error instanceof Error ? error.message : String(error)
+        reasons.push(`${name}: ${reason}`)
+        process.stderr.write(`${name}: ${reason}\n`)
       }
     }
-    if (!attached.length) throw new Error('Could not attach to zygote')
+    if (!attached.length) throw new Error(`Could not attach to zygote (${reasons.join('; ')})`)
   } catch (error) {
     signal.disconnect(onChild)
     throw error
