@@ -152,7 +152,7 @@ function Compare({ watch, now, onBaseline }: { watch: Watch; now: number; onBase
           </Empty>
         ) : (
           <>
-            {moved ? <Notice onClose={() => setMoved(false)}>Baseline moved. Alerts now measure against it.</Notice> : null}
+            {moved ? <Notice onClose={() => setMoved(false)}>Baseline moved. Compare now starts from this response.</Notice> : null}
             {baseline.error ? <Notice tone="error">{baseline.error}</Notice> : null}
             <Region resource={compared} retry={reloadCompared} what="the comparison" rows={6}>
               {(comparison) =>

@@ -89,7 +89,7 @@ export interface Watch {
   suggestIgnoreKeys: string[] | null
   createdAt: number
   nextRunAt: number
-  /** The stored response alerts and Compare measure against (KWIK-1132). Null until the first check after the exit moved. */
+  /** The stored response Compare starts from (alerts diff against the previous snapshot) (KWIK-1132). Null until the first check after the exit moved. */
   baselineSnapshotId: string | null
 }
 

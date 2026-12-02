@@ -166,7 +166,7 @@ export interface Watch {
   suggestionSent: boolean
   /** Legacy: the previous response before snapshots. A run turns it into the baseline snapshot and clears it. */
   lastBodyCipher: string | null
-  /** The snapshot alerts and the dashboard measure against. Never pruned while the watch exists. */
+  /** The snapshot Compare starts from (alerts diff against the previous snapshot). Never pruned while the watch exists. */
   baselineSnapshotId: string | null
 }
 
