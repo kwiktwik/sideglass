@@ -50,6 +50,13 @@
       "when": 1796034673759,
       "tag": "0006_phone_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796214669952,
+      "tag": "0007_watch_snapshots",
+      "breakpoints": true
     }
   ]
 }

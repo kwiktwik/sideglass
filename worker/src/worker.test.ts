@@ -1279,7 +1279,7 @@ test('the desktop token mints a one-time link to the watches page, which lists c
   assert.deepEqual({ channels: overview.alerts.channels, sentDay: overview.alerts.sentDay }, { channels: 1, sentDay: 1 })
   // A watch that is paused after failing counts once, as paused, never also as failing.
   const watchId = board.watches[0].id
-  await cloud.store.runs.add({ id: 'run_fail', watchId, workspaceId: who.workspace.id, at: clock.t + 1, status: 401, bytes: 0, error: null, diff: null, exit: null })
+  await cloud.store.runs.add({ id: 'run_fail', watchId, workspaceId: who.workspace.id, at: clock.t + 1, status: 401, bytes: 0, error: null, diff: null, exit: null, snapshotId: null })
   assert.equal((await read<{ watches: { failing: number } }>('/v1/workspaces/current/overview')).watches.failing, 1)
   await patchWatch(cloud, who.workspace.id, watchId, { paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers.' })
   assert.deepEqual((await read<{ watches: { failing: number; paused: number } }>('/v1/workspaces/current/overview')).watches, { total: 1, active: 0, paused: 1, failing: 0 })
@@ -2612,6 +2612,9 @@ const ROUTES: Record<string, Isolation> = {
   'DELETE /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/resume': { byId: 'watch' },
   'GET /v1/workspaces/current/watches/:id/runs': { byId: 'watch' },
+  'GET /v1/workspaces/current/watches/:id/snapshots': { byId: 'watch' },
+  'GET /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
+  'POST /v1/workspaces/current/watches/:id/baseline': { byId: 'watch' },
   'PUT /v1/workspaces/current/watches/:id/country': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
@@ -2682,6 +2685,192 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
 })
 
 
+/** A scheduled-setup watch that answers `body()` and is run by hand, one check a minute apart. */
+async function snapshotWatch(ignoreKeys: string[] = ['timestamp']) {
+  let body = '{}'
+  const setupResult = scheduledSetup(async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }))
+  const { cloud, mailer, clock } = setupResult
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, `snap${Math.random().toString(36).slice(2)}@example.com`)).token)
+  const { id } = await cloud.createWatch(who, { name: 'snap', request: { method: 'GET', url: 'https://api.example.com/snap', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys })
+  const check = async (next: string) => {
+    body = next
+    clock.t += 60_000
+    await patchWatch(cloud, who.workspace.id, id, { nextRunAt: clock.t })
+    await cloud.runWatchAlarm(who.workspace.id, id, clock.t)
+  }
+  return { ...setupResult, who, id, check, ws: who.workspace.id }
+}
+
+test('snapshots: 3 checks with 2 changes keep 3 bodies, repeats keep none, and compare returns both bodies and the diff', async () => {
+  const { cloud, who, id, check, bucket } = await snapshotWatch()
+  await check('{"price":1,"token":"abcdefghijklmnop","timestamp":1}')
+  await check('{"price":1,"token":"abcdefghijklmnop","timestamp":2}') // only an ignored key moved
+  await check('{"price":2,"token":"abcdefghijklmnop","timestamp":3}')
+  await check('{"price":2,"token":"abcdefghijklmnop","timestamp":4}')
+  await check('{"price":3,"token":"zyxwvutsrqponmlk","timestamp":5}')
+  const list = await cloud.listSnapshots(who, id)
+  assert.equal(list.snapshots.length, 3)
+  assert.equal(bucket.objects.size, 3)
+  assert.equal(list.snapshots.at(-1)?.id, list.baselineSnapshotId)
+  assert.equal(list.snapshots[0].id, list.latestSnapshotId)
+  // Bodies are encrypted at rest, in R2 and in D1.
+  for (const object of bucket.objects.values()) assert.ok(!object.value.includes('price'))
+  assert.ok(!JSON.stringify(rows(cloud, 'watch_snapshots')).includes('abcdefghijklmnop'))
+
+  const runs = await cloud.listRuns(who, id)
+  assert.equal(runs.length, 5)
+  assert.ok(runs.every((run) => run.snapshotId))
+  assert.equal(new Set(runs.map((run) => run.snapshotId)).size, 3)
+
+  const both = await cloud.compareSnapshots(who, id)
+  assert.equal(both.from.id, list.baselineSnapshotId)
+  assert.equal(both.to.id, list.latestSnapshotId)
+  assert.equal(JSON.parse(both.from.body).price, 1)
+  assert.equal(JSON.parse(both.to.body).price, 3)
+  assert.equal(both.diff?.kind, 'json')
+  const paths = both.diff?.kind === 'json' ? both.diff.changes.map((change) => change.path) : []
+  assert.deepEqual(paths, ['price', 'token'])
+  // Credentials are masked in both bodies and in the diff.
+  assert.ok(!JSON.stringify(both).includes('abcdefghijklmnop') && !JSON.stringify(both).includes('zyxwvutsrqponmlk'))
+  assert.match(JSON.parse(both.to.body).token, /•/)
+})
+
+test('snapshots: the baseline moves on request, and pruning keeps the baseline and the latest only', async () => {
+  const { cloud, who, id, check, bucket, clock, ws } = await snapshotWatch()
+  for (const price of [1, 2, 3, 4]) await check(`{"price":${price}}`)
+  const { snapshots, baselineSnapshotId } = await cloud.listSnapshots(who, id)
+  assert.equal(snapshots.length, 4)
+  const [latest, third, second, first] = snapshots
+  assert.equal(baselineSnapshotId, first.id)
+  await assert.rejects(() => cloud.setBaseline(who, id, 'snap_nope'), /No such snapshot/)
+  await cloud.setBaseline(who, id, second.id)
+  assert.equal((await cloud.compareSnapshots(who, id)).from.id, second.id)
+  // A run's whole-row write must not undo the move.
+  await check('{"price":5}')
+  assert.equal((await cloud.getWatch(who, id)).baselineSnapshotId, second.id)
+
+  clock.t += 400 * 86_400_000
+  await cloud.cron(CRONS.hourly, clock.t)
+  const kept = (await cloud.listSnapshots(who, id)).snapshots.map((snapshot) => snapshot.id)
+  assert.equal(kept.length, 2)
+  assert.ok(kept.includes(second.id), 'baseline kept')
+  assert.ok(![first.id, third.id, latest.id].some((gone) => kept.includes(gone)), 'the rest went')
+  assert.equal(bucket.objects.size, 2)
+  await assert.rejects(() => cloud.compareSnapshots(who, id, first.id), /No such snapshot/)
+})
+
+test('snapshots: a body that returns keeps its object until the last snapshot using it goes', async () => {
+  const { cloud, who, id, check, bucket, clock } = await snapshotWatch()
+  await check('{"v":"a"}')
+  await check('{"v":"b"}')
+  await check('{"v":"a"}')
+  const { snapshots } = await cloud.listSnapshots(who, id)
+  assert.equal(snapshots.length, 3)
+  // Two rows, one object: 'a' and 'b'.
+  assert.equal(bucket.objects.size, 2)
+  clock.t += 400 * 86_400_000
+  await cloud.cron(CRONS.hourly, clock.t)
+  // Baseline (a, first) and latest (a, third) stay; b goes.
+  assert.equal(bucket.objects.size, 1)
+  assert.equal((await cloud.listSnapshots(who, id)).snapshots.length, 2)
+  assert.equal(JSON.parse((await cloud.compareSnapshots(who, id)).to.body).v, 'a')
+})
+
+test('snapshots: a watch from before snapshots turns its last body into the baseline', async () => {
+  const { cloud, who, id, check, ws } = await snapshotWatch()
+  await patchWatch(cloud, ws, id, { lastBodyCipher: await (await import('./crypto')).encryptText('test-master-key', who.workspace.wrappedKey, '{"legacy":true}') })
+  await check('{"legacy":false}')
+  const { snapshots, baselineSnapshotId } = await cloud.listSnapshots(who, id)
+  assert.equal(snapshots.length, 2)
+  assert.equal(JSON.parse((await cloud.compareSnapshots(who, id, baselineSnapshotId ?? undefined)).from.body).legacy, true)
+  assert.equal((await watchRow(cloud, ws, id)).lastBodyCipher, null)
+})
+
+test('snapshots: workspace B cannot read A\'s snapshots, even through its own watch, and removing a watch removes its objects', async () => {
+  const { cloud, mailer, who: whoA, id, check, bucket } = await snapshotWatch()
+  await check('{"secret":"alice-body"}')
+  await check('{"secret":"alice-body-2"}')
+  const snapshotA = (await cloud.listSnapshots(whoA, id)).snapshots[0].id
+  const whoB = await cloud.principalFromToken((await signUp(cloud, mailer, 'bob@b.example')).token)
+  const own = await cloud.createWatch(whoB, { name: 'bob', request: { method: 'GET', url: 'https://api.example.com/b', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await assert.rejects(() => cloud.listSnapshots(whoB, id), /No such watch/)
+  await assert.rejects(() => cloud.compareSnapshots(whoB, id), /No such watch/)
+  await assert.rejects(() => cloud.compareSnapshots(whoB, own.id, snapshotA), /No such snapshot|no snapshots/)
+  await assert.rejects(() => cloud.setBaseline(whoB, own.id, snapshotA), /No such snapshot/)
+  await assert.rejects(() => cloud.setBaseline(whoB, id, snapshotA), /No such watch/)
+  assert.equal((await cloud.getWatch(whoA, id)).baselineSnapshotId !== snapshotA, true)
+
+  await cloud.removeWatch(whoA, id)
+  assert.equal(bucket.objects.size, 0)
+  assert.equal(rows(cloud, 'watch_snapshots').length, 0)
+})
+
+test('snapshots: deleting the account removes the R2 objects', async () => {
+  const { cloud, who, check, bucket, queue, clock } = await snapshotWatch()
+  await check('{"n":1}')
+  await check('{"n":2}')
+  assert.equal(bucket.objects.size, 2)
+  const { dueAt } = await cloud.requestDeletion(who)
+  clock.t = dueAt + 1
+  await cloud.cron(CRONS.hourly, clock.t)
+  assert.equal(await cloud.purgeUser(queue[0].userId), true)
+  assert.equal(bucket.objects.size, 0)
+  assert.equal(rows(cloud, 'watch_snapshots').length, 0)
+})
+
+test('snapshots: pruning keeps a snapshot that a run still inside the history points at, and drops an unreferenced one', async () => {
+  // scheduledSetup runs with plans off, so history is the team plan's 365 days.
+  const { cloud, who, id, check, clock } = await snapshotWatch()
+  const day = 86_400_000
+  const start = clock.t
+  await check('{"v":"a"}') // baseline
+  clock.t = start + day
+  await check('{"v":"c"}') // old, and no run inside the history points at it
+  clock.t = start + 2 * day
+  await check('{"v":"b"}') // old, but a run inside the history still points at it
+  clock.t = start + 400 * day
+  await check('{"v":"b"}')
+  clock.t = start + 401 * day
+  await check('{"v":"d"}') // latest
+  const all = (await cloud.listSnapshots(who, id)).snapshots
+  const idOf = async (v: string) => {
+    for (const snapshot of all) if (JSON.parse((await cloud.compareSnapshots(who, id, snapshot.id, snapshot.id)).from.body).v === v) return snapshot.id
+    throw new Error(`no snapshot ${v}`)
+  }
+  const [a, b, c, d] = [await idOf('a'), await idOf('b'), await idOf('c'), await idOf('d')]
+  clock.t = start + 420 * day
+  await cloud.cron(CRONS.hourly, clock.t)
+  const kept = new Set((await cloud.listSnapshots(who, id)).snapshots.map((snapshot) => snapshot.id))
+  assert.deepEqual([...kept].sort(), [a, b, d].sort())
+  assert.ok(!kept.has(c))
+  const runs = await cloud.listRuns(who, id)
+  assert.equal(runs.length, 2)
+  for (const run of runs) {
+    assert.ok(run.snapshotId && kept.has(run.snapshotId), 'every listed run opens')
+    await cloud.compareSnapshots(who, id, run.snapshotId)
+  }
+})
+
+test('snapshots: a stale copy of the watch row cannot move the baseline back, and removing a watch deletes objects before the row', async () => {
+  const { cloud, who, id, check, ws, bucket } = await snapshotWatch()
+  await check('{"v":1}')
+  await check('{"v":2}')
+  const stale = await watchRow(cloud, ws, id)
+  const second = (await cloud.listSnapshots(who, id)).snapshots[0].id
+  await cloud.setBaseline(who, id, second)
+  await cloud.store.watches.put({ ...stale, nextRunAt: 0 })
+  assert.equal((await watchRow(cloud, ws, id)).baselineSnapshotId, second)
+  const real = bucket.delete.bind(bucket)
+  bucket.delete = async () => {
+    throw new Error('r2 down')
+  }
+  await assert.rejects(() => cloud.removeWatch(who, id), /r2 down/)
+  assert.ok(await cloud.store.watches.get(ws, id), 'watch still there to retry')
+  bucket.delete = real
+  await cloud.removeWatch(who, id)
+  assert.equal(bucket.objects.size, 0)
+})
+
 /** A relay for each country that answers with that country's price and the IP it used. */
 function fakeExits(countries: string[], seen: { url: string; country: string }[] = []) {
   const price: Record<string, { amount: number; currency: string }> = { IN: { amount: 199, currency: 'INR' }, US: { amount: 2.99, currency: 'USD' }, DE: { amount: 2.99, currency: 'USD' } }
@@ -2712,12 +2901,19 @@ test('a watch calls from its chosen country and every run records the exit used 
   assert.deepEqual(run.exit, { country: 'IN', ip: '198.51.100.1' })
 
   // Moving to another country starts a new baseline instead of reporting the country change as a diff.
+  const inBaseline = (await cloud.listSnapshots(who, made.id)).baselineSnapshotId
   const moved = await cloud.setWatchCountry(who, made.id, 'US')
   assert.equal(moved.country, 'US')
+  assert.equal(moved.baselineSnapshotId, null)
   clock.t += 3600_000
   assert.equal(await cloud.runDue(clock.t), 1)
   const runs = await cloud.listRuns(who, made.id)
   assert.equal(runs[0].diff, null)
+  // The US answer is the new baseline; the IN one stays to compare against.
+  const afterMove = await cloud.listSnapshots(who, made.id)
+  assert.equal(afterMove.snapshots.length, 2)
+  assert.equal(afterMove.baselineSnapshotId, runs[0].snapshotId)
+  assert.notEqual(afterMove.baselineSnapshotId, inBaseline)
   assert.deepEqual(runs[0].exit, { country: 'US', ip: '198.51.100.2' })
 
   // Back to the Worker's own network: no exit recorded.

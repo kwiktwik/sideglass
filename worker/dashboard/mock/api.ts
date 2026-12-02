@@ -53,6 +53,24 @@ const runs = [
   { id: 'r5', at: NOW - 48 * MIN, status: 200, bytes: 4790, error: null, diff: null },
 ]
 
+const snapshots = {
+  baselineSnapshotId: 'snap_1',
+  latestSnapshotId: 'snap_2',
+  snapshots: [
+    { id: 'snap_2', at: NOW - 38 * MIN, sha256: 'b2…', bytes: 4821, status: 200 },
+    { id: 'snap_1', at: NOW - 20 * DAY, sha256: 'a1…', bytes: 4790, status: 200 },
+  ],
+}
+
+const pricesBefore = { plans: [{ id: 'pro', price: 199, currency: 'INR', trialDays: 7 }], banner: { text: 'Try Pro free for 7 days' }, token: 'eyJh••••••••' }
+const pricesAfter = { plans: [{ id: 'pro', price: 249, currency: 'INR', trialDays: 3 }], banner: { text: 'Pro is now ₹249 a month' }, token: 'eyJh••••••••' }
+const comparison = {
+  baselineSnapshotId: 'snap_1',
+  from: { ...snapshots.snapshots[1], body: JSON.stringify(pricesBefore, null, 2) },
+  to: { ...snapshots.snapshots[0], body: JSON.stringify(pricesAfter, null, 2) },
+  diff: { kind: 'json', changes: priceDiff.filter((change) => change.old !== change.new) },
+}
+
 const channels = [
   { id: 'ch_mail', kind: 'email', target: 'alerts@example.com', createdAt: NOW - 10 * DAY, lastError: null, lastErrorAt: null, lastSentAt: NOW - 38 * MIN, lastTestAt: NOW - 10 * DAY, sentLastHour: 1 },
   { id: 'ch_slack', kind: 'slack', target: 'hooks.slack.com/services/…', createdAt: NOW - 4 * DAY, lastError: 'The channel answered 404.', lastErrorAt: NOW - 38 * MIN, lastSentAt: NOW - 26 * HOUR, lastTestAt: null, sentLastHour: 0 },
@@ -90,6 +108,7 @@ function empty(path: string): unknown {
   if (path.endsWith('/alerts')) return { channels: [], sends: [] }
   if (path.endsWith('/tokens')) return { tokens: [] }
   if (path.endsWith('/runs')) return { runs: [] }
+  if (path.endsWith('/snapshots')) return { baselineSnapshotId: null, latestSnapshotId: null, snapshots: [] }
   return full(path)
 }
 
@@ -108,6 +127,8 @@ function full(path: string): unknown {
   if (path.endsWith('/alerts')) return { channels, sends }
   if (path.endsWith('/tokens')) return { tokens }
   if (/\/watches\/[^/]+\/runs$/.test(path)) return { runs }
+  if (/\/watches\/[^/]+\/snapshots$/.test(path)) return snapshots
+  if (/\/watches\/[^/]+\/compare(\?|$)/.test(path)) return comparison
   const watch = /\/watches\/([^/?]+)$/.exec(path)
   if (watch) return watches.find((item) => item.id === watch[1]) ?? null
   if (/\/apps\/[^/?]+$/.test(path)) return app

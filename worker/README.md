@@ -36,7 +36,7 @@ Worker first, which checks the session (no session: `/login?next=…`; no accoun
 | Overview | `/dashboard` | `GET /v1/workspaces/current/overview`, `feed?limit=20`, `board` |
 | Changes | `/dashboard/changes?subject=watch\|app&id=&open=` | `GET /v1/workspaces/current/feed` (cursor `before=<at>_<id>`), `apps/:id` |
 | Watches | `/dashboard/watches?show=all\|changed\|attention\|paused&q=` | `GET /v1/workspaces/current/board` |
-| Watch | `/dashboard/watches/:id?tab=compare\|history\|request` | `watches/:id`, `watches/:id/runs` |
+| Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id`, `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline` |
 | Tracked apps | `/dashboard/changes?subject=app` | the feed, app updates only |
 | Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (webhook URLs masked) |
 | Account | `/dashboard/account?billing=` | `/v1/me`, `tokens`; billing buttons post to `/dashboard/billing*` |
@@ -44,8 +44,9 @@ Worker first, which checks the session (no session: `/login?next=…`; no accoun
 The old `/dashboard/apps/:id` redirects to `/dashboard/changes?subject=app&id=:id`. Sign-in, the magic link,
 welcome, policies, device approval, share links and admin stay server-rendered: they work without the bundle and
 keep their CSRF and fragment handling in one place. They take the dashboard's tokens and Geist fonts from
-`/dashboard/static`. Compare shows the latest recorded diff until snapshots land (KWIK-1132); "Calls from" is
-Sideglass Cloud only until KWIK-1130.
+`/dashboard/static`. Compare picks any two stored responses (baseline against latest by default), shows both
+masked bodies and the field diff, and can set either as the baseline (KWIK-1132). Moving a watch to another
+country drops its baseline, so the next answer starts a new one. "Calls from" is Sideglass Cloud only until KWIK-1130.
 
 ```bash
 pnpm --dir worker/dashboard dev:mock    # fixture API, no account: http://localhost:5173/dashboard/

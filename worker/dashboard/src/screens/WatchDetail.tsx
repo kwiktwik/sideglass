@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { api, type Run, type Watch } from '../api'
-import { ago, bytes, dayHeading, interval, runOutcome, stamp } from '../format'
+import { api, type Comparison, type Run, type Snapshot, type SnapshotList, type Watch } from '../api'
+import { ago, bytes, interval, runOutcome, stamp } from '../format'
 import { Counts, jsonLines, RunDiffLines } from '../ledger'
 import { Link, navigate, useNow, useQueryParam } from '../router'
 import { changesPath } from '../routes'
@@ -77,9 +77,7 @@ export function WatchDetail({ id }: { id: string }) {
       <Tabs label="Watch views" value={tab} tabs={TABS} onChange={(value) => setTab(value, { push: true })} />
       <div id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`} >
         {tab === 'compare' ? (
-          <Region resource={runs} retry={reloadRuns} what="the checks" rows={4}>
-            {({ runs: list }) => <Compare runs={list} watch={data} now={now} />}
-          </Region>
+          <Compare watch={data} now={now} onBaseline={(baselineSnapshotId) => setWatch({ ...data, baselineSnapshotId })} />
         ) : tab === 'history' ? (
           <Region resource={runs} retry={reloadRuns} what="the checks" rows={6} columns={runColumns}>
             {({ runs: list }) => <History runs={list} now={now} columns={runColumns} />}
@@ -133,35 +131,117 @@ function Facts({ watch, now }: { watch: Watch; now: number }) {
 }
 
 /**
- * The newest change as a sheet. Picking any two snapshots needs stored snapshots (KWIK-1132); until then this
- * shows the diff the last changed check recorded, against the check before it, and no pickers.
+ * Two stored responses side by side (KWIK-1132): by default the baseline against the latest, with pickers for
+ * any two, the fields that differ, and Set as baseline. Bodies come back with credentials masked.
  */
-function Compare({ runs, watch, now }: { runs: Run[]; watch: Watch; now: number }) {
-  const changed = runs.find((run) => run.diff)
-  if (!changed) {
-    return (
-      <Empty title="No change found yet" tight action={<Link to={changesPath('watch', watch.id)} className="btn btn-card">See its change feed</Link>}>
-        {runs.length ? `${runs.length} checks so far, each answered the same as the one before.` : `The first check is ${ago(watch.nextRunAt, now)}.`}
-      </Empty>
-    )
-  }
-  const previous = runs.slice(runs.indexOf(changed) + 1).find((run) => !run.error)
-  const counts = changed.diff?.kind === 'json' ? jsonLines(changed.diff.changes) : null
+function Compare({ watch, now, onBaseline }: { watch: Watch; now: number; onBaseline: (snapshotId: string) => void }) {
+  const [from, setFrom] = useQueryParam('from')
+  const [to, setTo] = useQueryParam('to')
+  const [list, reloadList] = useResource(() => api.snapshots(watch.id), [watch.id])
+  const ready = list.state === 'ready' && list.data.snapshots.length > 0
+  const [compared, reloadCompared] = useResource<Comparison | null>(() => (ready ? api.compare(watch.id, from, to) : Promise.resolve(null)), [watch.id, from, to, ready])
+  const baseline = useAction()
+  const [moved, setMoved] = useState(false)
+
   return (
-    <section className="sheet" aria-labelledby="change">
-      <div className="sheet-head">
-        <div>
-          <h2 id="change">{dayHeading(changed.at, now) === 'Today' ? `Changed today at ${whenLabel(changed.at, now)}` : `Changed ${stamp(changed.at)}`}</h2>
-          <p className="sub">
-            {previous ? `Against the check at ${stamp(previous.at)}.` : 'Against the check before it.'}
-            {changed.status !== null && previous?.status === changed.status ? ` Status ${changed.status} both times.` : changed.status !== null ? ` Status ${changed.status}.` : ''}
-          </p>
-        </div>
-        {counts ? <Counts {...counts} /> : null}
-        <span className="stamp">Changed</span>
+    <Region resource={list} retry={reloadList} what="the stored responses" rows={4}>
+      {(snapshots) =>
+        !snapshots.snapshots.length ? (
+          <Empty title="No responses stored yet" tight action={<Link to={changesPath('watch', watch.id)} className="btn btn-card">See its change feed</Link>}>
+            {watch.paused ? 'The watch is paused. Its first check after resuming saves the baseline.' : `The first check saves the baseline. It is ${ago(watch.nextRunAt, now)}.`}
+          </Empty>
+        ) : (
+          <>
+            {moved ? <Notice onClose={() => setMoved(false)}>Baseline moved. Compare now starts from this response.</Notice> : null}
+            {baseline.error ? <Notice tone="error">{baseline.error}</Notice> : null}
+            <Region resource={compared} retry={reloadCompared} what="the comparison" rows={6}>
+              {(comparison) =>
+                comparison ? (
+                  <ComparisonSheet
+                    list={snapshots}
+                    comparison={comparison}
+                    now={now}
+                    onPick={(side, id) => (side === 'from' ? setFrom(id) : setTo(id))}
+                    busy={baseline.busy}
+                    onBaseline={(snapshotId) =>
+                      baseline.run(async () => {
+                        await api.setBaseline(watch.id, snapshotId)
+                        onBaseline(snapshotId)
+                        setMoved(true)
+                        reloadList()
+                        reloadCompared()
+                      })
+                    }
+                  />
+                ) : null
+              }
+            </Region>
+          </>
+        )
+      }
+    </Region>
+  )
+}
+
+function snapshotLabel(snapshot: Snapshot, list: SnapshotList): string {
+  const tags = [snapshot.id === list.baselineSnapshotId ? 'baseline' : '', snapshot.id === list.latestSnapshotId ? 'latest' : ''].filter(Boolean)
+  return `${stamp(snapshot.at)} · ${bytes(snapshot.bytes)}${tags.length ? ` · ${tags.join(', ')}` : ''}`
+}
+
+function ComparisonSheet({ list, comparison, now, onPick, onBaseline, busy }: { list: SnapshotList; comparison: Comparison; now: number; onPick: (side: 'from' | 'to', id: string) => void; onBaseline: (snapshotId: string) => void; busy: boolean }) {
+  const { from, to, diff } = comparison
+  const counts = diff?.kind === 'json' ? jsonLines(diff.changes) : null
+  const picker = (side: 'from' | 'to', label: string, selected: string) => (
+    <label className="field grow">
+      {label}
+      <select className="select" value={selected} onChange={(event) => onPick(side, event.target.value)}>
+        {list.snapshots.map((snapshot) => (
+          <option key={snapshot.id} value={snapshot.id}>
+            {snapshotLabel(snapshot, list)}
+          </option>
+        ))}
+      </select>
+    </label>
+  )
+  const pane = (title: string, snapshot: Snapshot & { body: string }) => (
+    <div>
+      <div className="pane-head">
+        {title}: {whenLabel(snapshot.at, now)}
+        {snapshot.status !== null ? ` · status ${snapshot.status}` : ''} · {bytes(snapshot.bytes)}
       </div>
-      <RunDiffLines diff={changed.diff} />
-    </section>
+      <pre className="req body">{snapshot.body}</pre>
+      <div className="sheet-foot">
+        {snapshot.id === list.baselineSnapshotId ? (
+          <span className="sub">This is the baseline.</span>
+        ) : (
+          <button type="button" className="btn btn-card" aria-busy={busy} disabled={busy} onClick={() => onBaseline(snapshot.id)}>
+            Set as baseline
+          </button>
+        )}
+      </div>
+    </div>
+  )
+  return (
+    <>
+      <form className="add head--section" aria-label="Pick two responses" onSubmit={(event) => event.preventDefault()}>
+        {picker('from', 'Compare', from.id)}
+        {picker('to', 'with', to.id)}
+      </form>
+      <section className="sheet" aria-labelledby="compare-head">
+        <div className="sheet-head">
+          <div>
+            <h2 id="compare-head">{from.id === comparison.baselineSnapshotId && to.id === list.latestSnapshotId ? 'Baseline against the latest response' : 'Two stored responses'}</h2>
+            <p className="sub">{diff ? 'Ignored fields are left out of the difference.' : 'No differences, ignored fields aside.'}</p>
+          </div>
+          {counts ? <Counts {...counts} /> : null}
+        </div>
+        <RunDiffLines diff={diff} />
+        <div className="shots">
+          {pane('Before', from)}
+          {pane('After', to)}
+        </div>
+      </section>
+    </>
   )
 }
 

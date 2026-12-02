@@ -106,6 +106,7 @@ a.name:hover { text-decoration: underline; text-decoration-color: var(--color-ac
 .counts b { font-family: var(--font-outlier); font-weight: 500; color: var(--color-ink); }
 .ln-path { color: var(--color-muted); }
 .req { font-family: var(--font-outlier); font-size: var(--text-xs); line-height: 1.9; padding: var(--space-md) var(--space-lg); overflow-wrap: anywhere; }
+pre.body { margin: 0; max-height: 28rem; overflow: auto; white-space: pre-wrap; }
 .shots { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .shots > div + div { border-left: 1px solid var(--color-rule); }
 .pane-head { padding: var(--space-xs) var(--space-lg); font-size: var(--text-sm); color: var(--color-muted); border-bottom: 1px solid var(--color-rule); }

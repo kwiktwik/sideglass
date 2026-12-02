@@ -89,6 +89,8 @@ export interface Watch {
   suggestIgnoreKeys: string[] | null
   createdAt: number
   nextRunAt: number
+  /** The stored response Compare starts from (alerts diff against the previous snapshot) (KWIK-1132). Null until the first check after the exit moved. */
+  baselineSnapshotId: string | null
 }
 
 export interface WatchSummary extends Watch {
@@ -111,6 +113,32 @@ export interface Run {
   status: number | null
   bytes: number
   error: string | null
+  diff: RunDiff
+  /** The stored response this check matched or made. Null when the check got no usable answer. */
+  snapshotId: string | null
+}
+
+/** One distinct stored response of a watch (KWIK-1132). */
+export interface Snapshot {
+  id: string
+  at: number
+  sha256: string
+  bytes: number
+  status: number | null
+}
+
+/** Newest first. */
+export interface SnapshotList {
+  baselineSnapshotId: string | null
+  latestSnapshotId: string | null
+  snapshots: Snapshot[]
+}
+
+/** Two stored responses with credentials masked, and the diff between them (null when they match, ignored keys aside). */
+export interface Comparison {
+  baselineSnapshotId: string | null
+  from: Snapshot & { body: string }
+  to: Snapshot & { body: string }
   diff: RunDiff
 }
 
@@ -172,6 +200,16 @@ export const api = {
   board: () => request<{ watches: WatchSummary[] }>(`${WS}/board`),
   watch: (id: string) => request<Watch>(`${WS}/watches/${encodeURIComponent(id)}`),
   runs: (id: string) => request<{ runs: Run[] }>(`${WS}/watches/${encodeURIComponent(id)}/runs`),
+  snapshots: (id: string) => request<SnapshotList>(`${WS}/watches/${encodeURIComponent(id)}/snapshots`),
+  /** Empty ids leave the choice to the worker: the baseline against the latest. */
+  compare: (id: string, from: string, to: string) => {
+    const params = new URLSearchParams()
+    if (from) params.set('from', from)
+    if (to) params.set('to', to)
+    const query = params.toString()
+    return request<Comparison>(`${WS}/watches/${encodeURIComponent(id)}/compare${query ? `?${query}` : ''}`)
+  },
+  setBaseline: (id: string, snapshotId: string) => request<{ baselineSnapshotId: string }>(`${WS}/watches/${encodeURIComponent(id)}/baseline`, { method: 'POST', body: { snapshotId } }),
   resumeWatch: (id: string) => request<Watch>(`${WS}/watches/${encodeURIComponent(id)}/resume`, { method: 'POST', body: {} }),
   removeWatch: (id: string) => request<{ removed: true }>(`${WS}/watches/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   feed: (query: { subject?: string; id?: string; before?: string; limit?: number }) => {

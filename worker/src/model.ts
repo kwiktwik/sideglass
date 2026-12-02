@@ -164,8 +164,23 @@ export interface Watch {
   streak: number
   suggestIgnoreKeys: string[] | null
   suggestionSent: boolean
-  /** Previous response, encrypted, so the next run can diff without keeping the text in the clear. */
+  /** Legacy: the previous response before snapshots. A run turns it into the baseline snapshot and clears it. */
   lastBodyCipher: string | null
+  /** The snapshot Compare starts from (alerts diff against the previous snapshot). Never pruned while the watch exists. */
+  baselineSnapshotId: string | null
+}
+
+/** One distinct response of a watch. The body is encrypted in R2 (r2Key), or in bodyCipher when no bucket is bound. */
+export interface WatchSnapshot {
+  id: string
+  watchId: string
+  workspaceId: string
+  at: number
+  sha256: string
+  bytes: number
+  status: number | null
+  r2Key: string | null
+  bodyCipher: string | null
 }
 
 export interface JsonChange {
@@ -187,6 +202,8 @@ export interface WatchRun {
   diff: RunDiff
   /** The exit the run left from: country, and the IP the relay saw. Null when it went out directly. */
   exit: { country: string; ip: string | null } | null
+  /** The snapshot this run's response matched or created. Null for a run that got no usable response. */
+  snapshotId: string | null
 }
 
 export interface AlertChannel {

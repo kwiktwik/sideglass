@@ -85,6 +85,7 @@ const bodies = {
   legal: z.object({ legal: anything }),
   link: z.object({ link: text }),
   analysis: z.object({ packageName: anything, fileNames: anything, confirmedRight: anything, facts: anything }),
+  baseline: z.object({ snapshotId: anything }),
   channel: z.object({ kind: anything, target: anything }),
   share: z.object({ title: anything, calls: anything }),
   reason: z.object({ reason: text }),
@@ -439,6 +440,9 @@ app.get(`${ws}/overview`, async (c) => json(await cloudOf(c).overview(who(c))))
 app.get(`${ws}/board`, async (c) => json({ watches: await cloudOf(c).watchSummaries(who(c)) }))
 app.get(`${ws}/feed`, async (c) => json(await cloudOf(c).feed(who(c), { subject: c.req.query('subject'), id: c.req.query('id'), before: c.req.query('before'), limit: Number(c.req.query('limit') ?? 50) })))
 app.get(`${ws}/alerts`, async (c) => json(await cloudOf(c).alertsView(who(c))))
+app.get(`${ws}/watches/:id/snapshots`, async (c) => json(await cloudOf(c).listSnapshots(who(c), c.req.param('id'))))
+app.get(`${ws}/watches/:id/compare`, async (c) => json(await cloudOf(c).compareSnapshots(who(c), c.req.param('id'), c.req.query('from'), c.req.query('to'))))
+app.post(`${ws}/watches/:id/baseline`, async (c) => json(await cloudOf(c).setBaseline(who(c), c.req.param('id'), (await body(c, bodies.baseline)).snapshotId)))
 app.get(`${ws}/changes`, async (c) => json({ changes: await cloudOf(c).listChanges(who(c), Number(c.req.query('since') ?? 0)) }))
 app.get(`${ws}/channels`, async (c) => json({ channels: await cloudOf(c).listChannels(who(c)) }))
 app.delete(`${ws}/channels/:id`, async (c) => json(await cloudOf(c).removeChannel(who(c), c.req.param('id'))))
