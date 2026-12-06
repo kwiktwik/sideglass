@@ -134,6 +134,17 @@ pnpm --dir worker deploy:dry      # bundles to worker/dist, uploads nothing
 pnpm --dir worker exec wrangler deploy
 ```
 
+Pushes to `main` deploy through Cloudflare Workers Builds (`sideglass-worker` → Settings → Builds, repo
+`kwiktwik/sideglass`, root `/`), like `thecurio-auth`:
+
+| Setting | Value |
+|---|---|
+| Build command | `pnpm install --frozen-lockfile --filter sideglass-worker --filter sideglass-dashboard` |
+| Deploy command | `pnpm --dir worker deploy:prod` (dashboard build, remote D1 migrations, `wrangler deploy`) |
+| Watch paths | `worker/*`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` |
+
+The build's API token needs D1 edit as well as Workers edit, for the migrations.
+
 It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins. The desktop app moves an account saved on the workers.dev address to the custom domain when it loads it.
 
 ## Secrets and variables
