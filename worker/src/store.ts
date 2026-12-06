@@ -225,6 +225,8 @@ export interface Store {
     add(alert: HeldAlert): Promise<void>
     /** Soonest first. */
     list(workspaceId: string): Promise<HeldAlert[]>
+    /** Held alerts about one watch or app (subjectId, else watchId), still waiting. */
+    countForSubject(workspaceId: string, key: string): Promise<number>
     /** Scheduled: removes and returns every held alert whose quiet hours are over. */
     takeReady(now: number): Promise<HeldAlert[]>
   }
@@ -518,8 +520,12 @@ export function d1Store(binding: D1Database): Store {
         }
         return rows.sort((a, b) => a.at - b.at).map(toChange)
       },
-      byIds: async (workspaceId, ids) =>
-        ids.length ? (await db.select().from(t.changeEvents).where(and(eq(t.changeEvents.workspaceId, workspaceId), inArray(t.changeEvents.id, ids.slice(0, 90))))).map(toChange) : [],
+      byIds: async (workspaceId, ids) => {
+        // D1 binds at most 100 parameters a statement: look the ids up in chunks.
+        const out: ChangeEvent[] = []
+        for (let i = 0; i < ids.length; i += 90) out.push(...(await db.select().from(t.changeEvents).where(and(eq(t.changeEvents.workspaceId, workspaceId), inArray(t.changeEvents.id, ids.slice(i, i + 90))))).map(toChange))
+        return out
+      },
       add: async (change) => {
         await db.insert(t.changeEvents).values(rowFor(t.changeEvents, change))
       },
@@ -699,6 +705,11 @@ export function d1Store(binding: D1Database): Store {
         await db.insert(t.heldAlerts).values(rowFor(t.heldAlerts, alert))
       },
       list: (workspaceId) => db.select().from(t.heldAlerts).where(eq(t.heldAlerts.workspaceId, workspaceId)).orderBy(asc(t.heldAlerts.notBefore), asc(sql`rowid`)),
+      countForSubject: async (workspaceId, key) => {
+        const subject = or(eq(t.heldAlerts.subjectId, key), and(sql`${t.heldAlerts.subjectId} is null`, eq(t.heldAlerts.watchId, key)))
+        const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.heldAlerts).where(and(eq(t.heldAlerts.workspaceId, workspaceId), subject))
+        return Number(row?.n ?? 0)
+      },
       takeReady: async (now) => db.delete(t.heldAlerts).where(lte(t.heldAlerts.notBefore, now)).returning(),
     },
 

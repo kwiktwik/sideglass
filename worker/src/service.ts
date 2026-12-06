@@ -2491,8 +2491,9 @@ export class CloudService {
     const previous = await this.snapshotBody(workspace, latest)
     const diff = diffBody(previous, kept, watch.ignoreKeys)
     await this.noteDiff(workspace, watch, diff, latest.status, response.status)
-    // A new snapshot only when the response differs from the last one, ignore keys aside.
-    const current = diff ? await this.saveSnapshot(workspace, watch, kept, response.status, now) : latest
+    // A new snapshot when the response differs from the last one (ignore keys aside), or its status class moved.
+    const statusMoved = movedClass(latest.status, response.status)
+    const current = diff || statusMoved ? await this.saveSnapshot(workspace, watch, kept, response.status, now) : latest
     await this.finishRun(watch, now, response.status, bytes, null, diff, exit, current.id)
     watch.nextRunAt = now + watch.everySeconds * 1000
   }
@@ -2501,6 +2502,12 @@ export class CloudService {
     if (!diff) {
       watch.streak = 0
       watch.streakPaths = null
+      // The same body under another status class (a 200 that is now a 404) is still a change.
+      if (movedClass(statusBefore, statusAfter)) {
+        const summary = `${watch.name}: status ${statusBefore} → ${statusAfter}, same body`
+        const change = await this.addChange(workspace.id, 'watch', watch.id, 'response', summary, null, [`- status ${statusBefore}`, `+ status ${statusAfter}`], watchSeverity({ type: 'response', statusBefore, statusAfter }))
+        await this.deliver(workspace, change, watch.name, watch.id)
+      }
       return
     }
     const paths = diffPaths(diff)
@@ -2537,11 +2544,14 @@ export class CloudService {
     await this.deliver(workspace, change, watch.name, watch.id)
   }
 
-  /** Any answer that is not a 5xx or a 429 ends a failing streak; one that alerted gets a recovery alert. */
+  /**
+   * Any answer that is not a 5xx or a 429 ends a failing streak, so a later outage alerts again. Only a 2xx
+   * is a good run: after a streak that alerted, it sends `watch-recovered`. A 401, 403 or 404 does not.
+   */
   private async noteAnswered(workspace: Workspace, watch: Watch, status: number): Promise<void> {
     const streak = watch.failStreak ?? 0
     watch.failStreak = 0
-    if (streak < FAIL_ALERT_RUNS) return
+    if (streak < FAIL_ALERT_RUNS || status < 200 || status >= 300) return
     const summary = `${watch.name}: answering again (${status}) after ${streak} failed runs`
     const change = await this.addChange(workspace.id, 'watch', watch.id, 'watch-recovered', summary, null, { status }, watchSeverity({ type: 'watch-recovered' }))
     await this.deliver(workspace, change, watch.name, watch.id)
@@ -2665,10 +2675,10 @@ export class CloudService {
     const rule = rules.find((item) => item.subjectId === change.subjectId) ?? rules.find((item) => item.subjectId === '*')
     if (rule && rule.changeTypes.length && !rule.changeTypes.includes(change.type)) return
     if (rule && !atLeast(change.severity, rule.minSeverity)) return
-    const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
-    const max = rule?.maxPerHour ?? (await this.limitsOf(view.plan)).alertsPerHour
+    const max = await this.capFor(workspace, rule)
     const key = watchId ?? change.subjectId
-    const recent = await this.store.alertSends.countForSubject(workspace.id, key, this.now() - 3600_000)
+    // Held alerts count too, so quiet hours cannot pile up more than the cap.
+    const recent = (await this.store.alertSends.countForSubject(workspace.id, key, this.now() - 3600_000)) + (await this.store.held.countForSubject(workspace.id, key))
     if (recent >= max) return
     const quiet = rule ? quietUntil(rule.quietStart, rule.quietEnd, this.now()) : null
     for (const channel of routeChannels(await this.store.channels.list(workspace.id), rule, change.severity)) {
@@ -2716,6 +2726,12 @@ export class CloudService {
     }
   }
 
+  /** Alerts an hour for one watch or app: the rule's cap, else the plan's. */
+  private async capFor(workspace: Workspace, rule: AlertRule | undefined): Promise<number> {
+    if (rule) return rule.maxPerHour
+    return (await this.limitsOf(foldBilling(await this.store.notices.list(workspace.id), this.now()).plan)).alertsPerHour
+  }
+
   /** The watch's name or the app's package, for an alert. */
   private async subjectName(workspaceId: string, change: ChangeEvent): Promise<string> {
     if (change.subject === 'watch') return (await this.store.watches.get(workspaceId, change.subjectId))?.name ?? 'A removed watch'
@@ -2738,6 +2754,15 @@ export class CloudService {
       }
       // Rendered from the stored change, so a held alert carries the same link and lines as one sent at once.
       const [change] = alert.changeId ? await this.store.changes.byIds(alert.workspaceId, [alert.changeId]) : []
+      // The hourly cap still holds when quiet hours end: past it, the alert is dropped as deliver drops it.
+      const key = alert.subjectId ?? alert.watchId
+      if (key && change) {
+        const workspace = await this.store.workspaces.byId(alert.workspaceId)
+        if (!workspace) continue
+        const rules = (await this.store.rules.list(alert.workspaceId)).filter((rule) => rule.subject === change.subject)
+        const rule = rules.find((item) => item.subjectId === change.subjectId) ?? rules.find((item) => item.subjectId === '*')
+        if ((await this.store.alertSends.countForSubject(alert.workspaceId, key, now - 3600_000)) >= (await this.capFor(workspace, rule))) continue
+      }
       const message = change ? await this.alertFor(alert.workspaceId, change, await this.subjectName(alert.workspaceId, change)) : { text: alert.text }
       if (!(await this.trySend(channel, message))) continue
       await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, subjectId: alert.subjectId ?? alert.watchId, changeId: alert.changeId, at: now, text: alert.text })
@@ -2912,6 +2937,12 @@ function orderBy<T extends { id: string }>(rows: T[], preferred: string[] | unde
     if (ar !== br) return ar - br
     return time(a) - time(b)
   })
+}
+
+/** True when a status moved between 2xx and 4xx/5xx, the move severity.ts calls high. */
+function movedClass(before: number | null, after: number | null): boolean {
+  const kind = (status: number | null) => (status === null ? null : status >= 200 && status < 300 ? 'ok' : status >= 400 ? 'error' : null)
+  return !!kind(before) && !!kind(after) && kind(before) !== kind(after)
 }
 
 function quietUntil(start: number | null, end: number | null, now: number): number | null {
