@@ -10,6 +10,7 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- Sideglass Cloud alerts (KWIK-1289): every change has a severity (high, normal, low); rules pick a minimum severity and which channels get alerts, with high-severity changes optionally sent elsewhere; webhook, Slack and email alerts carry a link to the change and up to 10 masked change lines (Slack as blocks with a button); watches alert when they start failing, recover, or are paused for their login or the block list. The Alerts screen edits the default and per-watch or per-app rules (quiet hours in your time zone), and lists recent and held alerts; each watch page has an "Alerts for this watch" section. Held app alerts now count against the hourly cap.
 - Managed geo exits (P4-27, P4-28): pick a country for the phone (Settings, or `set_network_exit` with kind `country`) or for a cloud watch; every capture and watch run records the exit used, and a watch can be compared across countries with differences (prices first) highlighted.
 
 - App profile (T-6, **Profile** tab, MCP `app_profile`): one page per app with permissions, exported components and why, deep links as a route map, SDKs and libraries, native libraries, and the signing certificate (v1/v2/v3/v3.1 schemes, SHA-256/SHA-1/MD5, key-rotation lineage) read from the APK Signing Block. Exports JSON and Markdown.

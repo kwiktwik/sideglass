@@ -29,6 +29,7 @@ import type {
   Workspace,
 } from './model'
 import type { PlanRecord } from './plans'
+import { isSeverity, storedSeverity } from './severity'
 import * as t from './schema'
 
 /**
@@ -126,6 +127,8 @@ export interface Store {
   changes: {
     /** Oldest first. `since` is exclusive, `from` and `to` inclusive. */
     list(workspaceId: string, filter?: { subject?: 'app' | 'watch'; subjectId?: string; since?: number; from?: number; to?: number }): Promise<ChangeEvent[]>
+    /** The named changes of one workspace, in no order. */
+    byIds(workspaceId: string, ids: string[]): Promise<ChangeEvent[]>
     add(change: ChangeEvent): Promise<void>
   }
   analyses: {
@@ -189,6 +192,7 @@ export interface Store {
     list(workspaceId: string): Promise<AlertRule[]>
     /** One rule per subject: replaces the rule for the same watch or app. */
     put(rule: AlertRule): Promise<void>
+    remove(workspaceId: string, id: string): Promise<boolean>
   }
   alertSends: {
     /** Sends about one watch or app (subjectId, else watchId) after `since`. */
@@ -200,6 +204,8 @@ export interface Store {
   }
   held: {
     add(alert: HeldAlert): Promise<void>
+    /** Soonest first. */
+    list(workspaceId: string): Promise<HeldAlert[]>
     /** Scheduled: removes and returns every held alert whose quiet hours are over. */
     takeReady(now: number): Promise<HeldAlert[]>
   }
@@ -300,6 +306,16 @@ function rowFor<T extends SQLiteTable>(table: T, value: object): T['$inferInsert
   const row: Record<string, unknown> = {}
   for (const key of Object.keys(getTableColumns(table))) row[key] = (value as Record<string, unknown>)[key] ?? null
   return row as T['$inferInsert']
+}
+
+/** Rows from before severities: no severity reads as normal. */
+function toChange(row: typeof t.changeEvents.$inferSelect): ChangeEvent {
+  return { ...row, severity: storedSeverity(row.severity) }
+}
+
+/** Rules from before routing send every change to every channel. */
+function toRule(row: typeof t.alertRules.$inferSelect): AlertRule {
+  return { ...row, minSeverity: isSeverity(row.minSeverity) ? row.minSeverity : 'low', channelIds: row.channelIds ?? [], highChannelIds: row.highChannelIds ?? [] }
 }
 
 function first<T>(rows: T[]): T | null {
@@ -467,7 +483,10 @@ export function d1Store(binding: D1Database): Store {
               filter.to !== undefined ? lte(t.changeEvents.at, filter.to) : undefined,
             ),
           )
-          .orderBy(asc(sql`rowid`)),
+          .orderBy(asc(sql`rowid`))
+          .then((rows) => rows.map(toChange)),
+      byIds: async (workspaceId, ids) =>
+        ids.length ? (await db.select().from(t.changeEvents).where(and(eq(t.changeEvents.workspaceId, workspaceId), inArray(t.changeEvents.id, ids.slice(0, 90))))).map(toChange) : [],
       add: async (change) => {
         await db.insert(t.changeEvents).values(rowFor(t.changeEvents, change))
       },
@@ -569,12 +588,16 @@ export function d1Store(binding: D1Database): Store {
     },
 
     rules: {
-      list: (workspaceId) => db.select().from(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
+      list: async (workspaceId) => (await db.select().from(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)).orderBy(asc(sql`rowid`))).map(toRule),
       put: async (rule) => {
         await db.batch([
           db.delete(t.alertRules).where(and(eq(t.alertRules.workspaceId, rule.workspaceId), eq(t.alertRules.subject, rule.subject), eq(t.alertRules.subjectId, rule.subjectId))),
           db.insert(t.alertRules).values(rowFor(t.alertRules, rule)),
         ])
+      },
+      remove: async (workspaceId, id) => {
+        const gone = await db.delete(t.alertRules).where(and(eq(t.alertRules.workspaceId, workspaceId), eq(t.alertRules.id, id))).returning({ id: t.alertRules.id })
+        return gone.length > 0
       },
     },
 
@@ -599,6 +622,7 @@ export function d1Store(binding: D1Database): Store {
       add: async (alert) => {
         await db.insert(t.heldAlerts).values(rowFor(t.heldAlerts, alert))
       },
+      list: (workspaceId) => db.select().from(t.heldAlerts).where(eq(t.heldAlerts.workspaceId, workspaceId)).orderBy(asc(t.heldAlerts.notBefore), asc(sql`rowid`)),
       takeReady: async (now) => db.delete(t.heldAlerts).where(lte(t.heldAlerts.notBefore, now)).returning(),
     },
 

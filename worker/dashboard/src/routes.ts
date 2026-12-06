@@ -45,10 +45,11 @@ export function section(route: Route, search = ''): Section {
 }
 
 export const watchPath = (id: string, tab?: string) => `${BASE}/watches/${encodeURIComponent(id)}${tab ? `?tab=${tab}` : ''}`
-export const changesPath = (subject?: 'watch' | 'app', id?: string) => {
+export const changesPath = (subject?: 'watch' | 'app', id?: string, open?: string) => {
   const params = new URLSearchParams()
   if (subject) params.set('subject', subject)
   if (id) params.set('id', id)
+  if (open) params.set('open', open)
   const query = params.toString()
   return `${BASE}/changes${query ? `?${query}` : ''}`
 }

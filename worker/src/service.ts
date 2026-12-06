@@ -5,6 +5,8 @@ import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqu
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
 import { maskBody, maskChange, maskText, snapshotKey } from './snapshots'
+import { buildAlert, emailMessage, routeChannels, slackMessage, testAlert, type AlertEvent } from './alert'
+import { APP_TYPES, appSeverity, atLeast, isSeverity, WATCH_TYPES, watchSeverity, type Severity } from './severity'
 import { EXIT_IP_HEADER, type GeoExits } from './exits'
 import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from '../../src/shared-geo'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
@@ -45,6 +47,8 @@ const MAX_INTERVAL = 30 * 86_400
 const MAX_COMPARE = 6
 const MAX_BODY = 256 * 1024
 const AUTH_FAILS = 3
+/** Runs in a row with no answer or a 5xx before a watch alerts that it is failing. */
+const FAIL_ALERT_RUNS = 3
 const SESSION_MS = 30 * 86_400_000
 const LINK_MS = 15 * 60_000
 /** Below this much session left, a browser request slides the thecurio-auth session. */
@@ -1117,8 +1121,8 @@ export class CloudService {
       current.lastFetchedAt = now
       await this.store.apps.put(current)
       for (const event of diffListing(prev, listing)) {
-        const change = await this.addChange(workspace.id, 'app', current.id, event.field, `${current.packageName}: ${event.field} changed`, event.before, event.after)
-        await this.deliver(workspace, 'app', current.id, event.field, change.summary, null)
+        const change = await this.addChange(workspace.id, 'app', current.id, event.field, `${current.packageName}: ${event.field} changed`, event.before, event.after, appSeverity(event.field))
+        await this.deliver(workspace, change, current.packageName, null)
       }
       fetched++
     }
@@ -1216,6 +1220,7 @@ export class CloudService {
       pauseReason: null,
       pauseDetail: null,
       authFails: 0,
+      failStreak: 0,
       nextRunAt: this.now(),
       exit: this.parseExit(body.exit),
       streakPaths: null,
@@ -1330,6 +1335,7 @@ export class CloudService {
       watch.pauseReason = 'host'
       watch.pauseDetail = `${watch.host} is on the Sideglass block list. This watch cannot run. Remove it, or ask for the host to be allowed.`
       await this.store.watches.put(watch)
+      await this.notePaused(workspace, watch)
       return false
     }
     const backoff = await this.store.hosts.backoff(watch.host)
@@ -1525,6 +1531,7 @@ export class CloudService {
         at: change.at,
         type: change.type,
         summary: change.summary,
+        severity: change.severity,
         // A watch change keeps its JSON diff in `before` and its text diff in `after`; an app change, the two listing values.
         ...(change.subject === 'watch'
           ? { json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null, lines: Array.isArray(change.after) ? (change.after as string[]) : null }
@@ -1541,6 +1548,16 @@ export class CloudService {
     const now = this.now()
     const channels = await this.store.channels.list(workspaceId)
     const sends = await this.store.alertSends.list(workspaceId, { from: now - 7 * DAY_MS, limit: 500 })
+    const recent = sends.slice(0, 50)
+    const held = (await this.store.held.list(workspaceId)).slice(0, 50)
+    const [rules, watches, apps] = [await this.store.rules.list(workspaceId), await this.store.watches.list(workspaceId), await this.store.apps.list(workspaceId)]
+    const ids = [...new Set([...recent, ...held].map((row) => row.changeId).filter((id): id is string => !!id))]
+    const changes = new Map((await this.store.changes.byIds(workspaceId, ids)).map((change) => [change.id, change]))
+    // What a send was about, for the link to the change. Null for tests, older sends, and changes since removed.
+    const about = (id: string | null | undefined) => {
+      const change = id ? changes.get(id) : undefined
+      return change ? { id: change.id, subject: change.subject, subjectId: change.subjectId, type: change.type, severity: change.severity } : null
+    }
     return {
       channels: channels.map((channel) => {
         const own = sends.filter((send) => send.channelId === channel.id)
@@ -1556,7 +1573,12 @@ export class CloudService {
           sentLastHour: own.filter((send) => send.at > now - 3600_000).length,
         }
       }),
-      sends: sends.slice(0, 50).map((send) => ({ id: send.id, at: send.at, channelId: send.channelId, test: isTestSend(send), text: send.text })),
+      sends: recent.map((send) => ({ id: send.id, at: send.at, channelId: send.channelId, test: isTestSend(send), text: send.text, change: about(send.changeId) })),
+      held: held.map((alert) => ({ id: alert.id, at: alert.at, notBefore: alert.notBefore, channelId: alert.channelId, text: alert.text, change: about(alert.changeId) })),
+      rules,
+      watches: watches.map((watch) => ({ id: watch.id, name: watch.name })),
+      apps: apps.map((app) => ({ id: app.id, packageName: app.packageName })),
+      changeTypes: { watch: WATCH_TYPES, app: APP_TYPES },
     }
   }
 
@@ -1568,9 +1590,10 @@ export class CloudService {
     const max = (await this.limitsOf(view.plan)).alertsPerHour
     const recent = await this.store.alertSends.countForChannel(principal.workspace.id, channel.id, this.now() - 3600_000)
     if (recent >= max) throw new CloudError(429, 'limit', `This channel already sent ${recent} alerts in the last hour. Try the test again later.`)
-    const text = 'Sideglass Cloud test. If you can read this, the channel works.'
+    const alert = testAlert(this.origin, channel.id, this.now())
+    const text = alert.text
     try {
-      await this.sendChannel(channel, text)
+      await this.sendChannel(channel, alert)
     } catch (error) {
       // A failed test shows on the alerts screen like any failed send.
       channel.lastError = (error as Error).message
@@ -1587,6 +1610,16 @@ export class CloudService {
     const subject: 'watch' | 'app' | null = input.subject === 'watch' || input.subject === 'app' ? input.subject : null
     const subjectId = typeof input.subjectId === 'string' ? input.subjectId : ''
     if (!subject || !subjectId) throw new CloudError(400, 'rule', 'Say which watch or app this rule is for.')
+    const workspaceId = principal.workspace.id
+    if (subjectId !== '*') {
+      const found = subject === 'watch' ? await this.store.watches.get(workspaceId, subjectId) : await this.store.apps.get(workspaceId, subjectId)
+      if (!found) throw new CloudError(404, 'rule', subject === 'watch' ? 'No such watch.' : 'No such tracked app.')
+    }
+    if (input.minSeverity !== undefined && !isSeverity(input.minSeverity)) throw new CloudError(400, 'rule', 'Minimum severity is low, normal or high.')
+    const channels = new Set((await this.store.channels.list(workspaceId)).map((channel) => channel.id))
+    const channelIds = [...new Set(idList(input.channelIds))]
+    const highChannelIds = [...new Set(idList(input.highChannelIds))]
+    if ([...channelIds, ...highChannelIds].some((id) => !channels.has(id))) throw new CloudError(404, 'channel', 'No such alert channel.')
     const view = await this.reconcile(principal.workspace)
     const limits = await this.limitsOf(view.plan)
     const maxDefault = limits.alertsPerHour
@@ -1603,9 +1636,18 @@ export class CloudService {
       quietStart: minuteOf(input.quietStart),
       quietEnd: minuteOf(input.quietEnd),
       maxPerHour,
+      minSeverity: isSeverity(input.minSeverity) ? input.minSeverity : 'low',
+      channelIds,
+      highChannelIds,
     }
     await this.store.rules.put(rule)
     return rule
+  }
+
+  async removeRule(principal: Principal, ruleId: string): Promise<{ removed: true }> {
+    this.assertOwner(principal)
+    if (!(await this.store.rules.remove(principal.workspace.id, ruleId))) throw new CloudError(404, 'rule', 'No such alert rule.')
+    return { removed: true }
   }
 
   async listRules(principal: Principal) {
@@ -1628,7 +1670,7 @@ export class CloudService {
       if (!channels.length && user.email && this.mailer) {
         await this.mailer.send({ to: user.email, subject: 'Sideglass weekly digest', text }).catch((error: Error) => console.error(`digest mail failed: ${error.message}`))
       }
-      for (const channel of channels) await this.trySend(channel, text, 'Sideglass weekly digest')
+      for (const channel of channels) await this.trySend(channel, { text, subject: 'Sideglass weekly digest' })
       await this.store.digests.add(workspace.id, week)
       sent++
     }
@@ -2068,6 +2110,7 @@ export class CloudService {
       response = await this.fetchFor(watch.country)(watch.url, { method: watch.method, headers, body: watch.method === 'GET' || watch.method === 'HEAD' ? undefined : body, redirect: 'follow' }, this.hopGuard(watch, now, answered))
     } catch (error) {
       await this.finishRun(watch, now, null, 0, (error as Error).message, null, exit)
+      await this.noteFailure(workspace, watch, null)
       watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -2081,8 +2124,11 @@ export class CloudService {
       await this.store.hosts.putBackoff({ host: answered.host, until: current ? Math.max(current.until, until) : until })
       watch.nextRunAt = until
       await this.finishRun(watch, now, response.status, bytes, `The host answered ${response.status}. The watch will back off and try again.`, null, exit)
+      // A 429 is the host asking us to slow down, not the API failing.
+      if (response.status >= 500) await this.noteFailure(workspace, watch, response.status)
       return
     }
+    await this.noteAnswered(workspace, watch, response.status)
     if (response.status === 401 || response.status === 403) {
       watch.authFails++
       if (watch.authFails >= AUTH_FAILS) {
@@ -2091,6 +2137,7 @@ export class CloudService {
         watch.pauseDetail = `${watch.host} answered ${response.status} three times in a row. Update the captured login, then resume the watch.`
       }
       await this.finishRun(watch, now, response.status, bytes, watch.pauseDetail, null, exit)
+      if (watch.paused) await this.notePaused(workspace, watch)
       if (!watch.paused) watch.nextRunAt = now + watch.everySeconds * 1000
       return
     }
@@ -2111,14 +2158,14 @@ export class CloudService {
     }
     const previous = await this.snapshotBody(workspace, latest)
     const diff = diffBody(previous, kept, watch.ignoreKeys)
-    await this.noteDiff(workspace, watch, diff, now)
+    await this.noteDiff(workspace, watch, diff, latest.status, response.status)
     // A new snapshot only when the response differs from the last one, ignore keys aside.
     const current = diff ? await this.saveSnapshot(workspace, watch, kept, response.status, now) : latest
     await this.finishRun(watch, now, response.status, bytes, null, diff, exit, current.id)
     watch.nextRunAt = now + watch.everySeconds * 1000
   }
 
-  private async noteDiff(workspace: Workspace, watch: Watch, diff: RunDiff, now: number): Promise<void> {
+  private async noteDiff(workspace: Workspace, watch: Watch, diff: RunDiff, statusBefore: number | null, statusAfter: number): Promise<void> {
     if (!diff) {
       watch.streak = 0
       watch.streakPaths = null
@@ -2137,14 +2184,43 @@ export class CloudService {
       if (!watch.suggestionSent) {
         watch.suggestionSent = true
         const summary = `${watch.name} changes on every run. Ignore ${paths.join(', ')} instead of alerting each time.`
-        await this.addChange(workspace.id, 'watch', watch.id, 'ignore-suggestion', summary, null, paths)
-        await this.deliver(workspace, 'watch', watch.id, 'ignore-suggestion', summary, watch.id)
+        const change = await this.addChange(workspace.id, 'watch', watch.id, 'ignore-suggestion', summary, null, paths, watchSeverity({ type: 'ignore-suggestion' }))
+        await this.deliver(workspace, change, watch.name, watch.id)
       }
       return
     }
     const summary = diff.kind === 'json' ? `${watch.name}: ${diff.changes.length} JSON field${diff.changes.length === 1 ? '' : 's'} changed` : `${watch.name}: the response text changed`
-    const change = await this.addChange(workspace.id, 'watch', watch.id, 'response', summary, diff.kind === 'json' ? diff.changes : null, diff.kind === 'text' ? diff.lines : null)
-    await this.deliver(workspace, 'watch', watch.id, 'response', change.summary, watch.id)
+    const severity = watchSeverity({ type: 'response', statusBefore, statusAfter, changes: diff.kind === 'json' ? diff.changes : null, suggestIgnoreKeys: watch.suggestIgnoreKeys })
+    const change = await this.addChange(workspace.id, 'watch', watch.id, 'response', summary, diff.kind === 'json' ? diff.changes : null, diff.kind === 'text' ? diff.lines : null, severity)
+    await this.deliver(workspace, change, watch.name, watch.id)
+  }
+
+  /** A run with no answer or a 5xx. The third in a row alerts once; the streak ends on the next answer. */
+  private async noteFailure(workspace: Workspace, watch: Watch, status: number | null): Promise<void> {
+    watch.failStreak = (watch.failStreak ?? 0) + 1
+    if (watch.failStreak !== FAIL_ALERT_RUNS) return
+    const what = status === null ? 'got no answer' : `got ${status} from ${watch.host}`
+    const summary = `${watch.name}: failing, ${what} ${FAIL_ALERT_RUNS} runs in a row`
+    const change = await this.addChange(workspace.id, 'watch', watch.id, 'watch-failing', summary, null, { status }, watchSeverity({ type: 'watch-failing' }))
+    await this.deliver(workspace, change, watch.name, watch.id)
+  }
+
+  /** Any answer that is not a 5xx or a 429 ends a failing streak; one that alerted gets a recovery alert. */
+  private async noteAnswered(workspace: Workspace, watch: Watch, status: number): Promise<void> {
+    const streak = watch.failStreak ?? 0
+    watch.failStreak = 0
+    if (streak < FAIL_ALERT_RUNS) return
+    const summary = `${watch.name}: answering again (${status}) after ${streak} failed runs`
+    const change = await this.addChange(workspace.id, 'watch', watch.id, 'watch-recovered', summary, null, { status }, watchSeverity({ type: 'watch-recovered' }))
+    await this.deliver(workspace, change, watch.name, watch.id)
+  }
+
+  /** Paused by us for its login (auth) or the block list (host). A person's or the plan's pause is not alerted. */
+  private async notePaused(workspace: Workspace, watch: Watch): Promise<void> {
+    if (watch.pauseReason !== 'auth' && watch.pauseReason !== 'host') return
+    const summary = `${watch.name}: paused. ${watch.pauseDetail ?? ''}`.trim()
+    const change = await this.addChange(workspace.id, 'watch', watch.id, 'watch-paused', summary, null, { reason: watch.pauseReason }, watchSeverity({ type: 'watch-paused' }))
+    await this.deliver(workspace, change, watch.name, watch.id)
   }
 
   private async finishRun(watch: Watch, at: number, status: number | null, bytes: number, error: string | null, diff: RunDiff, exit: WatchRun['exit'] = null, snapshotId: string | null = null): Promise<void> {
@@ -2222,42 +2298,53 @@ export class CloudService {
     return { baselineSnapshotId: snapshot.id, name: watch.name }
   }
 
-  private async addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown): Promise<ChangeEvent> {
-    const change: ChangeEvent = { id: randomId('chng'), workspaceId, subject, subjectId, at: this.now(), type, summary, before, after }
+  private async addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown, severity: Severity): Promise<ChangeEvent> {
+    const change: ChangeEvent = { id: randomId('chng'), workspaceId, subject, subjectId, at: this.now(), type, summary, before, after, severity }
     await this.store.changes.add(change)
     return change
   }
 
-  private async deliver(workspace: Workspace, subject: 'app' | 'watch', subjectId: string, type: string, text: string, watchId: string | null): Promise<void> {
-    if (this.rawSecretIn(text) || workspace.suspendedAt) return
-    const rules = (await this.store.rules.list(workspace.id)).filter((rule) => rule.subject === subject)
-    const rule = rules.find((item) => item.subjectId === subjectId) ?? rules.find((item) => item.subjectId === '*')
-    if (rule && rule.changeTypes.length && !rule.changeTypes.includes(type)) return
+  /**
+   * Sends one change to the channels its rule picks, or holds it for quiet hours. The rule for the
+   * watch or app wins over the default (`*`); it filters by type and minimum severity, and the hourly
+   * cap counts every send about the same watch or app. `name` is the watch's name or the app's package.
+   */
+  private async deliver(workspace: Workspace, change: ChangeEvent, name: string, watchId: string | null): Promise<void> {
+    const alert = buildAlert(this.origin, change, name)
+    if (this.rawSecretIn(JSON.stringify(alert)) || workspace.suspendedAt) return
+    const rules = (await this.store.rules.list(workspace.id)).filter((rule) => rule.subject === change.subject)
+    const rule = rules.find((item) => item.subjectId === change.subjectId) ?? rules.find((item) => item.subjectId === '*')
+    if (rule && rule.changeTypes.length && !rule.changeTypes.includes(change.type)) return
+    if (rule && !atLeast(change.severity, rule.minSeverity)) return
     const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
     const max = rule?.maxPerHour ?? (await this.limitsOf(view.plan)).alertsPerHour
-    const key = watchId ?? subjectId
+    const key = watchId ?? change.subjectId
     const recent = await this.store.alertSends.countForSubject(workspace.id, key, this.now() - 3600_000)
     if (recent >= max) return
     const quiet = rule ? quietUntil(rule.quietStart, rule.quietEnd, this.now()) : null
-    for (const channel of await this.store.channels.list(workspace.id)) {
+    for (const channel of routeChannels(await this.store.channels.list(workspace.id), rule, change.severity)) {
       if (quiet) {
-        await this.store.held.add({ id: randomId('hold'), workspaceId: workspace.id, channelId: channel.id, watchId, at: this.now(), notBefore: quiet, text })
+        await this.store.held.add({ id: randomId('hold'), workspaceId: workspace.id, channelId: channel.id, watchId, subjectId: key, changeId: change.id, at: this.now(), notBefore: quiet, text: alert.text })
         continue
       }
       // A failing channel is recorded on the channel. It does not stop the other channels or the run.
-      if (!(await this.trySend(channel, text))) continue
-      await this.store.alertSends.add({ id: randomId('al'), workspaceId: workspace.id, channelId: channel.id, watchId, subjectId: key, at: this.now(), text })
+      if (!(await this.trySend(channel, alert))) continue
+      await this.store.alertSends.add({ id: randomId('al'), workspaceId: workspace.id, channelId: channel.id, watchId, subjectId: key, changeId: change.id, at: this.now(), text: alert.text })
     }
   }
 
-  private async sendChannel(channel: AlertChannel, text: string, subject = 'Sideglass Cloud'): Promise<void> {
-    if (this.rawSecretIn(text)) throw new CloudError(500, 'secret', 'Refusing to send an alert that contains a raw secret.')
+  /** An alert (rendered per channel kind) or a plain message such as the digest. Refused when a raw secret is in it. */
+  private async sendChannel(channel: AlertChannel, message: AlertEvent | { text: string; subject?: string }): Promise<void> {
+    const alert = 'event' in message ? message : null
+    if (this.rawSecretIn(alert ? JSON.stringify(alert) : message.text)) throw new CloudError(500, 'secret', 'Refusing to send an alert that contains a raw secret.')
     if (channel.kind === 'email') {
       if (!this.mailer) throw new CloudError(503, 'mail', 'Email alerts are not set up on this server.')
-      await this.mailer.send({ to: channel.target, subject, text })
+      const mail = alert ? emailMessage(alert) : { subject: ('subject' in message && message.subject) || 'Sideglass Cloud', text: message.text }
+      await this.mailer.send({ to: channel.target, ...mail })
     } else {
+      const payload = !alert ? { text: message.text } : channel.kind === 'slack' ? slackMessage(alert) : alert
       // Never follow a redirect: a public webhook must not bounce the post to an internal address.
-      const response = await this.outboundFetch(channel.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), redirect: 'manual' })
+      const response = await this.outboundFetch(channel.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), redirect: 'manual' })
       if (!response.ok) throw new CloudError(502, 'channel', `The channel answered ${response.status}.`)
     }
     if (channel.lastError || channel.lastErrorAt) {
@@ -2268,9 +2355,9 @@ export class CloudService {
   }
 
   /** sendChannel for the scheduler: a failure is recorded on the channel instead of thrown. */
-  private async trySend(channel: AlertChannel, text: string, subject?: string): Promise<boolean> {
+  private async trySend(channel: AlertChannel, message: AlertEvent | { text: string; subject?: string }): Promise<boolean> {
     try {
-      await this.sendChannel(channel, text, subject)
+      await this.sendChannel(channel, message)
       return true
     } catch (error) {
       channel.lastError = (error as Error).message
@@ -2278,6 +2365,12 @@ export class CloudService {
       await this.store.channels.put(channel)
       return false
     }
+  }
+
+  /** The watch's name or the app's package, for an alert. */
+  private async subjectName(workspaceId: string, change: ChangeEvent): Promise<string> {
+    if (change.subject === 'watch') return (await this.store.watches.get(workspaceId, change.subjectId))?.name ?? 'A removed watch'
+    return (await this.store.apps.get(workspaceId, change.subjectId))?.packageName ?? change.summary.split(':')[0]
   }
 
   private rawSecretIn(text: string): boolean {
@@ -2294,8 +2387,11 @@ export class CloudService {
         await this.store.held.add(alert)
         continue
       }
-      if (!(await this.trySend(channel, alert.text))) continue
-      await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, at: now, text: alert.text })
+      // Rendered from the stored change, so a held alert carries the same link and lines as one sent at once.
+      const [change] = alert.changeId ? await this.store.changes.byIds(alert.workspaceId, [alert.changeId]) : []
+      const message = change ? buildAlert(this.origin, change, await this.subjectName(alert.workspaceId, change)) : { text: alert.text }
+      if (!(await this.trySend(channel, message))) continue
+      await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, subjectId: alert.subjectId ?? alert.watchId, changeId: alert.changeId, at: now, text: alert.text })
     }
   }
 
@@ -2327,8 +2423,8 @@ export class CloudService {
     if (secretDiff.added.length) groups.push({ type: 'secrets', summary: `${next.packageName}: new secret-shaped strings, shown masked`, before: [], after: next.secrets })
     const tracked = await this.store.apps.byPackage(workspace.id, packageName)
     for (const group of groups) {
-      const change = await this.addChange(workspace.id, 'app', tracked?.id ?? next.id, group.type, group.summary, group.before, group.after)
-      await this.deliver(workspace, 'app', packageName, group.type, change.summary, null)
+      const change = await this.addChange(workspace.id, 'app', tracked?.id ?? next.id, group.type, group.summary, group.before, group.after, appSeverity(group.type))
+      await this.deliver(workspace, change, packageName, null)
     }
   }
 

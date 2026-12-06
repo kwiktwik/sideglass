@@ -797,9 +797,9 @@ test('a watch that changes the same fields suggests an ignore key instead of ale
     await cloud.runDue(clock.t)
   }
   assert.deepEqual((await watchRow(cloud, who.workspace.id, watch.id)).suggestIgnoreKeys, ['id'])
-  const suggestion = mailer.sent.filter((mail) => mail.subject === 'Sideglass Cloud' && /Ignore/.test(mail.text))
+  const suggestion = mailer.sent.filter((mail) => /Ignore/.test(mail.subject) && /Ignore/.test(mail.text))
   assert.equal(suggestion.length, 1)
-  const alerts = mailer.sent.filter((mail) => mail.subject === 'Sideglass Cloud' && /JSON field/.test(mail.text))
+  const alerts = mailer.sent.filter((mail) => /JSON field/.test(mail.subject))
   assert.ok(alerts.length < 4)
 })
 
@@ -820,10 +820,10 @@ test('quiet hours hold an alert, and a weekly digest cites each change or sends 
   await cloud.store.apps.put({ ...(await cloud.store.apps.get(who.workspace.id, added.id))!, lastFetchedAt: 0 })
   await cloud.fetchDueListings(clock.t)
   assert.equal(rows(cloud, 'held_alerts').length, 1)
-  assert.equal(mailer.sent.some((mail) => mail.subject === 'Sideglass Cloud'), false)
+  assert.equal(mailer.sent.some((mail) => /version changed/.test(mail.subject)), false)
   clock.t = Date.parse('2026-06-02T07:00:00Z')
   await cloud.tick(clock.t)
-  assert.match(mailer.sent.find((mail) => mail.subject === 'Sideglass Cloud')?.text ?? '', /version changed/)
+  assert.match(mailer.sent.find((mail) => /version changed/.test(mail.subject))?.text ?? '', /version changed \(high\)\n[\s\S]*https:\/\/cloud\.test\/dashboard\/changes\?subject=app&id=app_\w+&open=chng_/)
   cloud.digest = { write: async () => ({ sentences: [{ text: 'Invented without a source.', eventIds: [] }] }) }
   databases.get(cloud)!.db.exec('DELETE FROM digest_marks')
   await cloud.sendDigests(clock.t)
@@ -1174,8 +1174,206 @@ test('app alerts and channel tests count against the hourly alert cap', async ()
   await assert.rejects(() => cloud.testChannel(who, channel.id), /last hour/)
   const deliver = (cloud as unknown as { deliver: (...args: unknown[]) => Promise<void> }).deliver.bind(cloud)
   const before = mailer.sent.length
-  for (let i = 0; i < max + 3; i++) await deliver(who.workspace, 'app', 'app_1', 'version', `app_1: version changed ${i}`, null)
+  for (let i = 0; i < max + 3; i++) await deliver(who.workspace, { id: `chng_${i}`, workspaceId: who.workspace.id, subject: 'app', subjectId: 'app_1', at: 0, type: 'version', summary: `app_1: version changed ${i}`, before: null, after: null, severity: 'high' }, 'app_1', null)
   assert.equal(mailer.sent.length - before, max)
+})
+
+// --- KWIK-1289: alerts with severity, routing rules and rich payloads ---
+
+type Delivered = { to: string; body: Record<string, unknown> }
+
+/** A watch whose answer the test sets, with every webhook and Slack post recorded. */
+async function alertWatch(email: string) {
+  let answer = { status: 200, body: '{}' }
+  const posts: Delivered[] = []
+  const env = setup(async (url, init) => {
+    const href = String(url)
+    if (init?.method === 'POST' && /hooks\./.test(href)) {
+      posts.push({ to: href, body: JSON.parse(String(init.body)) as Record<string, unknown> })
+      return new Response('ok')
+    }
+    return new Response(answer.body, { status: answer.status, headers: { 'content-type': 'application/json' } })
+  })
+  const { cloud, mailer, clock } = env
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, email)).token)
+  const watch = await cloud.createWatch(who, { name: 'Checkout', request: { method: 'GET', url: 'https://api.example.com/checkout', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  /** One run, five minutes after the last, so a 5xx backoff has passed. */
+  const run = async (body: string, status = 200) => {
+    answer = { status, body }
+    clock.t += 5 * 60_000
+    await patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t })
+    await cloud.runDue(clock.t)
+  }
+  const alertMails = () => env.mailer.sent.filter((mail) => /Checkout/.test(mail.subject))
+  return { ...env, who, watch, run, posts, alertMails }
+}
+
+test('a held app alert counts against the hourly cap once it goes out (KWIK-1289)', async () => {
+  const pages = new Map<string, string>([['com.held.app', listing('1.0.0')]])
+  const { cloud, mailer, clock } = setup(async (url) => new Response(pages.get(new URL(String(url)).searchParams.get('id') ?? '') ?? 'missing', { status: 200 }))
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'held-cap@example.com')).token)
+  await cloud.addChannel(who, { kind: 'email', target: 'held-cap@example.com' })
+  const app = await cloud.addApp(who, 'com.held.app')
+  await cloud.putRule(who, { subject: 'app', subjectId: app.id, quietStart: '22:00', quietEnd: '07:00', maxPerHour: 2 })
+  pages.set('com.held.app', listing('2.0.0'))
+  clock.t = Date.parse('2026-06-01T23:00:00Z')
+  await cloud.store.apps.put({ ...(await cloud.store.apps.get(who.workspace.id, app.id))!, lastFetchedAt: 0 })
+  await cloud.fetchDueListings(clock.t)
+  const [held] = rows(cloud, 'held_alerts')
+  assert.equal(held.subject_id, app.id)
+  assert.ok(String(held.change_id).startsWith('chng_'))
+  // The alerts screen lists it with the time it goes out.
+  const view = await cloud.alertsView(who)
+  assert.equal(view.held.length, 1)
+  assert.equal(view.held[0].notBefore, Date.parse('2026-06-02T07:00:00Z'))
+  assert.equal(view.held[0].change?.subjectId, app.id)
+
+  clock.t = Date.parse('2026-06-02T07:00:00Z')
+  await cloud.tick(clock.t)
+  const sent = mailer.sent.filter((mail) => /version changed/.test(mail.subject))
+  assert.equal(sent.length, 1)
+  // Rendered from the stored change: the same link and lines as one sent at once.
+  assert.match(sent[0].text, /version: 1\.0\.0 → 2\.0\.0/)
+  assert.match(sent[0].text, new RegExp(`open=${String(held.change_id)}`))
+  const [send] = rows(cloud, 'alert_sends').filter((row) => row.change_id === held.change_id)
+  assert.equal(send.subject_id, app.id)
+  // The cap is 2 an hour: the held send counts, so only one more goes out.
+  const deliver = (cloud as unknown as { deliver: (...args: unknown[]) => Promise<void> }).deliver.bind(cloud)
+  for (let i = 0; i < 3; i++) await deliver(who.workspace, { id: `chng_more${i}`, workspaceId: who.workspace.id, subject: 'app', subjectId: app.id, at: clock.t, type: 'version', summary: `com.held.app: version changed again ${i}`, before: null, after: null, severity: 'high' }, 'com.held.app', null)
+  assert.equal(mailer.sent.filter((mail) => /version changed again/.test(mail.subject)).length, 1)
+})
+
+test('a rule sends high-severity changes to Slack and the rest to email only, above its minimum severity (KWIK-1289)', async () => {
+  const { cloud, who, run, posts, alertMails } = await alertWatch('route@example.com')
+  const mail = await cloud.addChannel(who, { kind: 'email', target: 'route@example.com' })
+  const slack = await cloud.addChannel(who, { kind: 'slack', target: 'https://hooks.slack.com/services/T/B/x' })
+  await cloud.putRule(who, { subject: 'watch', subjectId: '*', channelIds: [mail.id], highChannelIds: [slack.id] })
+  await run('{"price":199,"title":"a"}')
+  await run('{"price":249,"title":"a"}') // price-like: high
+  assert.equal(posts.length, 1)
+  assert.match(String(posts[0].body.text), /\(high\)$/)
+  assert.equal(alertMails().length, 0)
+  await run('{"price":249,"title":"b"}') // normal
+  assert.equal(posts.length, 1)
+  assert.equal(alertMails().length, 1)
+  assert.match(alertMails()[0].subject, /\(normal\)/)
+  const changes = (await cloud.store.changes.list(who.workspace.id)).filter((change) => change.type === 'response')
+  assert.deepEqual(changes.map((change) => change.severity), ['high', 'normal'])
+
+  // The Slack channel is removed: the rule ignores its id, and high changes go to email.
+  await cloud.removeChannel(who, slack.id)
+  await run('{"price":299,"title":"b"}')
+  assert.equal(alertMails().length, 2)
+  // A rule for this watch wins over the default: high only.
+  await cloud.putRule(who, { subject: 'watch', subjectId: (await cloud.store.watches.list(who.workspace.id))[0].id, minSeverity: 'high' })
+  await run('{"price":299,"title":"c"}')
+  assert.equal(alertMails().length, 2)
+  await run('{"title":"c"}') // a removed field: high
+  assert.equal(alertMails().length, 3)
+})
+
+test('webhook, Slack and email carry the link and masked change lines; a raw secret is never sent (KWIK-1289)', async () => {
+  const { cloud, who, watch, run, posts, alertMails, mailer } = await alertWatch('payload@example.com')
+  await cloud.addChannel(who, { kind: 'email', target: 'payload@example.com' })
+  await cloud.addChannel(who, { kind: 'slack', target: 'https://hooks.slack.com/services/T/B/y' })
+  await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/sideglass' })
+  const key = `AIza${'B'.repeat(35)}`
+  await run('{"token":"abcdefghijklmnop","mapsKey":null,"price":"499"}')
+  await run(`{"token":"zyxwvutsrqponmlk","mapsKey":"${key}","price":"549"}`)
+  const change = (await cloud.store.changes.list(who.workspace.id)).find((item) => item.type === 'response')!
+  const url = `https://cloud.test/dashboard/changes?subject=watch&id=${watch.id}&open=${change.id}`
+  const hook = posts.find((post) => post.to.startsWith('https://hooks.example.com'))!.body
+  assert.deepEqual(Object.keys(hook), ['text', 'event'])
+  assert.equal(hook.text, 'Checkout: 3 JSON fields changed (high)')
+  const event = hook.event as { type: string; url: string; subject: string; name: string; changes: { path: string; old: string | null; new: string | null }[] }
+  assert.equal(event.type, 'response')
+  assert.equal(event.url, url)
+  assert.equal(event.name, 'Checkout')
+  assert.deepEqual(event.changes.find((line) => line.path === 'price'), { path: 'price', old: '499', new: '549' })
+  const slack = posts.find((post) => post.to.startsWith('https://hooks.slack.com'))!.body
+  assert.equal(slack.text, hook.text)
+  assert.match(JSON.stringify(slack.blocks), new RegExp(url.replace(/[?.]/g, '\\$&')))
+  const email = alertMails().at(-1)!
+  assert.match(email.text, /price: 499 → 549/)
+  assert.ok(email.text.includes(url))
+  // Credentials masked by key and by shape, in every channel and in what was stored as sent.
+  for (const text of [JSON.stringify(posts), email.text, JSON.stringify(rows(cloud, 'alert_sends'))]) {
+    assert.ok(!text.includes('zyxwvutsrqponmlk') && !text.includes('abcdefghijklmnop'), 'token masked')
+    assert.ok(!text.includes(key), 'Google key masked')
+  }
+  // A raw secret the masking cannot see (here, in the watch's own name) refuses the send everywhere.
+  const before = { posts: posts.length, mails: mailer.sent.length }
+  await patchWatch(cloud, who.workspace.id, watch.id, { name: `Leak ${key}` })
+  await run('{"token":"zyxwvutsrqponmlk","mapsKey":null,"price":"599"}')
+  assert.deepEqual({ posts: posts.length, mails: mailer.sent.length }, before)
+
+  // The Test button sends the same shape with type test.
+  const webhook = (await cloud.listChannels(who)).find((channel) => channel.kind === 'webhook')!
+  await cloud.testChannel(who, webhook.id)
+  const test = posts.at(-1)!.body
+  assert.deepEqual(Object.keys(test), ['text', 'event'])
+  assert.equal((test.event as { type: string }).type, 'test')
+})
+
+test('watch health: failing on the third bad run once per streak, recovered on the next answer, paused for auth (KWIK-1289)', async () => {
+  const { cloud, who, watch, run, alertMails } = await alertWatch('health@example.com')
+  await cloud.addChannel(who, { kind: 'email', target: 'health@example.com' })
+  const types = async () => (await cloud.store.changes.list(who.workspace.id)).map((change) => `${change.type}:${change.severity}`)
+  await run('{"ok":true}')
+  await run('', 503)
+  await run('', 503)
+  assert.deepEqual(await types(), [])
+  await run('', 502)
+  await run('', 503)
+  assert.deepEqual(await types(), ['watch-failing:high'])
+  assert.match(alertMails().at(-1)!.subject, /failing, got 502 from api\.example\.com 3 runs in a row \(high\)/)
+  await run('{"ok":true}')
+  assert.deepEqual(await types(), ['watch-failing:high', 'watch-recovered:normal'])
+  // A short streak that recovers says nothing.
+  await run('', 503)
+  await run('{"ok":true}')
+  assert.equal((await types()).length, 2)
+  for (let i = 0; i < 3; i++) {
+    await patchWatch(cloud, who.workspace.id, watch.id, { paused: false })
+    await run('', 401)
+  }
+  assert.deepEqual((await types()).slice(2), ['watch-paused:high'])
+  const paused = (await cloud.store.changes.list(who.workspace.id)).at(-1)!
+  assert.deepEqual(paused.after, { reason: 'auth' })
+  assert.match(alertMails().at(-1)!.text, /answered 401 three times/)
+})
+
+test('alert rules: validated against the workspace, listed with recent sends, and removed by id (KWIK-1289)', async () => {
+  const { cloud, who, watch, run, mailer } = await alertWatch('rules@example.com')
+  const channel = await cloud.addChannel(who, { kind: 'email', target: 'rules@example.com' })
+  const other = await cloud.principalFromToken((await signUp(cloud, mailer, 'rules-b@example.com')).token)
+  const theirs = await cloud.addChannel(other, { kind: 'email', target: 'rules-b@example.com' })
+  await assert.rejects(() => cloud.putRule(who, { subject: 'watch', subjectId: '*', channelIds: [theirs.id] }), /No such alert channel/)
+  await assert.rejects(() => cloud.putRule(other, { subject: 'watch', subjectId: watch.id }), /No such watch/)
+  await assert.rejects(() => cloud.putRule(who, { subject: 'watch', subjectId: '*', minSeverity: 'urgent' }), /low, normal or high/)
+  const rule = await cloud.putRule(who, { subject: 'watch', subjectId: watch.id, channelIds: [channel.id], minSeverity: 'normal', quietStart: '01:30', quietEnd: '02:00', changeTypes: ['response'] })
+  assert.deepEqual({ min: rule.minSeverity, channels: rule.channelIds, quiet: [rule.quietStart, rule.quietEnd] }, { min: 'normal', channels: [channel.id], quiet: [90, 120] })
+  await assert.rejects(() => cloud.removeRule(other, rule.id), /No such alert rule/)
+
+  await run('{"title":"a"}')
+  await run('{"title":"b"}')
+  const view = await cloud.alertsView(who)
+  assert.deepEqual(view.rules.map((item) => item.id), [rule.id])
+  assert.deepEqual(view.watches, [{ id: watch.id, name: 'Checkout' }])
+  assert.ok(view.changeTypes.watch.includes('watch-failing'))
+  const sent = view.sends.find((send) => !send.test)!
+  assert.equal(sent.change?.subjectId, watch.id)
+  assert.equal(sent.change?.severity, 'normal')
+
+  assert.deepEqual(await cloud.removeRule(who, rule.id), { removed: true })
+  assert.deepEqual(await cloud.listRules(who), [])
+  // A rule stored before routing reads as every channel and every severity.
+  databases.get(cloud)!.db.exec(`INSERT INTO alert_rules (id, workspace_id, subject, subject_id, change_types, max_per_hour) VALUES ('rule_old', '${who.workspace.id}', 'watch', '*', '[]', 5)`)
+  const [old] = await cloud.listRules(who)
+  assert.deepEqual({ min: old.minSeverity, channels: old.channelIds, high: old.highChannelIds }, { min: 'low', channels: [], high: [] })
+  // So does a change recorded before severities.
+  databases.get(cloud)!.db.exec(`INSERT INTO change_events (id, workspace_id, subject, subject_id, at, type, summary) VALUES ('chng_old', '${who.workspace.id}', 'watch', '${watch.id}', 1, 'response', 'old')`)
+  assert.equal((await cloud.store.changes.list(who.workspace.id)).find((change) => change.id === 'chng_old')?.severity, 'normal')
 })
 
 test('an account needs a verified email from thecurio-auth', async () => {
@@ -1316,9 +1514,9 @@ test('the dashboard: its shell, the changes feed in pages, masked webhooks, and 
 
   // Five changes in one millisecond and one older: pages of two never skip or repeat one.
   for (let index = 0; index < 5; index++) {
-    await cloud.store.changes.add({ id: `chg_${index}`, workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t, type: 'version', summary: `change ${index}`, before: '1', after: '2' })
+    await cloud.store.changes.add({ id: `chg_${index}`, workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t, type: 'version', summary: `change ${index}`, before: '1', after: '2', severity: 'high' })
   }
-  await cloud.store.changes.add({ id: 'chg_old', workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t - 1000, type: 'version', summary: 'older', before: '0', after: '1' })
+  await cloud.store.changes.add({ id: 'chg_old', workspaceId: who.workspace.id, subject: 'app', subjectId: tracked.id, at: clock.t - 1000, type: 'version', summary: 'older', before: '0', after: '1', severity: 'high' })
   const seen: string[] = []
   let before: string | undefined
   do {
@@ -1899,7 +2097,7 @@ test('a held alert is not sent once the account is waiting to be deleted', async
   const session = await signUp(cloud, mailer, 'quiet@example.com')
   const who = await cloud.principalFromToken(session.token)
   const channel = await cloud.addChannel(who, { kind: 'email', target: 'quiet-alerts@example.com' })
-  await cloud.store.held.add({ id: 'hold_1', workspaceId: who.workspace.id, channelId: channel.id, watchId: null, at: clock.t, notBefore: clock.t, text: 'held' })
+  await cloud.store.held.add({ id: 'hold_1', workspaceId: who.workspace.id, channelId: channel.id, watchId: null, subjectId: null, changeId: null, at: clock.t, notBefore: clock.t, text: 'held' })
   await cloud.requestDeletion(who)
   await cloud.tick(clock.t + 1)
   assert.ok(!mailer.sent.some((mail) => mail.to === 'quiet-alerts@example.com'))
@@ -2508,7 +2706,7 @@ test('without thecurio-auth there is no sign-in, and no GitHub anywhere', async 
  * - signed-in: the caller's own account or the workspace of its session or token
  * - by-id: names an object by id; run below as workspace B with workspace A's ids
  */
-type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app'; form?: true }
+type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app' | 'rule'; form?: true }
 const ROUTES: Record<string, Isolation> = {
   'GET /': 'public',
   'GET /login': 'public',
@@ -2618,6 +2816,7 @@ const ROUTES: Record<string, Isolation> = {
   'PUT /v1/workspaces/current/watches/:id/country': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
+  'DELETE /v1/workspaces/current/rules/:id': { byId: 'rule' },
   'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
   'POST /dashboard/channels/remove': { byId: 'channel', form: true },
   'POST /dashboard/channels/test': { byId: 'channel', form: true },
@@ -2652,7 +2851,9 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     token: (await cloud.createToken(whoA, 'alice-token')).id,
     channel: (await cloud.addChannel(whoA, { kind: 'email', target: 'alice-alerts@a.example' })).id,
     app: (await cloud.addApp(whoA, 'com.demo.app')).id,
+    rule: '',
   }
+  ids.rule = (await cloud.putRule(whoA, { subject: 'watch', subjectId: ids.watch, minSeverity: 'high' })).id
   const aToken = await cloud.createToken(whoA, 'alice-check')
   const cookieB = `__Host-sg_session=${b.token}`
 
@@ -2681,6 +2882,7 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
   assert.ok((await cloud.listTokens(whoA)).some((token) => token.id === ids.token))
   assert.ok((await cloud.listChannels(whoA)).some((channel) => channel.id === ids.channel))
   assert.ok((await cloud.listApps(whoA)).some((tracked) => tracked.id === ids.app))
+  assert.ok((await cloud.listRules(whoA)).some((rule) => rule.id === ids.rule))
   assert.ok(await cloud.principalFromAuthorization(`Bearer ${aToken.token}`, null))
 })
 

@@ -152,6 +152,8 @@ export interface FeedChange {
   at: number
   type: string
   summary: string
+  /** How much it matters (KWIK-1289). Changes from before severities read as normal. */
+  severity?: Severity
   json?: JsonChange[] | null
   lines?: string[] | null
   before?: unknown
@@ -175,9 +177,53 @@ export interface ChannelView {
   sentLastHour: number
 }
 
+export type Severity = 'high' | 'normal' | 'low'
+
+/** What a send or held alert was about. Null for tests, older sends, and changes since removed. */
+export interface AlertAbout {
+  id: string
+  subject: 'watch' | 'app'
+  subjectId: string
+  type: string
+  severity: Severity
+}
+
+/** One rule per watch or app; `subjectId: '*'` is the default for every watch or every app. Quiet hours are minutes of the UTC day. */
+export interface AlertRule {
+  id: string
+  subject: 'watch' | 'app'
+  subjectId: string
+  changeTypes: string[]
+  quietStart: number | null
+  quietEnd: number | null
+  maxPerHour: number
+  minSeverity: Severity
+  channelIds: string[]
+  highChannelIds: string[]
+}
+
+/** What PUT /rules takes: quiet hours as UTC `HH:MM`, or null for none. */
+export interface RuleInput {
+  subject: 'watch' | 'app'
+  subjectId: string
+  changeTypes: string[]
+  quietStart: string | null
+  quietEnd: string | null
+  maxPerHour: number
+  minSeverity: Severity
+  channelIds: string[]
+  highChannelIds: string[]
+}
+
 export interface AlertsView {
   channels: ChannelView[]
-  sends: { id: string; at: number; channelId: string; test: boolean; text: string }[]
+  sends: { id: string; at: number; channelId: string; test: boolean; text: string; change: AlertAbout | null }[]
+  /** Waiting for quiet hours to end, soonest first. */
+  held: { id: string; at: number; notBefore: number; channelId: string; text: string; change: AlertAbout | null }[]
+  rules: AlertRule[]
+  watches: { id: string; name: string }[]
+  apps: { id: string; packageName: string }[]
+  changeTypes: { watch: string[]; app: string[] }
 }
 
 export interface Token {
@@ -221,6 +267,8 @@ export const api = {
   alerts: () => request<AlertsView>(`${WS}/alerts`),
   addChannel: (kind: string, target: string) => request<{ id: string }>(`${WS}/channels`, { method: 'POST', body: { kind, target } }),
   testChannel: (id: string) => request<{ sent: true }>(`${WS}/channels/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} }),
+  putRule: (rule: RuleInput) => request<AlertRule>(`${WS}/rules`, { method: 'PUT', body: rule }),
+  removeRule: (id: string) => request<{ removed: true }>(`${WS}/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   removeChannel: (id: string) => request<{ removed: true }>(`${WS}/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   tokens: () => request<{ tokens: Token[] }>(`${WS}/tokens`),
   createToken: (name: string) => request<{ id: string; token: string }>(`${WS}/tokens`, { method: 'POST', body: { name } }),

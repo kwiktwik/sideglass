@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ago, bytes, every, interval, runOutcome, short } from './format'
+import { ago, bytes, clock, every, interval, localToUtc, runOutcome, short, utcToLocal } from './format'
 import { changesPath, matchRoute, section, watchPath } from './routes'
 
 test('every dashboard URL, old and new, lands on a screen', () => {
@@ -21,6 +21,7 @@ test('every dashboard URL, old and new, lands on a screen', () => {
   assert.equal(watchPath('w 1', 'history'), '/dashboard/watches/w%201?tab=history')
   assert.equal(changesPath('app', 'app_1'), '/dashboard/changes?subject=app&id=app_1')
   assert.equal(changesPath(), '/dashboard/changes')
+  assert.equal(changesPath('watch', 'w_1', 'chng_1'), '/dashboard/changes?subject=watch&id=w_1&open=chng_1')
 })
 
 test('times, intervals and run outcomes read as the screens say them', () => {
@@ -57,4 +58,17 @@ test('no screen sets a style attribute, which the dashboard CSP (worker/src/csp.
   const files = [...readdirSync(dir).map((name) => join(dir, name)), ...readdirSync(join(dir, 'screens')).map((name) => join(dir, 'screens', name))].filter((file) => file.endsWith('.tsx'))
   assert.ok(files.length > 5)
   for (const file of files) assert.doesNotMatch(readFileSync(file, 'utf8'), /\bstyle=\{/, file)
+})
+
+test('quiet hours are stored in UTC and shown in the browser zone', () => {
+  assert.equal(clock(0), '00:00')
+  assert.equal(clock(1439), '23:59')
+  assert.equal(clock(-30), '23:30')
+  // India is UTC+5:30: getTimezoneOffset() is -330.
+  assert.equal(utcToLocal(16 * 60 + 30, -330), '22:00')
+  assert.equal(localToUtc('22:00', -330), '16:30')
+  assert.equal(localToUtc('07:00', -330), '01:30')
+  // New York in winter is UTC-5: +300. Late evening there is the next UTC day.
+  assert.equal(localToUtc('22:00', 300), '03:00')
+  assert.equal(utcToLocal(3 * 60, 300), '22:00')
 })

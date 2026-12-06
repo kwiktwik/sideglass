@@ -4,6 +4,7 @@ import { ago, bytes, interval, runOutcome, stamp } from '../format'
 import { Counts, jsonLines, RunDiffLines } from '../ledger'
 import { Link, navigate, useNow, useQueryParam } from '../router'
 import { changesPath } from '../routes'
+import { RuleBlock } from '../rules'
 import { ScreenHead } from '../shell'
 import { ConfirmButton, Empty, Notice, Region, Tabs, useAction, useResource } from '../ui'
 import { whenLabel } from './Overview'
@@ -86,7 +87,38 @@ export function WatchDetail({ id }: { id: string }) {
           <RequestTab watch={data} />
         )}
       </div>
+      <WatchAlerts id={id} name={data.name} />
     </>
+  )
+}
+
+/** The same rule editor as the Alerts screen, for this watch only. */
+function WatchAlerts({ id, name }: { id: string; name: string }) {
+  const [view, reload, setView] = useResource(api.alerts, [])
+  const [notice, setNotice] = useState('')
+  const refresh = async (message: string) => {
+    setView(await api.alerts())
+    setNotice(message)
+  }
+  return (
+    <section className="section" aria-labelledby="watch-alerts">
+      <h2 id="watch-alerts">Alerts for this watch</h2>
+      {notice ? <Notice onClose={() => setNotice('')}>{notice}</Notice> : null}
+      <Region resource={view} retry={reload} what="the alert rule for this watch" rows={1} columns={['Rule', '']}>
+        {(data) => {
+          const rule = data.rules.find((item) => item.subject === 'watch' && item.subjectId === id) ?? null
+          const seed = data.rules.find((item) => item.subject === 'watch' && item.subjectId === '*') ?? null
+          return (
+            <div className="rules">
+              <RuleBlock title={name} subject="watch" subjectId={id} rule={rule} seed={seed} view={data} removable onChange={refresh} />
+              <p className="sub">
+                Channels and the default for every watch are on <Link to="/dashboard/alerts">Alerts</Link>.
+              </p>
+            </div>
+          )
+        }}
+      </Region>
+    </section>
   )
 }
 

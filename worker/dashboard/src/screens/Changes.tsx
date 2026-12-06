@@ -163,6 +163,7 @@ function Days({ changes, now, openId, setOpenId }: { changes: FeedChange[]; now:
                     </td>
                     <td className="wide">
                       {change.summary}{' '}
+                      {change.severity && change.severity !== 'normal' ? <span className={`sev sev-${change.severity}`}>{change.severity}</span> : null}{' '}
                       {hasDetail(change) ? (
                         <button type="button" className="btn btn-quiet" aria-expanded={open} onClick={() => setOpenId(open ? '' : change.id)}>
                           {open ? 'Hide' : 'Show the change'}

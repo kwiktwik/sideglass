@@ -36,9 +36,9 @@ Worker first, which checks the session (no session: `/login?next=…`; no accoun
 | Overview | `/dashboard` | `GET /v1/workspaces/current/overview`, `feed?limit=20`, `board` |
 | Changes | `/dashboard/changes?subject=watch\|app&id=&open=` | `GET /v1/workspaces/current/feed` (cursor `before=<at>_<id>`), `apps/:id` |
 | Watches | `/dashboard/watches?show=all\|changed\|attention\|paused&q=` | `GET /v1/workspaces/current/board` |
-| Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id`, `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline` |
+| Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id`, `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline`; "Alerts for this watch": `alerts`, `PUT rules`, `DELETE rules/:id` |
 | Tracked apps | `/dashboard/changes?subject=app` | the feed, app updates only |
-| Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (webhook URLs masked) |
+| Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (channels with webhook URLs masked, rules, the last 50 sends and held alerts with the change each was about), `PUT rules`, `DELETE rules/:id` |
 | Account | `/dashboard/account?billing=` | `/v1/me`, `tokens`; billing buttons post to `/dashboard/billing*` |
 
 The old `/dashboard/apps/:id` redirects to `/dashboard/changes?subject=app&id=:id`. Sign-in, the magic link,
@@ -156,6 +156,32 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 
 Billing flow (P2-05): the dashboard buttons and `POST /v1/workspaces/current/billing/portal` (`{"flow": "plan" | "cancel" | "payment_method" | "invoices"}`) open a fresh hosted page each time. Stripe Checkout returns to `/dashboard/billing/return?session_id=…`, which reads the session back and applies the plan before the webhook arrives (`POST /v1/workspaces/current/billing/confirm` does the same for API clients). A workspace that already pays is sent to the portal's plan change instead of a second checkout. A portal cancel keeps the plan until the period end. Webhook events to enable: `checkout.session.completed`, `customer.subscription.created|updated|deleted|paused`, `invoice.paid`, `invoice.payment_failed`.
 | `SIDEGLASS_BILLING` | `on` enforces Free, Pro, and Team limits. Unset or `off` includes every feature. The same switch is `ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts` |
+
+## Alerts (KWIK-1289)
+
+Every change event has a `severity` (`high`, `normal`, `low`), set when it is recorded by `src/severity.ts`; rows from
+before read as `normal`. Watch: high when the status moves between 2xx and 4xx/5xx, a field is removed, a price-like
+path changes (the country compare's test), or the watch fails or is paused; low when every changed path is already a
+suggested ignore key. App: version, price, `iap`, permissions and secrets are high; endpoints and SDKs normal; rating,
+description, screenshots, strings, changelog and `updatedAt` low. Watch health is alerted too: `watch-failing` (high) on
+the third run in a row with no answer or a 5xx, once per streak; `watch-recovered` (normal) on the next answer after it;
+`watch-paused` (high) when we pause it for its login (`auth`) or the block list (`host`).
+
+`PUT /v1/workspaces/current/rules` stores one rule per watch or app (`subjectId: '*'` is the default for every watch
+or every app): `changeTypes` (empty: all), `minSeverity` (default `low`), `channelIds` (empty: every channel),
+`highChannelIds` (where high changes go instead; empty: the same as the rest), quiet hours as UTC `HH:MM` (stored as
+minutes of the UTC day; the dashboard shows the browser's zone) and `maxPerHour`. A named channel that was removed is
+ignored, and a list left with none of its channels counts as unset. `DELETE /v1/workspaces/current/rules/:id` removes one.
+Held alerts keep the watch or app and the change, so they count against the hourly cap when they go out and carry the
+same link and lines as one sent at once.
+
+`deliver()` builds one `AlertEvent` (`src/alert.ts`): `{ text, event: { id, type, severity, subject, subjectId, name,
+summary, at, url, changes } }`. Webhooks get it as JSON with `text` first (the same sentence as before, plus the
+severity); Slack gets `text` and `blocks` (a header with the name and severity, up to 5 change lines, a button to
+`url`); email gets the summary as the subject and up to 10 lines and the link. `changes` holds at most 10 lines, each
+value cut to 200 characters and masked as the dashboard compare masks bodies (`maskChange`, `maskText`). `url` is the
+change on `/dashboard/changes` under `SIDEGLASS_CLOUD_ORIGIN`. An alert with a raw secret anywhere in it is not sent.
+The Test button sends the same shape with `type: "test"`.
 
 Watches and alert webhooks only call public addresses. A Worker cannot see the address its socket connects to, so the host is resolved over DNS-over-HTTPS (`cloudflare-dns.com`, A and AAAA) when the watch or webhook is saved and again right before every call, and refused when any answer is loopback, private, link-local, CGNAT, unique-local, multicast, documentation or the metadata address (IPv4 inside IPv6 included). Every request goes out with `redirect: 'manual'`. A watch follows up to five redirects, and each hop gets the same rules as the saved host before it is sent: the address check, the block list, that host's backoff and its per-minute cap. A hop to another origin, or from https to http, goes without the body and without credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, `X-Api-Key`, `X-Auth-Token`, `Api-Key`). An alert webhook never follows a redirect.
 

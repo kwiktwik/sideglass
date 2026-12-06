@@ -450,6 +450,7 @@ app.post(`${ws}/channels`, async (c) => json(await cloudOf(c).addChannel(who(c),
 app.post(`${ws}/channels/:id/test`, async (c) => json(await cloudOf(c).testChannel(who(c), c.req.param('id'))))
 app.get(`${ws}/rules`, async (c) => json({ rules: await cloudOf(c).listRules(who(c)) }))
 app.put(`${ws}/rules`, async (c) => json(await cloudOf(c).putRule(who(c), await body(c, bodies.object))))
+app.delete(`${ws}/rules/:id`, async (c) => json(await cloudOf(c).removeRule(who(c), c.req.param('id'))))
 app.post(`${ws}/shares`, async (c) => json(await cloudOf(c).createShare(who(c), await body(c, bodies.share)), 201))
 
 /** A channel form that failed, for a browser without the dashboard script. */

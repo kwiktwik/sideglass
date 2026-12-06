@@ -37,9 +37,9 @@ const priceDiff = [
 ]
 
 const feed = [
-  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', where: 'GET api.example.com/v2/prices?region=in', at: NOW - 38 * MIN, type: 'body', summary: 'Prices: 4 fields changed', json: priceDiff, lines: null },
-  { id: 'c2', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'version', summary: 'com.example.shop: version 4.12.0 → 4.13.1', before: '4.12.0', after: '4.13.1' },
-  { id: 'c3', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'changelog', summary: 'com.example.shop: changelog edited', before: 'Bug fixes.', after: 'New checkout. Pay later with UPI.' },
+  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', where: 'GET api.example.com/v2/prices?region=in', at: NOW - 38 * MIN, type: 'response', summary: 'Prices: 4 JSON fields changed', severity: 'high', json: priceDiff, lines: null },
+  { id: 'c2', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'version', summary: 'com.example.shop: version 4.12.0 → 4.13.1', severity: 'high', before: '4.12.0', after: '4.13.1' },
+  { id: 'c3', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'changelog', summary: 'com.example.shop: changelog edited', severity: 'low', before: 'Bug fixes.', after: 'New checkout. Pay later with UPI.' },
   { id: 'c4', subject: 'watch', subjectId: 'w_feature', name: 'Feature flags', where: 'GET config.example.com/flags/android', at: NOW - 26 * HOUR, type: 'body', summary: 'Feature flags: 2 fields changed', json: [{ path: 'flags.newCheckout', old: false, new: true }, { path: 'flags.payLater.rollout', old: 10, new: 50 }], lines: null },
   { id: 'c5', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 3 * DAY, type: 'endpoints', summary: 'com.example.shop: endpoints changed', before: ['GET /v1/cart'], after: ['GET /v2/cart', 'POST /v2/paylater/eligibility'] },
   { id: 'c6', subject: 'watch', subjectId: 'w_offers', name: 'Offers banner', where: 'GET cdn.example.com/offers/home.json', at: NOW - 9 * DAY, type: 'body', summary: 'Offers banner: text changed', json: null, lines: ['- "title": "Diwali sale"', '+ "title": "Winter sale"'] },
@@ -77,10 +77,36 @@ const channels = [
 ]
 
 const sends = [
-  { id: 's1', at: NOW - 38 * MIN, channelId: 'ch_mail', test: false, text: 'Prices: 4 fields changed\nhttps://sideglass.kwiktwik.com/dashboard/watches/w_prices' },
-  { id: 's2', at: NOW - 26 * HOUR, channelId: 'ch_mail', test: false, text: 'Feature flags: 2 fields changed' },
-  { id: 's3', at: NOW - 26 * HOUR, channelId: 'ch_slack', test: false, text: 'Feature flags: 2 fields changed' },
+  { id: 's1', at: NOW - 38 * MIN, channelId: 'ch_slack', test: false, text: 'Prices: 4 JSON fields changed (high)', change: { id: 'c1', subject: 'watch', subjectId: 'w_prices', type: 'response', severity: 'high' } },
+  { id: 's2', at: NOW - 26 * HOUR, channelId: 'ch_mail', test: false, text: 'Feature flags: 2 JSON fields changed (normal)', change: { id: 'c4', subject: 'watch', subjectId: 'w_feature', type: 'response', severity: 'normal' } },
+  { id: 's3', at: NOW - 3 * DAY, channelId: 'ch_mail', test: true, text: 'Sideglass Cloud test. If you can read this, the channel works.', change: null },
 ]
+
+// Quiet hours 16:30–01:30 UTC: 22:00–07:00 in India.
+const rules = [
+  { id: 'rule_watches', subject: 'watch', subjectId: '*', changeTypes: [], quietStart: 990, quietEnd: 90, maxPerHour: 10, minSeverity: 'normal', channelIds: ['ch_mail'], highChannelIds: ['ch_slack'] },
+  { id: 'rule_prices', subject: 'watch', subjectId: 'w_prices', changeTypes: ['response', 'watch-failing'], quietStart: null, quietEnd: null, maxPerHour: 20, minSeverity: 'low', channelIds: [], highChannelIds: [] },
+  { id: 'rule_shop', subject: 'app', subjectId: 'app_demo', changeTypes: ['version', 'price', 'permissions'], quietStart: null, quietEnd: null, maxPerHour: 5, minSeverity: 'high', channelIds: ['ch_slack'], highChannelIds: [] },
+]
+
+const held = [
+  { id: 'hold_1', at: NOW - 2 * HOUR, notBefore: NOW + 5 * HOUR, channelId: 'ch_mail', text: 'com.example.shop: changelog changed (low)', change: { id: 'c3', subject: 'app', subjectId: 'app_demo', type: 'changelog', severity: 'low' } },
+]
+
+const changeTypes = {
+  watch: ['response', 'ignore-suggestion', 'watch-failing', 'watch-recovered', 'watch-paused'],
+  app: ['version', 'updatedAt', 'changelog', 'description', 'rating', 'price', 'screenshots', 'iap', 'endpoints', 'sdks', 'permissions', 'strings', 'secrets'],
+}
+
+const alerts = {
+  channels,
+  sends,
+  held,
+  rules,
+  watches: watches.map(({ id, name }) => ({ id, name })),
+  apps: [{ id: 'app_demo', packageName: 'com.example.shop' }],
+  changeTypes,
+}
 
 const entitlements = {
   plan: 'pro', planName: 'Pro', billingEnabled: true, status: 'active', periodEnd: NOW + 18 * DAY, graceUntil: null, suspended: false,
@@ -105,7 +131,7 @@ function empty(path: string): unknown {
   if (path.endsWith('/overview')) return { watches: { total: 0, active: 0, paused: 0, failing: 0 }, apps: { total: 0, paused: 0 }, changes: { day: 0, week: 0 }, alerts: { channels: 0, failing: 0, sentDay: 0 }, lastChangeAt: null, asOf: NOW }
   if (path.endsWith('/board')) return { watches: [] }
   if (path.includes('/feed')) return { changes: [], next: null }
-  if (path.endsWith('/alerts')) return { channels: [], sends: [] }
+  if (path.endsWith('/alerts')) return { channels: [], sends: [], held: [], rules: [], watches: [], apps: [], changeTypes }
   if (path.endsWith('/tokens')) return { tokens: [] }
   if (path.endsWith('/runs')) return { runs: [] }
   if (path.endsWith('/snapshots')) return { baselineSnapshotId: null, latestSnapshotId: null, snapshots: [] }
@@ -124,7 +150,7 @@ function full(path: string): unknown {
     const shown = feed.filter((change) => (!subject || change.subject === subject) && (!id || change.subjectId === id))
     return { changes: shown.slice(0, limit), next: null }
   }
-  if (path.endsWith('/alerts')) return { channels, sends }
+  if (path.endsWith('/alerts')) return alerts
   if (path.endsWith('/tokens')) return { tokens }
   if (/\/watches\/[^/]+\/runs$/.test(path)) return { runs }
   if (/\/watches\/[^/]+\/snapshots$/.test(path)) return snapshots
