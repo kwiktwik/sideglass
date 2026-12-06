@@ -2,6 +2,7 @@ import type { AlertChannel, AlertRule, ChangeEvent, JsonChange } from './model'
 import { releaseNote, type ReleaseRef } from './releases'
 import type { Severity } from './severity'
 import { maskChange, maskText } from './snapshots'
+import { uiComparePath } from './ui-changes'
 
 /** At most this many change lines in an alert, each value cut to MAX_VALUE characters. */
 export const MAX_CHANGES = 10
@@ -67,6 +68,9 @@ export function alertLines(change: Pick<ChangeEvent, 'type' | 'before' | 'after'
     for (const line of after) if (typeof line === 'string') lines.push({ path: 'body', old: line.startsWith('- ') ? cell(line.slice(2)) : null, new: line.startsWith('+ ') ? cell(line.slice(2)) : line.startsWith('- ') ? null : cell(line) })
   } else if (change.type === 'ignore-suggestion' && Array.isArray(after)) {
     for (const path of after) if (typeof path === 'string') lines.push({ path: cut(path), old: null, new: null })
+  } else if (change.type.startsWith('ui-') && Array.isArray(after)) {
+    // A UI snapshot change keeps the diff's summary lines in `after` and the compare it came from in `before`.
+    for (const line of after) if (typeof line === 'string') lines.push({ path: change.type, old: null, new: cell(line) })
   } else if (LIST_TYPES.has(change.type) && (Array.isArray(before) || Array.isArray(after))) {
     for (const item of Array.isArray(before) ? before : []) lines.push({ path: change.type, old: cell(item), new: null })
     for (const item of Array.isArray(after) ? after : []) lines.push({ path: change.type, old: null, new: cell(item) })
@@ -76,7 +80,10 @@ export function alertLines(change: Pick<ChangeEvent, 'type' | 'before' | 'after'
   return lines.slice(0, MAX_CHANGES)
 }
 
-export function changeUrl(origin: string, change: Pick<ChangeEvent, 'id' | 'subject' | 'subjectId'>): string {
+export function changeUrl(origin: string, change: Pick<ChangeEvent, 'id' | 'subject' | 'subjectId'> & Partial<Pick<ChangeEvent, 'type' | 'before'>>): string {
+  // A UI snapshot change opens its compare on the app page's UI tab.
+  const ui = change.subject === 'app' && change.type?.startsWith('ui-') ? uiComparePath(change.subjectId, change.before) : null
+  if (ui) return `${origin}${ui}`
   const params = new URLSearchParams({ subject: change.subject, id: change.subjectId, open: change.id })
   return `${origin}/dashboard/changes?${params}`
 }

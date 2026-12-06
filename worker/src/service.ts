@@ -1,7 +1,7 @@
 import { packageFromPlayLink } from '../../src/main/store/package-name'
 import { foldBilling, hmacHex, isPortalFlow, type BillingProvider, type BillingView } from './billing'
 import { enforcePlanLimits } from './billing-flag'
-import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, userCode } from './crypto'
+import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqual, sha256, sha256Bytes, userCode } from './crypto'
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
 import { maskBody, maskChange, maskText, snapshotKey } from './snapshots'
@@ -12,6 +12,8 @@ import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from 
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
 import { RELEASE_WINDOW_MS, releaseVersion, suggestApps, watchCallsEndpoint } from './releases'
+import { diffUiSnapshots, validateUiSnapshot, type UiSnapshot } from '../../src/main/ui-snapshot'
+import { imageType, uiChanges, uiComparePath, uiShotKey, uiSnapshotKey, uiSummary, watchMatchesCall, type UiCompareRef } from './ui-changes'
 import { Phones, type Allowance, type HeartbeatReply, type PhoneHost, type PhoneTokens } from './phones'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
@@ -29,6 +31,7 @@ import type {
   SdkRule,
   StoredHeader,
   TrackedApp,
+  UiSnapshotRow,
   User,
   Watch,
   WatchSnapshot,
@@ -63,6 +66,11 @@ const TICK_LEASE_MS = 15 * 60_000
 const EXPORT_LINK_MS = 15 * 60_000
 /** Export files are removed from R2 after this. */
 const EXPORT_KEEP_MS = 86_400_000
+/** Largest UI snapshot body (KWIK-1295), and largest screenshot. */
+export const UI_SNAPSHOT_MAX_BYTES = 5 * 1024 * 1024
+export const UI_SHOT_MAX_BYTES = 1024 * 1024
+/** With billing off, no flow keeps fewer UI snapshots than this. */
+const UI_KEEP_UNBILLED = 100
 /** An alarm this late is set again by the minute cron, in case setting it failed. */
 const ALARM_SLACK_MS = 5 * 60_000
 const UNIT: Record<string, number> = { sec: 1, min: 60, hr: 3600, day: 86_400 }
@@ -157,7 +165,7 @@ export interface DeletionQueue {
 
 /** The slice of an R2 bucket binding the service uses. */
 export interface ExportBucket {
-  put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>
+  put(key: string, value: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>
   get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null>
   delete(keys: string | string[]): Promise<void>
   list(options: { prefix: string; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>
@@ -838,6 +846,7 @@ export class CloudService {
     for (const workspace of workspaces) {
       await this.deleteObjects(`exports/${workspace.id}/`)
       await this.deleteObjects(`snapshots/${workspace.id}/`)
+      await this.deleteObjects(`ui/${workspace.id}/`)
       await this.store.eraseWorkspace(workspace.id)
     }
     await this.store.sessions.removeForUser(user.id)
@@ -885,6 +894,8 @@ export class CloudService {
         watches: watches.map((watch) => this.publicWatch(watch, workspace)),
         runs: runs.map(({ id: runId, watchId, at, status, bytes, error, diff, exit }) => ({ id: runId, watchId, at, status, bytes, error, diff, exit })),
         analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
+        // The rows only: the bodies and screenshots stay in R2.
+        uiSnapshots: (await this.store.uiSnapshots.list(id)).map(publicUiSnapshot),
         alertChannels: (await this.store.channels.list(id)).map(({ id: channelId, kind, target, createdAt }) => ({ id: channelId, kind, target, createdAt })),
         alertRules: await this.store.rules.list(id),
         apiTokens: (await this.store.tokens.list(id)).map(({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt })),
@@ -1246,6 +1257,203 @@ export class CloudService {
     this.assertOwner(principal)
     const fingerprints = await this.fingerprints()
     return (await this.store.analyses.list(principal.workspace.id)).map((item) => this.publicAnalysis(item, fingerprints))
+  }
+
+  // --- UI snapshots (KWIK-1295) ---
+
+  /** UI snapshot bodies and screenshots live only in R2: without a bucket they are refused, never put in D1. */
+  private uiBucket(): ExportBucket {
+    if (!this.bucket) throw new CloudError(503, 'storage', 'UI snapshots need R2 storage, which is not set up on this server.')
+    return this.bucket
+  }
+
+  /**
+   * Stores one UI snapshot from the runner (KWIK-1287): the row in D1, the body encrypted in R2. When the
+   * workspace tracks the package, it is diffed against the newest one captured before it for the same flow, and
+   * each kind of finding is recorded on the app and alerted. `missingShots` are the screenshots to PUT next.
+   */
+  async uploadUiSnapshot(principal: Principal, raw: Uint8Array): Promise<{ id: string; missingShots: string[]; tracked: boolean; url: string }> {
+    this.assertOwner(principal)
+    this.assertLive(principal.workspace)
+    const bucket = this.uiBucket()
+    if (raw.byteLength > UI_SNAPSHOT_MAX_BYTES) throw new CloudError(413, 'size', 'A UI snapshot can be at most 5 MB.')
+    let input: unknown
+    try {
+      input = JSON.parse(new TextDecoder().decode(raw))
+    } catch {
+      throw new CloudError(400, 'json', 'The request body is not JSON.')
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new CloudError(400, 'json', 'The request body is not a JSON object.')
+    const { confirmedRight, ...rest } = input as Record<string, unknown>
+    if (confirmedRight !== true) throw new CloudError(400, 'rights', 'Confirm you have the right to run and record this app.')
+    let snapshot: UiSnapshot
+    try {
+      snapshot = validateUiSnapshot(rest)
+    } catch (error) {
+      throw new CloudError(400, 'snapshot', (error as Error).message)
+    }
+    const pkg = packageFromPlayLink(snapshot.packageName)
+    if (!pkg || pkg !== snapshot.packageName) throw new CloudError(400, 'package', 'That is not a package name.')
+    const workspace = principal.workspace
+    const app = await this.store.apps.byPackage(workspace.id, pkg)
+    const id = randomId('uis')
+    const r2Key = uiSnapshotKey(workspace.id, id)
+    await bucket.put(r2Key, await encryptText(this.masterKey, workspace.wrappedKey, JSON.stringify(snapshot)), { httpMetadata: { contentType: 'text/plain' } })
+    const shots = [...new Set(snapshot.screens.map((screen) => screen.shotSha256).filter((sha): sha is string => !!sha))]
+    const row: UiSnapshotRow = {
+      id,
+      workspaceId: workspace.id,
+      packageName: pkg,
+      appId: app?.id ?? null,
+      versionName: snapshot.versionName,
+      versionCode: snapshot.versionCode,
+      flowName: snapshot.flow.name,
+      flowSha256: snapshot.flow.sha256,
+      capturedAt: snapshot.capturedAt,
+      receivedAt: this.now(),
+      screenCount: snapshot.screens.length,
+      complete: snapshot.complete,
+      r2Key,
+      shots,
+    }
+    await this.store.uiSnapshots.add(row)
+    const present = new Set(await this.store.uiShots.present(workspace.id, shots))
+    const flowRows = await this.store.uiSnapshots.list(workspace.id, { packageName: pkg, flowName: row.flowName })
+    const previous = flowRows.find((item) => item.id !== id && item.capturedAt < row.capturedAt)
+    if (app && previous) await this.recordUiChanges(workspace, app, previous, row, snapshot)
+    await this.pruneUiSnapshots(workspace, flowRows, id)
+    const ref = previous ? { from: previous.id, to: id, flow: row.flowName } : { from: id, to: id, flow: row.flowName }
+    return {
+      id,
+      missingShots: shots.filter((sha) => !present.has(sha)),
+      tracked: Boolean(app),
+      url: app ? `${this.origin}${uiComparePath(app.id, ref)}` : `${this.origin}/dashboard/apps`,
+    }
+  }
+
+  /** One change per kind of finding, on the app, through the same rules and alerts as every app change. */
+  private async recordUiChanges(workspace: Workspace, app: TrackedApp, previous: UiSnapshotRow, row: UiSnapshotRow, snapshot: UiSnapshot): Promise<void> {
+    const before = await this.uiBody(workspace, previous)
+    const diff = diffUiSnapshots(before, snapshot)
+    const ref: UiCompareRef = { from: previous.id, to: row.id, flow: row.flowName, fromVersion: previous.versionName, toVersion: row.versionName }
+    for (const found of uiChanges(before, snapshot, diff)) {
+      const change = await this.addChange(workspace.id, 'app', app.id, found.type, uiSummary(app.packageName, row.versionName, found.lines), ref, found.lines, appSeverity(found.type))
+      await this.deliver(workspace, change, app.packageName, null)
+    }
+  }
+
+  /** Keeps the plan's number of snapshots per app and flow, newest captured first, and always the one just uploaded. */
+  private async pruneUiSnapshots(workspace: Workspace, flowRows: UiSnapshotRow[], keepId: string): Promise<void> {
+    const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
+    const limit = (await this.limitsOf(view.plan)).uiSnapshots
+    const keep = this.enforcePlans ? limit : Math.max(limit, UI_KEEP_UNBILLED)
+    const doomed = flowRows.filter((item) => item.id !== keepId).slice(Math.max(keep - 1, 0))
+    if (doomed.length) await this.removeUiSnapshots(workspace.id, doomed)
+  }
+
+  /** Removes rows and their bodies, and every screenshot no snapshot left in the workspace names. */
+  private async removeUiSnapshots(workspaceId: string, rows: UiSnapshotRow[]): Promise<void> {
+    await this.store.uiSnapshots.remove(workspaceId, rows.map((item) => item.id))
+    const bucket = this.uiBucket()
+    await bucket.delete(rows.map((item) => item.r2Key))
+    const named = new Set((await this.store.uiSnapshots.list(workspaceId)).flatMap((item) => item.shots))
+    const orphans = [...new Set(rows.flatMap((item) => item.shots))].filter((sha) => !named.has(sha))
+    if (!orphans.length) return
+    await bucket.delete(orphans.map((sha) => uiShotKey(workspaceId, sha)))
+    await this.store.uiShots.remove(workspaceId, orphans)
+  }
+
+  private async uiBody(workspace: Workspace, row: UiSnapshotRow): Promise<UiSnapshot> {
+    const object = await this.uiBucket().get(row.r2Key)
+    if (!object) throw new CloudError(410, 'snapshot', 'This UI snapshot is no longer stored.')
+    return JSON.parse(await decryptText(this.masterKey, workspace.wrappedKey, await new Response(object.body).text())) as UiSnapshot
+  }
+
+  private async mustUiSnapshot(principal: Principal, id: string): Promise<UiSnapshotRow> {
+    this.assertOwner(principal)
+    const row = await this.store.uiSnapshots.get(principal.workspace.id, id)
+    if (!row) throw new CloudError(404, 'snapshot', 'No such UI snapshot.')
+    return row
+  }
+
+  /** A screenshot the snapshot named and the workspace does not have yet. The bytes must hash to the name. */
+  async putUiShot(principal: Principal, id: string, sha: string, bytes: Uint8Array): Promise<{ stored: true; sha256: string }> {
+    const row = await this.mustUiSnapshot(principal, id)
+    this.assertLive(principal.workspace)
+    const bucket = this.uiBucket()
+    if (!row.shots.includes(sha)) throw new CloudError(404, 'shot', 'This UI snapshot names no such screenshot.')
+    if (bytes.byteLength > UI_SHOT_MAX_BYTES) throw new CloudError(413, 'size', 'A screenshot can be at most 1 MB.')
+    const type = imageType(bytes)
+    if (!type) throw new CloudError(415, 'image', 'Send the screenshot as PNG, JPEG or WebP.')
+    if ((await sha256Bytes(bytes)) !== sha) throw new CloudError(400, 'hash', 'The screenshot does not match its sha256.')
+    await bucket.put(uiShotKey(row.workspaceId, sha), bytes, { httpMetadata: { contentType: type } })
+    await this.store.uiShots.add({ workspaceId: row.workspaceId, sha256: sha, bytes: bytes.byteLength, contentType: type, at: this.now() })
+    return { stored: true, sha256: sha }
+  }
+
+  /** The picture, only to the workspace and only through a snapshot that names it. Never cached, never a public link. */
+  async uiShot(principal: Principal, id: string, sha: string): Promise<Response> {
+    const row = await this.mustUiSnapshot(principal, id)
+    const bucket = this.uiBucket()
+    const shot = row.shots.includes(sha) ? await this.store.uiShots.get(row.workspaceId, sha) : null
+    const object = shot ? await bucket.get(uiShotKey(row.workspaceId, sha)) : null
+    if (!shot || !object) throw new CloudError(404, 'shot', 'This screenshot was not uploaded.')
+    return new Response(object.body, { headers: { 'content-type': shot.contentType, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } })
+  }
+
+  /** Newest captured first, for one package and flow when given. */
+  async listUiSnapshots(principal: Principal, filter: { packageName?: string; flowName?: string }) {
+    this.assertOwner(principal)
+    const rows = await this.store.uiSnapshots.list(principal.workspace.id, { packageName: filter.packageName || undefined, flowName: filter.flowName || undefined })
+    return { snapshots: rows.map(publicUiSnapshot) }
+  }
+
+  async getUiSnapshot(principal: Principal, id: string) {
+    const row = await this.mustUiSnapshot(principal, id)
+    return { ...publicUiSnapshot(row), body: await this.uiBody(principal.workspace, row) }
+  }
+
+  /**
+   * Two snapshots of one package and their diff, with what the UI tab draws beside it: each screen's screenshot
+   * and calls, and the linked watches whose request a screen of the newer one calls.
+   */
+  async compareUiSnapshots(principal: Principal, fromId: string | undefined, toId: string | undefined) {
+    this.assertOwner(principal)
+    if (!fromId || !toId) throw new CloudError(400, 'compare', 'Pick two UI snapshots to compare.')
+    const from = await this.mustUiSnapshot(principal, fromId)
+    const to = await this.mustUiSnapshot(principal, toId)
+    if (from.packageName !== to.packageName) throw new CloudError(400, 'compare', 'Both UI snapshots must be of the same app.')
+    const workspace = principal.workspace
+    const [before, after] = [await this.uiBody(workspace, from), await this.uiBody(workspace, to)]
+    const diff = diffUiSnapshots(before, after)
+    const app = await this.store.apps.byPackage(workspace.id, to.packageName)
+    const linked = app ? (await this.store.watches.list(workspace.id)).filter((watch) => watch.appId === app.id) : []
+    const screens = (snapshot: UiSnapshot) => snapshot.screens.map(({ id, activity, label, step, shotSha256, calls }) => ({ id, activity, label, step, shotSha256, calls }))
+    const watches: Record<string, { id: string; name: string; method: string; url: string; lastChange: { id: string; at: number; summary: string; severity: string } | null }[]> = {}
+    const lastChange = new Map<string, ChangeEvent | null>()
+    for (const screen of after.screens) {
+      const matched = linked.filter((watch) => screen.calls.some((call) => watchMatchesCall(watch, call)))
+      if (!matched.length) continue
+      watches[screen.id] = []
+      for (const watch of matched) {
+        if (!lastChange.has(watch.id)) lastChange.set(watch.id, latest(await this.store.changes.list(workspace.id, { subject: 'watch', subjectId: watch.id }), (change) => change.at) ?? null)
+        const last = lastChange.get(watch.id)
+        watches[screen.id].push({ id: watch.id, name: watch.name, method: watch.method, url: watch.url, lastChange: last ? { id: last.id, at: last.at, summary: last.summary, severity: last.severity } : null })
+      }
+    }
+    return {
+      from: { ...publicUiSnapshot(from), steps: before.steps, screens: screens(before) },
+      to: { ...publicUiSnapshot(to), steps: after.steps, screens: screens(after) },
+      diff,
+      watches,
+    }
+  }
+
+  async removeUiSnapshot(principal: Principal, id: string): Promise<{ removed: true }> {
+    const row = await this.mustUiSnapshot(principal, id)
+    this.assertLive(principal.workspace)
+    await this.removeUiSnapshots(row.workspaceId, [row])
+    return { removed: true }
   }
 
   // --- watches ---
@@ -2613,6 +2821,12 @@ export class CloudService {
       }
     }
   }
+}
+
+/** A UI snapshot row as the API shows it: without its R2 key. */
+function publicUiSnapshot(row: UiSnapshotRow) {
+  const { r2Key: _key, workspaceId: _workspace, ...rest } = row
+  return rest
 }
 
 function emailOf(input: unknown): string {

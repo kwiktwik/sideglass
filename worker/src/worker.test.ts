@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -25,6 +26,7 @@ import { DEFAULT_FINGERPRINTS } from './sdk'
 import { DEFAULT_PLANS, validPlans } from './plans'
 import { BEAT_LIVE_MS, parsePhoneHosts } from './phones'
 import { newPhoneKey, verifyPhoneToken } from '../../src/shared-phone-token'
+import type { UiSnapshot, UiSnapshotScreen } from '../../src/main/ui-snapshot'
 
 const legal = { ...LEGAL }
 
@@ -1653,14 +1655,16 @@ class MemoryAlarmStorage implements AlarmStorage {
 }
 
 class MemoryBucket implements ExportBucket {
-  objects = new Map<string, { value: string; uploaded: Date }>()
+  /** Text objects in `value`; binary ones (screenshots) also keep their `bytes`. */
+  objects = new Map<string, { value: string; bytes?: Uint8Array; contentType?: string; uploaded: Date }>()
   constructor(private readonly clock: { now(): number }) {}
-  async put(key: string, value: string) {
-    this.objects.set(key, { value, uploaded: new Date(this.clock.now()) })
+  async put(key: string, value: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }) {
+    const bytes = typeof value === 'string' ? undefined : value
+    this.objects.set(key, { value: typeof value === 'string' ? value : '', bytes, contentType: options?.httpMetadata?.contentType, uploaded: new Date(this.clock.now()) })
   }
   async get(key: string) {
     const found = this.objects.get(key)
-    return found ? { body: new Response(found.value).body! } : null
+    return found ? { body: new Response((found.bytes as BodyInit | undefined) ?? found.value).body!, httpMetadata: { contentType: found.contentType } } : null
   }
   async delete(keys: string | string[]) {
     for (const key of [keys].flat()) this.objects.delete(key)
@@ -2708,7 +2712,7 @@ test('without thecurio-auth there is no sign-in, and no GitHub anywhere', async 
  * - signed-in: the caller's own account or the workspace of its session or token
  * - by-id: names an object by id; run below as workspace B with workspace A's ids
  */
-type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app' | 'rule'; form?: true }
+type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app' | 'rule' | 'uiSnapshot'; form?: true }
 const ROUTES: Record<string, Isolation> = {
   'GET /': 'public',
   'GET /login': 'public',
@@ -2821,6 +2825,14 @@ const ROUTES: Record<string, Isolation> = {
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
   'DELETE /v1/workspaces/current/rules/:id': { byId: 'rule' },
   'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
+  // UI snapshots (KWIK-1295). The list filters inside the caller's workspace; compare looks both ids up there (B on A's ids below).
+  'POST /v1/workspaces/current/ui-snapshots': 'signed-in',
+  'GET /v1/workspaces/current/ui-snapshots': 'signed-in',
+  'GET /v1/workspaces/current/ui-snapshots/compare': 'signed-in',
+  'GET /v1/workspaces/current/ui-snapshots/:id': { byId: 'uiSnapshot' },
+  'DELETE /v1/workspaces/current/ui-snapshots/:id': { byId: 'uiSnapshot' },
+  'PUT /v1/workspaces/current/ui-snapshots/:id/shots/:sha256': { byId: 'uiSnapshot' },
+  'GET /v1/workspaces/current/ui-snapshots/:id/shots/:sha256': { byId: 'uiSnapshot' },
   'POST /dashboard/channels/remove': { byId: 'channel', form: true },
   'POST /dashboard/channels/test': { byId: 'channel', form: true },
   'POST /dashboard/tokens/revoke': { byId: 'token', form: true },
@@ -2830,12 +2842,19 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
   const served = [...new Set(app.routes.map((route) => `${route.method} ${route.path}`))].filter((route) => route !== 'ALL /*').sort()
   assert.deepEqual(served, Object.keys(ROUTES).sort(), 'list each new route in ROUTES with how it is isolated')
 
-  const { cloud, mailer } = setup(async (url) => {
-    if (String(url).includes('play.google.com')) return new Response(listing('1.0.0'), { status: 200 })
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
-  })
+  const bucket = new MemoryBucket({ now: () => Date.now() })
+  const { cloud, mailer } = setup(
+    async (url) => {
+      if (String(url).includes('play.google.com')) return new Response(listing('1.0.0'), { status: 200 })
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+    100,
+    undefined,
+    { bucket },
+  )
   const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
-  const concrete = (route: string, id: string) => route.replace(':id', id).replace(':workspace', 'ws_x').replace(':file', 'f.json')
+  let shot = 'x'
+  const concrete = (route: string, id: string) => route.replace(':id', id).replace(':sha256', shot).replace(':workspace', 'ws_x').replace(':file', 'f.json')
 
   for (const [route, rule] of Object.entries(ROUTES)) {
     if (rule === 'public' || route.startsWith('ALL ')) continue
@@ -2855,8 +2874,13 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     channel: (await cloud.addChannel(whoA, { kind: 'email', target: 'alice-alerts@a.example' })).id,
     app: (await cloud.addApp(whoA, 'com.demo.app')).id,
     rule: '',
+    uiSnapshot: '',
   }
   ids.rule = (await cloud.putRule(whoA, { subject: 'watch', subjectId: ids.watch, minSeverity: 'high' })).id
+  const shotA = png('alice-home')
+  ids.uiSnapshot = (await cloud.uploadUiSnapshot(whoA, uiBody(uiSnap('1.0.0', { packageName: 'com.demo.app', screens: [uiScreen('home', { shot: shotA })] })))).id
+  await cloud.putUiShot(whoA, ids.uiSnapshot, sha(shotA), shotA)
+  shot = sha(shotA)
   const aToken = await cloud.createToken(whoA, 'alice-check')
   const cookieB = `__Host-sg_session=${b.token}`
 
@@ -2882,6 +2906,11 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
   // The app page is the dashboard shell; its data is the app read above, which answers B with a 404.
   assert.equal(await asB(`/dashboard/apps/${ids.app}`), await asB('/dashboard/apps'))
   assert.equal((await call(`/v1/workspaces/current/apps/${ids.app}`, { headers: { cookie: cookieB } })).status, 404)
+  // UI snapshots: B's compare of A's ids is a 404, and B's list by A's package finds nothing.
+  assert.equal((await call(`/v1/workspaces/current/ui-snapshots/compare?from=${ids.uiSnapshot}&to=${ids.uiSnapshot}`, { headers: { cookie: cookieB } })).status, 404)
+  assert.deepEqual(JSON.parse(await asB('/v1/workspaces/current/ui-snapshots?package=com.demo.app')), { snapshots: [] })
+  assert.equal((await cloud.getUiSnapshot(whoA, ids.uiSnapshot)).packageName, 'com.demo.app')
+  assert.equal((await cloud.uiShot(whoA, ids.uiSnapshot, shot)).status, 200)
 
   assert.equal((await cloud.getWatch(whoA, ids.watch)).name, 'alice-watch')
   assert.ok((await cloud.listTokens(whoA)).some((token) => token.id === ids.token))
@@ -3606,4 +3635,268 @@ test('the weekly digest groups by app and leads with high severity (KWIK-1292)',
   const digest = mailer.sent.filter((mail) => mail.subject === 'Sideglass weekly digest').at(-1)!.text
   assert.ok(digest.startsWith('com.shop.app\n\n'), digest)
   assert.ok(digest.indexOf('version changed') < digest.indexOf('Cart:'), 'the high release leads')
+})
+
+// --- UI snapshots (KWIK-1295) ---
+
+/** A PNG-shaped picture: the PNG signature, then bytes that make it unique. */
+function png(seed: string): Uint8Array<ArrayBuffer> {
+  return new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...new TextEncoder().encode(seed)])
+}
+
+function sha(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function uiScreen(id: string, patch: { label?: string; structure?: string[]; title?: string; shot?: Uint8Array | null; step?: number; calls?: UiSnapshotScreen['calls'] } = {}): UiSnapshotScreen {
+  return {
+    id,
+    activity: `com.demo.shop/.${id}`,
+    label: patch.label ?? id[0].toUpperCase() + id.slice(1),
+    hash: (patch.structure ?? [`FrameLayout:${id}`]).join('|'),
+    structure: patch.structure ?? [`FrameLayout:${id}`],
+    elements: [{ text: patch.title ?? `${id} title`, desc: '', id: `${id}_title`, cls: 'android.widget.TextView', clickable: false, bounds: [0, 0, 100, 40] }],
+    volatile: [],
+    shotSha256: patch.shot ? sha(patch.shot) : null,
+    step: patch.step ?? 0,
+    calls: patch.calls ?? [],
+  }
+}
+
+function uiSnap(versionName: string, patch: Partial<UiSnapshot> = {}): UiSnapshot {
+  return {
+    format: 1,
+    packageName: 'com.demo.shop',
+    versionName,
+    versionCode: null,
+    flow: { name: 'checkout', sha256: 'f'.repeat(64), steps: 3 },
+    device: { model: 'Pixel 7', sdk: 34, width: 1080, height: 2400, density: 420, locale: 'en-IN' },
+    capturedAt: Date.parse('2026-06-01T10:00:00Z'),
+    durationMs: 9000,
+    complete: true,
+    steps: [{ index: 0, do: 'launch', ok: true }],
+    screens: [uiScreen('home')],
+    edges: [],
+    notifications: [],
+    ...patch,
+  }
+}
+
+function uiBody(snapshot: UiSnapshot, confirmedRight: unknown = true): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(JSON.stringify({ ...snapshot, confirmedRight }))
+}
+
+const CART_CALL = { method: 'GET', host: 'api.example.com', template: '/v1/cart/{cartId}' }
+const SHOTS = { home: png('home'), cart1: png('cart-1'), cart2: png('cart-2'), paylater: png('paylater') }
+
+/** 4.12.0: Home → Cart, complete. 4.13.1: Home's title changed, Cart gained a widget, a Pay later screen and a notification, and the run stopped at step 3. */
+function shopRuns(): [UiSnapshot, UiSnapshot] {
+  const t = Date.parse('2026-06-01T10:00:00Z')
+  const before = uiSnap('4.12.0', {
+    capturedAt: t,
+    steps: [
+      { index: 0, do: 'launch', ok: true, screenId: 'home' },
+      { index: 1, do: 'tap Cart', ok: true, screenId: 'cart' },
+      { index: 2, do: 'tap Pay', ok: true },
+      { index: 3, do: 'tap Done', ok: true },
+    ],
+    screens: [uiScreen('home', { title: 'Welcome', shot: SHOTS.home }), uiScreen('cart', { structure: ['FrameLayout:cart', 'Button:checkout'], shot: SHOTS.cart1, step: 1, calls: [CART_CALL] })],
+    edges: [{ from: 'home', to: 'cart', step: 1, label: 'tap Cart' }],
+  })
+  const after = uiSnap('4.13.1', {
+    capturedAt: t + 86_400_000,
+    complete: false,
+    steps: [
+      { index: 0, do: 'launch', ok: true, screenId: 'home' },
+      { index: 1, do: 'tap Cart', ok: true, screenId: 'cart' },
+      { index: 2, do: 'tap Pay later', ok: true, screenId: 'paylater' },
+      { index: 3, do: 'tap Done', ok: false, error: 'No element "Done"' },
+    ],
+    screens: [
+      uiScreen('home', { title: 'Hello', shot: SHOTS.home }),
+      uiScreen('cart', { structure: ['FrameLayout:cart', 'Button:checkout', 'TextView:paylater'], shot: SHOTS.cart2, step: 1, calls: [CART_CALL] }),
+      uiScreen('paylater', { label: 'Pay later', shot: SHOTS.paylater, step: 2 }),
+    ],
+    edges: [
+      { from: 'home', to: 'cart', step: 1, label: 'tap Cart' },
+      { from: 'cart', to: 'paylater', step: 2, label: 'tap Pay later' },
+    ],
+    notifications: [{ channel: 'offers', title: 'Pay later is here', text: 'Split it in 3' }],
+  })
+  return [before, after]
+}
+
+/** A workspace with R2 that tracks com.demo.shop, a webhook channel, and a watch on the cart call linked to the app. */
+async function uiSetup(options: { enforcePlans?: boolean } = {}) {
+  const posts: unknown[] = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
+    if (String(url).includes('play.google.com')) return new Response(listing('4.12.0'), { status: 200 })
+    if (String(url).startsWith('https://hooks.example.com/')) {
+      posts.push(JSON.parse(String(init?.body)))
+      return new Response('ok')
+    }
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const clockRef = { t: Date.parse('2026-06-02T12:00:00Z'), now() { return this.t } }
+  const bucket = new MemoryBucket(clockRef)
+  const { cloud, mailer, clock } = setup(fetchImpl as typeof fetch, 100, undefined, { bucket, clock: clockRef, enforcePlans: options.enforcePlans ?? false })
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, `ui${Math.random().toString(36).slice(2)}@example.com`)).token)
+  const app = await cloud.addApp(who, 'com.demo.shop')
+  await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/sideglass' })
+  const watch = await cloud.createWatch(who, { name: 'Cart', packageName: 'com.demo.shop', request: { method: 'GET', url: 'https://api.example.com/v1/cart/8812', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const runner = await cloud.createToken(who, 'runner')
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, { ...init, headers: { authorization: `Bearer ${runner.token}`, ...(init?.headers ?? {}) } }), cloud)
+  return { cloud, who, app, watch, bucket, clock, posts, call, mailer }
+}
+
+const UI = '/v1/workspaces/current/ui-snapshots'
+
+test('UI snapshots: upload, missing screenshots, list, get, a screenshot, compare and delete', async () => {
+  const { cloud, who, app, watch, bucket, posts, call } = await uiSetup()
+  const [before, after] = shopRuns()
+
+  assert.equal((await call(UI, { method: 'POST', body: uiBody(before, false) })).status, 400)
+  const invalid = await call(UI, { method: 'POST', body: uiBody({ ...before, screens: [{ ...before.screens[0], shotSha256: 'nope' }] }) })
+  assert.equal(invalid.status, 400)
+  assert.match(((await invalid.json()) as { error: string }).error, /shotSha256/)
+  assert.equal((await call(UI, { method: 'POST', body: new Uint8Array(5 * 1024 * 1024 + 1) })).status, 413)
+
+  const first = await call(UI, { method: 'POST', body: uiBody(before) })
+  assert.equal(first.status, 201)
+  const one = (await first.json()) as { id: string; missingShots: string[]; tracked: boolean; url: string }
+  assert.equal(one.tracked, true)
+  assert.deepEqual(one.missingShots.sort(), [sha(SHOTS.home), sha(SHOTS.cart1)].sort())
+  assert.ok(one.url.startsWith(`https://cloud.test/dashboard/apps/${app.id}?tab=ui`))
+  // The first run of a flow has nothing to compare against.
+  assert.equal(posts.length, 0)
+  // D1 keeps the row only; the body is encrypted in R2.
+  assert.ok(!dump(cloud).includes('Welcome'))
+  const body = bucket.objects.get(`ui/${who.workspace.id}/snapshots/${one.id}.json`)
+  assert.ok(body && !body.value.includes('Welcome'))
+
+  const put = (id: string, name: string, bytes: Uint8Array) => call(`${UI}/${id}/shots/${name}`, { method: 'PUT', headers: { 'content-type': 'image/png' }, body: bytes as BodyInit })
+  assert.equal((await put(one.id, sha(SHOTS.paylater), SHOTS.paylater)).status, 404, 'a picture the snapshot does not name')
+  assert.equal((await put(one.id, sha(SHOTS.home), SHOTS.cart1)).status, 400, 'bytes that do not hash to the name')
+  const text = new TextEncoder().encode('not a picture')
+  assert.equal((await put(one.id, sha(SHOTS.home), text)).status, 415)
+  assert.equal((await put(one.id, sha(SHOTS.home), new Uint8Array(1024 * 1024 + 1))).status, 413)
+  for (const shot of [SHOTS.home, SHOTS.cart1]) assert.equal((await put(one.id, sha(shot), shot)).status, 200)
+
+  const second = (await (await call(UI, { method: 'POST', body: uiBody(after) })).json()) as { id: string; missingShots: string[]; tracked: boolean }
+  // Home's picture is stored once per workspace.
+  assert.deepEqual(second.missingShots.sort(), [sha(SHOTS.cart2), sha(SHOTS.paylater)].sort())
+  for (const shot of [SHOTS.cart2, SHOTS.paylater]) assert.equal((await put(second.id, sha(shot), shot)).status, 200)
+  assert.equal([...bucket.objects.keys()].filter((key) => key.includes('/shots/')).length, 4)
+
+  // One change per kind, each alerted once, with the severity the PRD gives it.
+  const changes = (await cloud.appTimeline(who, app.id)).changes.filter((change) => change.type.startsWith('ui-'))
+  assert.deepEqual(Object.fromEntries(changes.map((change) => [change.type, change.severity])), {
+    'ui-flow-broken': 'high',
+    'ui-screens': 'normal',
+    'ui-layout': 'normal',
+    'ui-navigation': 'normal',
+    'ui-notifications': 'normal',
+    'ui-text': 'low',
+  })
+  const alerts = posts as { text: string; event: { type: string; url: string; changes: { new: string }[] } }[]
+  assert.deepEqual(alerts.map((alert) => alert.event.type).sort(), changes.map((change) => change.type).sort())
+  const broken = alerts.find((alert) => alert.event.type === 'ui-flow-broken')!
+  assert.match(broken.text, /^com\.demo\.shop 4\.13\.1: The flow broke in the new version at step 3 \(tap Done\)/)
+  assert.ok(broken.event.url.includes(`from=${one.id}`) && broken.event.url.includes(`to=${second.id}`))
+  assert.match(alerts.find((alert) => alert.event.type === 'ui-text')!.event.changes[0].new, /home_title text changed from "Welcome" to "Hello"/)
+
+  const list = (await (await call(`${UI}?package=com.demo.shop&flow=checkout`)).json()) as { snapshots: { id: string; versionName: string; r2Key?: string }[] }
+  assert.deepEqual(list.snapshots.map((row) => row.versionName), ['4.13.1', '4.12.0'])
+  assert.equal(list.snapshots[0].r2Key, undefined)
+  const got = (await (await call(`${UI}/${second.id}`)).json()) as { complete: boolean; body: UiSnapshot }
+  assert.equal(got.complete, false)
+  assert.equal(got.body.screens[0].elements[0].text, 'Hello')
+
+  const image = await call(`${UI}/${second.id}/shots/${sha(SHOTS.paylater)}`)
+  assert.equal(image.status, 200)
+  assert.equal(image.headers.get('cache-control'), 'private, no-store')
+  assert.equal(image.headers.get('content-type'), 'image/png')
+  assert.deepEqual(new Uint8Array(await image.arrayBuffer()), SHOTS.paylater)
+  assert.equal((await call(`${UI}/${one.id}/shots/${sha(SHOTS.paylater)}`)).status, 404, 'only through a snapshot that names it')
+
+  const compared = (await (await call(`${UI}/compare?from=${one.id}&to=${second.id}`)).json()) as {
+    diff: { screens: { added: { id: string }[]; changed: { after: { id: string } }[]; unchanged: number }; incomplete: { after: boolean } }
+    to: { screens: { id: string; shotSha256: string | null }[] }
+    watches: Record<string, { id: string; name: string }[]>
+  }
+  assert.deepEqual(compared.diff.screens.added.map((screen) => screen.id), ['paylater'])
+  assert.deepEqual(compared.diff.screens.changed.map((screen) => screen.after.id).sort(), ['cart', 'home'])
+  assert.equal(compared.diff.incomplete.after, true)
+  assert.equal(compared.to.screens.find((screen) => screen.id === 'cart')?.shotSha256, sha(SHOTS.cart2))
+  // The screen that calls the linked watch's request shows that watch.
+  assert.deepEqual(compared.watches, { cart: [{ id: watch.id, name: 'Cart', method: 'GET', url: 'https://api.example.com/v1/cart/8812', lastChange: null }] })
+  assert.equal((await call(`${UI}/compare?from=${one.id}`)).status, 400)
+
+  // Another app's snapshot cannot be compared with this one, and an untracked app records nothing.
+  const other = (await (await call(UI, { method: 'POST', body: uiBody(uiSnap('1.0', { packageName: 'com.other.app' })) })).json()) as { id: string; tracked: boolean; missingShots: string[] }
+  assert.equal(other.tracked, false)
+  assert.equal((await call(`${UI}/compare?from=${one.id}&to=${other.id}`)).status, 400)
+  const later = (await (await call(UI, { method: 'POST', body: uiBody(uiSnap('1.1', { packageName: 'com.other.app', capturedAt: Date.parse('2026-06-03T00:00:00Z'), screens: [] })) })).json()) as { tracked: boolean }
+  assert.equal(later.tracked, false)
+  assert.equal(posts.length, 6)
+
+  // Deleting the first run removes its body and the picture only it named; Home's stays for the second run.
+  assert.equal((await call(`${UI}/${one.id}`, { method: 'DELETE' })).status, 200)
+  assert.equal((await call(`${UI}/${one.id}`)).status, 404)
+  assert.ok(!bucket.objects.has(`ui/${who.workspace.id}/snapshots/${one.id}.json`))
+  assert.ok(!bucket.objects.has(`ui/${who.workspace.id}/shots/${sha(SHOTS.cart1)}`))
+  assert.ok(bucket.objects.has(`ui/${who.workspace.id}/shots/${sha(SHOTS.home)}`))
+  assert.equal((await call(`${UI}/${second.id}/shots/${sha(SHOTS.home)}`)).status, 200)
+  assert.deepEqual(rows(cloud, 'ui_shots').map((row) => row.sha256).sort(), [sha(SHOTS.home), sha(SHOTS.cart2), sha(SHOTS.paylater)].sort())
+})
+
+test('UI snapshots are refused without R2, never stored in D1', async () => {
+  const { cloud, mailer } = setup()
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'nobucket@example.com')).token)
+  await assert.rejects(() => cloud.uploadUiSnapshot(who, uiBody(uiSnap('1.0'))), (error: Error & { status?: number }) => error.status === 503)
+  assert.equal(rows(cloud, 'ui_snapshots').length, 0)
+})
+
+test('UI snapshots: the plan keeps so many per app and flow, the oldest pruned on upload; billing off keeps at least 100', async () => {
+  const { cloud, who, bucket } = await uiSetup({ enforcePlans: true })
+  const upload = async (version: string, day: number, shot: Uint8Array) => {
+    const result = await cloud.uploadUiSnapshot(who, uiBody(uiSnap(version, { capturedAt: Date.parse('2026-06-01T00:00:00Z') + day * 86_400_000, screens: [uiScreen('home', { shot })] })))
+    await cloud.putUiShot(who, result.id, sha(shot), shot)
+    return result.id
+  }
+  // Free keeps 2.
+  const oldest = await upload('1', 1, png('one'))
+  await upload('2', 2, png('two'))
+  await upload('3', 3, png('three'))
+  const kept = (await cloud.listUiSnapshots(who, { packageName: 'com.demo.shop', flowName: 'checkout' })).snapshots
+  assert.deepEqual(kept.map((row) => row.versionName), ['3', '2'])
+  assert.ok(!kept.some((row) => row.id === oldest))
+  assert.ok(!bucket.objects.has(`ui/${who.workspace.id}/snapshots/${oldest}.json`))
+  assert.ok(!bucket.objects.has(`ui/${who.workspace.id}/shots/${sha(png('one'))}`))
+  // Another flow has its own count.
+  await cloud.uploadUiSnapshot(who, uiBody(uiSnap('3', { flow: { name: 'login', sha256: 'e'.repeat(64), steps: 1 } })))
+  assert.equal((await cloud.listUiSnapshots(who, { packageName: 'com.demo.shop' })).snapshots.length, 3)
+
+  const off = await uiSetup({ enforcePlans: false })
+  const plans = (await off.cloud.listPlans('admin-secret')).plans.map((plan) => ({ ...plan, uiSnapshots: 2 }))
+  await off.cloud.setPlans('admin-secret', plans)
+  for (let day = 1; day <= 3; day++) await off.cloud.uploadUiSnapshot(off.who, uiBody(uiSnap(String(day), { capturedAt: Date.parse('2026-06-01T00:00:00Z') + day * 86_400_000 })))
+  assert.equal((await off.cloud.listUiSnapshots(off.who, {})).snapshots.length, 3)
+})
+
+test('UI snapshots follow the workspace: the export has the rows, account deletion removes the rows and ui/ in R2', async () => {
+  const { cloud, who, bucket, clock } = await uiSetup()
+  const [before] = shopRuns()
+  const { id } = await cloud.uploadUiSnapshot(who, uiBody(before))
+  await cloud.putUiShot(who, id, sha(SHOTS.home), SHOTS.home)
+  const exported = (await cloud.exportAccount(who)) as { workspaces: { uiSnapshots: { id: string; r2Key?: string; flowName: string }[] }[] }
+  assert.deepEqual(exported.workspaces[0].uiSnapshots.map((row) => [row.id, row.flowName, row.r2Key]), [[id, 'checkout', undefined]])
+  assert.ok([...bucket.objects.keys()].some((key) => key.startsWith(`ui/${who.workspace.id}/`)))
+
+  const { dueAt } = await cloud.requestDeletion(who)
+  clock.t = dueAt + 1
+  assert.equal(await cloud.purgeUser(who.user.id, clock.t), true)
+  assert.ok(![...bucket.objects.keys()].some((key) => key.startsWith(`ui/${who.workspace.id}/`)))
+  assert.equal(rows(cloud, 'ui_snapshots').length, 0)
+  assert.equal(rows(cloud, 'ui_shots').length, 0)
 })

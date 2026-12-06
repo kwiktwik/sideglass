@@ -375,3 +375,21 @@ export interface PhoneSession {
   /** When the lab reported the phone rebuilt (or the lease ran out and a cron noticed). Until then the slot is taken. */
   releasedAt: number | null
 }
+
+/** A stored UI snapshot (KWIK-1295): the row. The body is in R2 at `r2Key`, encrypted with the workspace key. */
+export interface UiSnapshotRow {
+  id: string
+  workspaceId: string
+  packageName: string
+  appId: string | null
+  versionName: string
+  versionCode: number | null
+  flowName: string
+  flowSha256: string
+  capturedAt: number
+  receivedAt: number
+  screenCount: number
+  complete: boolean
+  r2Key: string
+  shots: string[]
+}

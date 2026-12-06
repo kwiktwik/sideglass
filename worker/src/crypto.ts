@@ -81,3 +81,9 @@ export async function decryptText(master: string, wrappedKey: string, packed: st
   const dataKey = b64(await open(master, wrappedKey))
   return new TextDecoder().decode(await open(dataKey, packed))
 }
+
+/** Hex sha256 of raw bytes, as the runner names a screenshot. */
+export async function sha256Bytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes as BufferSource)
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}

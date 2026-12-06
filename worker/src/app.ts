@@ -5,7 +5,7 @@ import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
 import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
 import { adminSignInPage, adminWorkspacePage, checkEmailPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, welcomePage } from './pages'
-import { safeNext, type CloudService, type Principal } from './service'
+import { safeNext, UI_SHOT_MAX_BYTES, UI_SNAPSHOT_MAX_BYTES, type CloudService, type Principal } from './service'
 
 /**
  * HTTP API, the server-rendered sign-in and policy pages, and the dashboard shell. JSON under /v1. The
@@ -422,6 +422,16 @@ app.get(`${ws}/apps/:id`, async (c) =>
 app.post(`${ws}/analyses`, async (c) => json(await cloudOf(c).recordAnalysis(who(c), (await body(c, bodies.analysis)) as Parameters<CloudService['recordAnalysis']>[1]), 201))
 app.get(`${ws}/analyses`, async (c) => json({ analyses: await cloudOf(c).listAnalyses(who(c)) }))
 app.get(`${ws}/watches`, async (c) => json({ watches: await cloudOf(c).listWatches(who(c)) }))
+// UI snapshots (KWIK-1295). `compare` is registered before `:id` so it is not read as an id.
+app.post(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).uploadUiSnapshot(who(c), await rawBody(c, UI_SNAPSHOT_MAX_BYTES, 'A UI snapshot can be at most 5 MB.')), 201))
+app.get(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).listUiSnapshots(who(c), { packageName: c.req.query('package'), flowName: c.req.query('flow') })))
+app.get(`${ws}/ui-snapshots/compare`, async (c) => json(await cloudOf(c).compareUiSnapshots(who(c), c.req.query('from'), c.req.query('to'))))
+app.get(`${ws}/ui-snapshots/:id`, async (c) => json(await cloudOf(c).getUiSnapshot(who(c), c.req.param('id'))))
+app.delete(`${ws}/ui-snapshots/:id`, async (c) => json(await cloudOf(c).removeUiSnapshot(who(c), c.req.param('id'))))
+app.put(`${ws}/ui-snapshots/:id/shots/:sha256`, async (c) =>
+  json(await cloudOf(c).putUiShot(who(c), c.req.param('id'), c.req.param('sha256'), await rawBody(c, UI_SHOT_MAX_BYTES, 'A screenshot can be at most 1 MB.'))),
+)
+app.get(`${ws}/ui-snapshots/:id/shots/:sha256`, async (c) => cloudOf(c).uiShot(who(c), c.req.param('id'), c.req.param('sha256')))
 app.post(`${ws}/watches`, async (c) => json(await cloudOf(c).createWatch(who(c), await body(c, bodies.any)), 201))
 app.get(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).getWatch(who(c), c.req.param('id'))))
 app.patch(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).setWatchExit(who(c), c.req.param('id'), await body(c, bodies.any))))
@@ -580,6 +590,15 @@ function readCookie(header: string | null, name: string): string | null {
 
 function bearer(c: C): string | null {
   return c.req.header('authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? null
+}
+
+/** The raw body, refused (413) past `max` bytes: by Content-Length before it is read, and by what arrived. */
+async function rawBody(c: C, max: number, message: string): Promise<Uint8Array> {
+  const declared = Number(c.req.header('content-length') ?? 0)
+  if (declared > max) throw new CloudError(413, 'size', message)
+  const bytes = new Uint8Array(await c.req.arrayBuffer())
+  if (bytes.byteLength > max) throw new CloudError(413, 'size', message)
+  return bytes
 }
 
 async function jsonBody(request: Request): Promise<unknown> {

@@ -1,5 +1,6 @@
 import { isPriceLike } from '../../src/shared-geo'
 import type { JsonChange } from './model'
+import { UI_TYPES } from './ui-changes'
 
 /** How much a change matters. Rules send a change only when it is at least the rule's `minSeverity`. */
 export type Severity = 'high' | 'normal' | 'low'
@@ -19,8 +20,8 @@ export function atLeast(severity: Severity, min: Severity): boolean {
 /** Change types a watch records, as stored in `change_events.type`. */
 export const WATCH_TYPES = ['response', 'ignore-suggestion', 'watch-failing', 'watch-recovered', 'watch-paused', 'watch-endpoint-removed'] as const
 
-/** Change types an app records: the listing diff (`diffListing`) and the build diff (`recordVersionDiff`). */
-export const APP_TYPES = ['version', 'updatedAt', 'changelog', 'description', 'rating', 'price', 'screenshots', 'iap', 'endpoints', 'sdks', 'permissions', 'strings', 'secrets'] as const
+/** Change types an app records: the listing diff (`diffListing`), the build diff (`recordVersionDiff`) and UI snapshots (`uiChanges`). */
+export const APP_TYPES = ['version', 'updatedAt', 'changelog', 'description', 'rating', 'price', 'screenshots', 'iap', 'endpoints', 'sdks', 'permissions', 'strings', 'secrets', ...UI_TYPES] as const
 
 const APP_HIGH = new Set(['version', 'price', 'iap', 'permissions', 'secrets', 'ui-flow-broken'])
 const APP_LOW = new Set(['rating', 'description', 'screenshots', 'strings', 'changelog', 'updatedAt', 'ui-text'])

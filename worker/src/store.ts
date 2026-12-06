@@ -22,6 +22,7 @@ import type {
   ShareLink,
   Snapshot,
   TrackedApp,
+  UiSnapshotRow,
   User,
   Watch,
   WatchRun,
@@ -174,6 +175,20 @@ export interface Store {
     olderThan(workspaceId: string, before: number): Promise<WatchSnapshot[]>
     /** How many snapshots of the watch still point at this object, so a shared key is deleted once. */
     countKey(workspaceId: string, watchId: string, r2Key: string): Promise<number>
+  }
+  uiSnapshots: {
+    /** Newest captured first, narrowed to one package and one flow when given. */
+    list(workspaceId: string, filter?: { packageName?: string; flowName?: string }): Promise<UiSnapshotRow[]>
+    get(workspaceId: string, id: string): Promise<UiSnapshotRow | null>
+    add(row: UiSnapshotRow): Promise<void>
+    remove(workspaceId: string, ids: string[]): Promise<void>
+  }
+  uiShots: {
+    /** The hashes, of those asked about, this workspace has uploaded. */
+    present(workspaceId: string, sha256s: string[]): Promise<string[]>
+    add(shot: { workspaceId: string; sha256: string; bytes: number; contentType: string; at: number }): Promise<void>
+    get(workspaceId: string, sha256: string): Promise<{ contentType: string } | null>
+    remove(workspaceId: string, sha256s: string[]): Promise<void>
   }
   hosts: {
     backoff(host: string): Promise<HostBackoff | null>
@@ -584,6 +599,46 @@ export function d1Store(binding: D1Database): Store {
       },
     },
 
+    uiSnapshots: {
+      list: (workspaceId, filter = {}) =>
+        db.select().from(t.uiSnapshots)
+          .where(and(
+            eq(t.uiSnapshots.workspaceId, workspaceId),
+            filter.packageName === undefined ? undefined : eq(t.uiSnapshots.packageName, filter.packageName),
+            filter.flowName === undefined ? undefined : eq(t.uiSnapshots.flowName, filter.flowName),
+          ))
+          .orderBy(desc(t.uiSnapshots.capturedAt), desc(sql`rowid`)),
+      get: async (workspaceId, id) => first(await db.select().from(t.uiSnapshots).where(and(eq(t.uiSnapshots.workspaceId, workspaceId), eq(t.uiSnapshots.id, id)))),
+      add: async (row) => {
+        await db.insert(t.uiSnapshots).values(rowFor(t.uiSnapshots, row))
+      },
+      remove: async (workspaceId, ids) => {
+        for (let i = 0; i < ids.length; i += 50) {
+          await db.delete(t.uiSnapshots).where(and(eq(t.uiSnapshots.workspaceId, workspaceId), inArray(t.uiSnapshots.id, ids.slice(i, i + 50))))
+        }
+      },
+    },
+
+    uiShots: {
+      present: async (workspaceId, sha256s) => {
+        const found: string[] = []
+        for (let i = 0; i < sha256s.length; i += 50) {
+          const rows = await db.select({ sha256: t.uiShots.sha256 }).from(t.uiShots).where(and(eq(t.uiShots.workspaceId, workspaceId), inArray(t.uiShots.sha256, sha256s.slice(i, i + 50))))
+          found.push(...rows.map((row) => row.sha256))
+        }
+        return found
+      },
+      add: async (shot) => {
+        await db.insert(t.uiShots).values(shot).onConflictDoNothing()
+      },
+      get: async (workspaceId, sha256) => first(await db.select({ contentType: t.uiShots.contentType }).from(t.uiShots).where(and(eq(t.uiShots.workspaceId, workspaceId), eq(t.uiShots.sha256, sha256)))),
+      remove: async (workspaceId, sha256s) => {
+        for (let i = 0; i < sha256s.length; i += 50) {
+          await db.delete(t.uiShots).where(and(eq(t.uiShots.workspaceId, workspaceId), inArray(t.uiShots.sha256, sha256s.slice(i, i + 50))))
+        }
+      },
+    },
+
     hosts: {
       backoff: async (host) => first(await db.select().from(t.hostBackoffs).where(eq(t.hostBackoffs.host, host))),
       putBackoff: (backoff) => upsert(t.hostBackoffs, backoff, t.hostBackoffs.host),
@@ -717,6 +772,8 @@ export function d1Store(binding: D1Database): Store {
         db.delete(t.watches).where(eq(t.watches.workspaceId, workspaceId)),
         db.delete(t.watchRuns).where(eq(t.watchRuns.workspaceId, workspaceId)),
         db.delete(t.watchSnapshots).where(eq(t.watchSnapshots.workspaceId, workspaceId)),
+        db.delete(t.uiSnapshots).where(eq(t.uiSnapshots.workspaceId, workspaceId)),
+        db.delete(t.uiShots).where(eq(t.uiShots.workspaceId, workspaceId)),
         db.delete(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)),
         db.delete(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)),
         db.delete(t.alertSends).where(eq(t.alertSends.workspaceId, workspaceId)),

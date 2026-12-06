@@ -24,22 +24,28 @@ export interface PlanRecord {
   phones: number
   /** Phone minutes a workspace may use per calendar month (UTC). Plans saved before this field read as 0. */
   phoneMinutes?: number
+  /** UI snapshots kept per app and flow; the oldest is pruned on upload (KWIK-1295). Plans saved before this field read as the shipped value. */
+  uiSnapshots?: number
   shareLinks: boolean
 }
 
 export interface PlanLimits extends PlanRecord {
   phoneMinutes: number
+  uiSnapshots: number
   listingEveryMs: number
 }
 
 const DAY = 86_400_000
 const COUNTS = ['priceUsdMonthPerUser', 'watches', 'minIntervalSeconds', 'trackedApps', 'historyDays', 'alertsPerHour', 'phones'] as const
 
+/** UI snapshots kept per app and flow when a stored plan predates the field. Placeholders until Rajat confirms them. */
+const UI_SNAPSHOTS: Record<PlanId, number> = { free: 2, pro: 20, team: 100 }
+
 /** Shipped with the server. An admin update replaces it at runtime. */
 export const DEFAULT_PLANS = validPlans(defaults)
 
 export function limitsFrom(record: PlanRecord): PlanLimits {
-  return { ...record, phoneMinutes: record.phoneMinutes ?? 0, listingEveryMs: record.listing === 'daily' ? DAY : 7 * DAY }
+  return { ...record, phoneMinutes: record.phoneMinutes ?? 0, uiSnapshots: record.uiSnapshots ?? UI_SNAPSHOTS[record.id], listingEveryMs: record.listing === 'daily' ? DAY : 7 * DAY }
 }
 
 /** Free, Pro and Team, once each, with whole non-negative numbers. Throws a sentence naming the bad field. */
@@ -56,6 +62,8 @@ export function validPlans(input: unknown): PlanRecord[] {
     }
     const minutes = plan.phoneMinutes ?? 0
     if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 0) throw new Error(`Plan ${id}: phoneMinutes must be a whole number, 0 or more.`)
+    const uiSnapshots = plan.uiSnapshots ?? UI_SNAPSHOTS[id]
+    if (typeof uiSnapshots !== 'number' || !Number.isInteger(uiSnapshots) || uiSnapshots < 1) throw new Error(`Plan ${id}: uiSnapshots must be a whole number, 1 or more.`)
     if ((plan.minIntervalSeconds as number) < 10) throw new Error(`Plan ${id}: minIntervalSeconds cannot be under 10.`)
     if (plan.listing !== 'daily' && plan.listing !== 'weekly') throw new Error(`Plan ${id}: listing must be daily or weekly.`)
     if (typeof plan.shareLinks !== 'boolean') throw new Error(`Plan ${id}: shareLinks must be true or false.`)
@@ -71,6 +79,7 @@ export function validPlans(input: unknown): PlanRecord[] {
       alertsPerHour: plan.alertsPerHour as number,
       phones: plan.phones as number,
       phoneMinutes: minutes,
+      uiSnapshots,
       shareLinks: plan.shareLinks,
     }
   })
