@@ -22,6 +22,7 @@ import type {
   ShareLink,
   Snapshot,
   TrackedApp,
+  UiSnapshotRow,
   User,
   Watch,
   WatchRun,
@@ -126,7 +127,9 @@ export interface Store {
   }
   changes: {
     /** Oldest first. `since` is exclusive, `from` and `to` inclusive. */
-    list(workspaceId: string, filter?: { subject?: 'app' | 'watch'; subjectId?: string; since?: number; from?: number; to?: number }): Promise<ChangeEvent[]>
+    list(workspaceId: string, filter?: { subject?: 'app' | 'watch'; subjectId?: string; since?: number; from?: number; to?: number; type?: string }): Promise<ChangeEvent[]>
+    /** An app's own changes and its linked watches' changes, oldest first by time. `from` and `to` inclusive. */
+    forApp(workspaceId: string, appId: string, watchIds: string[], filter?: { from?: number; to?: number }): Promise<ChangeEvent[]>
     /** The named changes of one workspace, in no order. */
     byIds(workspaceId: string, ids: string[]): Promise<ChangeEvent[]>
     add(change: ChangeEvent): Promise<void>
@@ -146,6 +149,8 @@ export interface Store {
     put(watch: Watch): Promise<void>
     /** Moves the baseline without rewriting the rest of the row. Null drops it, so the next response starts a new one. */
     setBaseline(workspaceId: string, id: string, snapshotId: string | null): Promise<void>
+    /** Links the watch to a tracked app (or unlinks it with null) without rewriting the rest of the row. */
+    setApp(workspaceId: string, id: string, appId: string | null): Promise<void>
     remove(workspaceId: string, id: string): Promise<boolean>
   }
   runs: {
@@ -170,6 +175,20 @@ export interface Store {
     olderThan(workspaceId: string, before: number): Promise<WatchSnapshot[]>
     /** How many snapshots of the watch still point at this object, so a shared key is deleted once. */
     countKey(workspaceId: string, watchId: string, r2Key: string): Promise<number>
+  }
+  uiSnapshots: {
+    /** Newest captured first, narrowed to one package and one flow when given. */
+    list(workspaceId: string, filter?: { packageName?: string; flowName?: string }): Promise<UiSnapshotRow[]>
+    get(workspaceId: string, id: string): Promise<UiSnapshotRow | null>
+    add(row: UiSnapshotRow): Promise<void>
+    remove(workspaceId: string, ids: string[]): Promise<void>
+  }
+  uiShots: {
+    /** The hashes, of those asked about, this workspace has uploaded. */
+    present(workspaceId: string, sha256s: string[]): Promise<string[]>
+    add(shot: { workspaceId: string; sha256: string; bytes: number; contentType: string; at: number }): Promise<void>
+    get(workspaceId: string, sha256: string): Promise<{ contentType: string } | null>
+    remove(workspaceId: string, sha256s: string[]): Promise<void>
   }
   hosts: {
     backoff(host: string): Promise<HostBackoff | null>
@@ -483,10 +502,24 @@ export function d1Store(binding: D1Database): Store {
               filter.since !== undefined ? gt(t.changeEvents.at, filter.since) : undefined,
               filter.from !== undefined ? gte(t.changeEvents.at, filter.from) : undefined,
               filter.to !== undefined ? lte(t.changeEvents.at, filter.to) : undefined,
+              filter.type !== undefined ? eq(t.changeEvents.type, filter.type) : undefined,
             ),
           )
           .orderBy(asc(sql`rowid`))
           .then((rows) => rows.map(toChange)),
+      forApp: async (workspaceId, appId, watchIds, filter = {}) => {
+        const within = [
+          eq(t.changeEvents.workspaceId, workspaceId),
+          filter.from !== undefined ? gte(t.changeEvents.at, filter.from) : undefined,
+          filter.to !== undefined ? lte(t.changeEvents.at, filter.to) : undefined,
+        ]
+        const rows = await db.select().from(t.changeEvents).where(and(...within, eq(t.changeEvents.subject, 'app'), eq(t.changeEvents.subjectId, appId)))
+        // D1 binds at most 100 values a statement, so the watch ids go 90 at a time.
+        for (let i = 0; i < watchIds.length; i += 90) {
+          rows.push(...(await db.select().from(t.changeEvents).where(and(...within, eq(t.changeEvents.subject, 'watch'), inArray(t.changeEvents.subjectId, watchIds.slice(i, i + 90))))))
+        }
+        return rows.sort((a, b) => a.at - b.at).map(toChange)
+      },
       byIds: async (workspaceId, ids) => {
         // D1 binds at most 100 parameters a statement: look the ids up in chunks.
         const out: ChangeEvent[] = []
@@ -511,9 +544,12 @@ export function d1Store(binding: D1Database): Store {
       list: (workspaceId) => db.select().from(t.watches).where(eq(t.watches.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
       get: async (workspaceId, id) => first(await db.select().from(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))),
       due: (now, limit) => db.select().from(t.watches).where(and(eq(t.watches.paused, false), lte(t.watches.nextRunAt, now))).orderBy(asc(sql`rowid`)).limit(limit),
-      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId), ['baselineSnapshotId']),
+      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId), ['baselineSnapshotId', 'appId']),
       setBaseline: async (workspaceId, id, snapshotId) => {
         await db.update(t.watches).set({ baselineSnapshotId: snapshotId }).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))
+      },
+      setApp: async (workspaceId, id, appId) => {
+        await db.update(t.watches).set({ appId }).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))
       },
       remove: async (workspaceId, id) => {
         const gone = await db.delete(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id))).returning({ id: t.watches.id })
@@ -566,6 +602,46 @@ export function d1Store(binding: D1Database): Store {
       countKey: async (workspaceId, watchId, r2Key) => {
         const [row] = await db.select({ n: sql<number>`count(*)` }).from(t.watchSnapshots).where(and(eq(t.watchSnapshots.workspaceId, workspaceId), eq(t.watchSnapshots.watchId, watchId), eq(t.watchSnapshots.r2Key, r2Key)))
         return Number(row?.n ?? 0)
+      },
+    },
+
+    uiSnapshots: {
+      list: (workspaceId, filter = {}) =>
+        db.select().from(t.uiSnapshots)
+          .where(and(
+            eq(t.uiSnapshots.workspaceId, workspaceId),
+            filter.packageName === undefined ? undefined : eq(t.uiSnapshots.packageName, filter.packageName),
+            filter.flowName === undefined ? undefined : eq(t.uiSnapshots.flowName, filter.flowName),
+          ))
+          .orderBy(desc(t.uiSnapshots.capturedAt), desc(sql`rowid`)),
+      get: async (workspaceId, id) => first(await db.select().from(t.uiSnapshots).where(and(eq(t.uiSnapshots.workspaceId, workspaceId), eq(t.uiSnapshots.id, id)))),
+      add: async (row) => {
+        await db.insert(t.uiSnapshots).values(rowFor(t.uiSnapshots, row))
+      },
+      remove: async (workspaceId, ids) => {
+        for (let i = 0; i < ids.length; i += 50) {
+          await db.delete(t.uiSnapshots).where(and(eq(t.uiSnapshots.workspaceId, workspaceId), inArray(t.uiSnapshots.id, ids.slice(i, i + 50))))
+        }
+      },
+    },
+
+    uiShots: {
+      present: async (workspaceId, sha256s) => {
+        const found: string[] = []
+        for (let i = 0; i < sha256s.length; i += 50) {
+          const rows = await db.select({ sha256: t.uiShots.sha256 }).from(t.uiShots).where(and(eq(t.uiShots.workspaceId, workspaceId), inArray(t.uiShots.sha256, sha256s.slice(i, i + 50))))
+          found.push(...rows.map((row) => row.sha256))
+        }
+        return found
+      },
+      add: async (shot) => {
+        await db.insert(t.uiShots).values(shot).onConflictDoNothing()
+      },
+      get: async (workspaceId, sha256) => first(await db.select({ contentType: t.uiShots.contentType }).from(t.uiShots).where(and(eq(t.uiShots.workspaceId, workspaceId), eq(t.uiShots.sha256, sha256)))),
+      remove: async (workspaceId, sha256s) => {
+        for (let i = 0; i < sha256s.length; i += 50) {
+          await db.delete(t.uiShots).where(and(eq(t.uiShots.workspaceId, workspaceId), inArray(t.uiShots.sha256, sha256s.slice(i, i + 50))))
+        }
       },
     },
 
@@ -707,6 +783,8 @@ export function d1Store(binding: D1Database): Store {
         db.delete(t.watches).where(eq(t.watches.workspaceId, workspaceId)),
         db.delete(t.watchRuns).where(eq(t.watchRuns.workspaceId, workspaceId)),
         db.delete(t.watchSnapshots).where(eq(t.watchSnapshots.workspaceId, workspaceId)),
+        db.delete(t.uiSnapshots).where(eq(t.uiSnapshots.workspaceId, workspaceId)),
+        db.delete(t.uiShots).where(eq(t.uiShots.workspaceId, workspaceId)),
         db.delete(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)),
         db.delete(t.alertRules).where(eq(t.alertRules.workspaceId, workspaceId)),
         db.delete(t.alertSends).where(eq(t.alertSends.workspaceId, workspaceId)),

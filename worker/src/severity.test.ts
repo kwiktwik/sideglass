@@ -7,8 +7,12 @@ test('severity: app changes by type, with the listing and build type names the c
   for (const type of ['endpoints', 'sdks', 'ui-screens', 'ui-layout', 'ui-navigation', 'ui-notifications']) assert.equal(appSeverity(type), 'normal', type)
   for (const type of ['rating', 'description', 'screenshots', 'strings', 'changelog', 'updatedAt', 'ui-text']) assert.equal(appSeverity(type), 'low', type)
   assert.equal(appSeverity('ui-flow-broken'), 'high')
-  // Every type the app diffs record has a deliberate severity.
-  assert.equal(APP_TYPES.length, 13)
+  // Every type the app diffs and UI snapshots record has a deliberate severity.
+  assert.equal(APP_TYPES.length, 19)
+})
+
+test('severity: a linked watch whose endpoint a new build dropped is high (KWIK-1292)', () => {
+  assert.equal(watchSeverity({ type: 'watch-endpoint-removed' }), 'high')
 })
 
 test('severity: watch responses', () => {

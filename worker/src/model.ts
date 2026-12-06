@@ -129,6 +129,11 @@ export interface ChangeEvent {
   after: unknown
   /** From severity.ts when recorded. Rows from before severities read as `normal`. */
   severity: Severity
+  /**
+   * A watch change recorded within RELEASE_WINDOW_MS of its app's release: the id of that `version` change.
+   * Null otherwise, and on rows from before releases were kept.
+   */
+  releaseChangeId?: string | null
 }
 
 export interface StoredHeader {
@@ -173,6 +178,8 @@ export interface Watch {
   lastBodyCipher: string | null
   /** The snapshot Compare starts from (alerts diff against the previous snapshot). Never pruned while the watch exists. */
   baselineSnapshotId: string | null
+  /** The tracked app this watch belongs to, in the same workspace. Set by a person or by `packageName` at creation, never guessed. */
+  appId: string | null
 }
 
 /** One distinct response of a watch. The body is encrypted in R2 (r2Key), or in bodyCipher when no bucket is bound. */
@@ -367,4 +374,22 @@ export interface PhoneSession {
   leaseUntil: number
   /** When the lab reported the phone rebuilt (or the lease ran out and a cron noticed). Until then the slot is taken. */
   releasedAt: number | null
+}
+
+/** A stored UI snapshot (KWIK-1295): the row. The body is in R2 at `r2Key`, encrypted with the workspace key. */
+export interface UiSnapshotRow {
+  id: string
+  workspaceId: string
+  packageName: string
+  appId: string | null
+  versionName: string
+  versionCode: number | null
+  flowName: string
+  flowSha256: string
+  capturedAt: number
+  receivedAt: number
+  screenCount: number
+  complete: boolean
+  r2Key: string
+  shots: string[]
 }

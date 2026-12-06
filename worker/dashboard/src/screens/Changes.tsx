@@ -3,7 +3,8 @@ import { api, ApiError, type AppTimeline, type FeedChange } from '../api'
 import { day, dayHeading, stamp } from '../format'
 import { ChangeDiff, changeCounts, Counts } from '../ledger'
 import { Link, setQuery, useNow, useQueryParam } from '../router'
-import { changesPath, watchPath } from '../routes'
+import { appPath, watchPath } from '../routes'
+import { uiChangePath } from '../ui-compare'
 import { ScreenHead } from '../shell'
 import { Empty, Failure, Groove, Region, Skeleton, useResource } from '../ui'
 
@@ -62,7 +63,7 @@ export function Changes() {
   return (
     <>
       <ScreenHead
-        title={subject === 'app' ? 'Tracked apps' : 'Changes'}
+        title={subject === 'app' ? 'App updates' : 'Changes'}
         lede={subject === 'app' ? 'What changed in the Play listings of the apps you track, newest first.' : 'Everything that changed in your APIs and tracked apps, newest first.'}
       />
       <Groove<Subject>
@@ -139,7 +140,7 @@ function Days({ changes, now, openId, setOpenId }: { changes: FeedChange[]; now:
               {group.changes.map((change) => {
                 const kind = kindOf(change)
                 const open = openId === change.id
-                const to = change.subject === 'watch' ? watchPath(change.subjectId) : changesPath('app', change.subjectId)
+                const to = change.subject === 'watch' ? watchPath(change.subjectId) : appPath(change.subjectId)
                 const counts = changeCounts(change)
                 return (
                   <tr key={change.id}>
@@ -164,6 +165,11 @@ function Days({ changes, now, openId, setOpenId }: { changes: FeedChange[]; now:
                     <td className="wide">
                       {change.summary}{' '}
                       {change.severity && change.severity !== 'normal' ? <span className={`sev sev-${change.severity}`}>{change.severity}</span> : null}{' '}
+                      {uiChangePath(change) ? (
+                        <Link className="btn btn-quiet" to={uiChangePath(change)!}>
+                          Compare the screens
+                        </Link>
+                      ) : null}{' '}
                       {hasDetail(change) ? (
                         <button type="button" className="btn btn-quiet" aria-expanded={open} onClick={() => setOpenId(open ? '' : change.id)}>
                           {open ? 'Hide' : 'Show the change'}
@@ -194,7 +200,7 @@ function Days({ changes, now, openId, setOpenId }: { changes: FeedChange[]; now:
 
 const hasDetail = (change: FeedChange) => (change.subject === 'watch' ? change.type !== 'ignore-suggestion' && Boolean(change.json?.length || change.lines?.length) : change.before !== undefined || change.after !== undefined)
 
-/** A tracked app's listing and its versions, above its updates. This is where /dashboard/apps/:id lands. */
+/** A tracked app's listing and its versions, above its updates: what older `changes?subject=app&id=` links open. Its page has the rest. */
 function AppHead({ id }: { id: string }) {
   const [timeline, reload] = useResource(() => api.app(id), [id])
   return (
@@ -205,6 +211,7 @@ function AppHead({ id }: { id: string }) {
             <h2 className="num">{data.app.packageName}</h2>
             <p className="sub">
               {data.app.paused ? `Paused. ${data.app.pauseReason ?? ''}` : data.app.lastFetchedAt ? `Listing checked ${day(data.app.lastFetchedAt)}.` : 'Not checked yet.'} <a href={data.app.playUrl}>Google Play listing</a>{' '}
+              <Link to={appPath(data.app.id)}>Open the app's page</Link>{' '}
               <button type="button" className="btn btn-quiet" onClick={() => setQuery({ id: '', open: '' })}>
                 Show every app
               </button>

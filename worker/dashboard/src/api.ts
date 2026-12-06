@@ -91,6 +91,14 @@ export interface Watch {
   nextRunAt: number
   /** The stored response Compare starts from (alerts diff against the previous snapshot) (KWIK-1132). Null until the first check after the exit moved. */
   baselineSnapshotId: string | null
+  /** The tracked app this watch belongs to (KWIK-1292). */
+  appId: string | null
+}
+
+/** One watch as its page reads it: the app it belongs to, and the apps it looks like it belongs to when it has none. */
+export interface WatchPage extends Watch {
+  app: { id: string; packageName: string } | null
+  suggestedApps: { id: string; packageName: string }[]
 }
 
 export interface WatchSummary extends Watch {
@@ -154,6 +162,8 @@ export interface FeedChange {
   summary: string
   /** How much it matters (KWIK-1289). Changes from before severities read as normal. */
   severity?: Severity
+  /** The release (an app's `version` change) a linked watch's change came within 72 hours of (KWIK-1292). */
+  releaseChangeId?: string | null
   json?: JsonChange[] | null
   lines?: string[] | null
   before?: unknown
@@ -235,16 +245,140 @@ export interface Token {
   lastUsedAt: number | null
 }
 
-export interface AppTimeline {
-  app: { id: string; packageName: string; playUrl: string; paused: boolean; pauseReason: string | null; lastFetchedAt: number | null; lastError?: string | null }
-  snapshots: { id: string; fetchedAt: number; listing: { version: string; rating: number | null; price: string | null } }[]
+export interface TrackedApp {
+  id: string
+  packageName: string
+  playUrl: string
+  paused: boolean
+  pauseReason: string | null
+  lastFetchedAt: number | null
+  lastError?: string | null
 }
+
+/** One row of the Apps screen. */
+export interface AppSummary extends TrackedApp {
+  version: string | null
+  linkedWatches: number
+  /** The app's and its linked watches' changes in the last 7 days. */
+  changesWeek: number
+  newestChange: { id: string; subject: 'watch' | 'app'; subjectId: string; at: number; type: string; summary: string; severity: Severity } | null
+}
+
+/** One entry of an app's timeline: a feed change, with the release it came after. */
+export interface TimelineEntry extends FeedChange {
+  release: { id: string; version: string; at: number } | null
+  /** On a release (`version`): whether the desktop app analysed that version yet. */
+  analysed?: boolean
+}
+
+export type TimelineShow = 'all' | 'app' | 'api' | 'high'
+
+export interface AppTimeline {
+  app: TrackedApp
+  snapshots: { id: string; fetchedAt: number; listing: { version: string; rating: number | null; price: string | null } }[]
+  watches: { id: string; name: string; method: string; url: string; host: string; paused: boolean; pauseReason: string | null; lastChange: { id: string; at: number; summary: string; severity: Severity } | null }[]
+  suggestions: { id: string; name: string; method: string; url: string; host: string }[]
+  timeline: { entries: TimelineEntry[]; next: string | null }
+}
+
+/** One stored UI snapshot (KWIK-1295): a run of one flow on one app version. The body and screenshots stay on the server. */
+export interface UiSnapshotRow {
+  id: string
+  packageName: string
+  appId: string | null
+  versionName: string
+  versionCode: number | null
+  flowName: string
+  flowSha256: string
+  capturedAt: number
+  receivedAt: number
+  screenCount: number
+  complete: boolean
+  shots: string[]
+}
+
+export interface UiCall {
+  method: string
+  host: string
+  template: string
+}
+
+export interface UiScreen {
+  id: string
+  activity: string
+  label: string
+  step: number
+  shotSha256: string | null
+  calls: UiCall[]
+}
+
+export interface UiStep {
+  index: number
+  do: string
+  ok: boolean
+  error?: string
+}
+
+export interface UiScreenRef {
+  id: string
+  activity: string
+  label: string
+  step: number
+}
+
+export interface UiScreenChange {
+  before: UiScreenRef
+  after: UiScreenRef
+  similarity: number
+  structureAdded: string[]
+  structureRemoved: string[]
+  textChanges: { element: string; before: string; after: string }[]
+  clickableAdded: string[]
+  clickableRemoved: string[]
+  shotChanged: boolean
+  orderChanged: boolean
+  callsAdded: string[]
+  callsRemoved: string[]
+}
+
+/** diffUiSnapshots from src/main/ui-snapshot.ts, as the compare returns it. */
+export interface UiDiff {
+  changed: boolean
+  incomplete: { before: boolean; after: boolean }
+  comparedUpToStep: number | null
+  failedSteps: { before?: UiStep; after?: UiStep }
+  screens: { added: UiScreenRef[]; removed: UiScreenRef[]; changed: UiScreenChange[]; unchanged: number }
+  edges: { added: string[]; removed: string[] }
+  notifications: { added: string[]; removed: string[] }
+  summary: string[]
+}
+
+/** A linked watch whose request a screen of the newer run calls. */
+export interface UiLinkedWatch {
+  id: string
+  name: string
+  method: string
+  url: string
+  lastChange: { id: string; at: number; summary: string; severity: Severity } | null
+}
+
+export interface UiComparison {
+  from: UiSnapshotRow & { steps: UiStep[]; screens: UiScreen[] }
+  to: UiSnapshotRow & { steps: UiStep[]; screens: UiScreen[] }
+  diff: UiDiff
+  /** By the newer run's screen id. */
+  watches: Record<string, UiLinkedWatch[]>
+}
+
+/** A screenshot, served only to this workspace through the snapshot that names it. */
+export const uiShotUrl = (snapshotId: string, sha256: string) => `${WS}/ui-snapshots/${encodeURIComponent(snapshotId)}/shots/${encodeURIComponent(sha256)}`
 
 export const api = {
   me: () => request<Me>('/v1/me'),
   overview: () => request<Overview>(`${WS}/overview`),
   board: () => request<{ watches: WatchSummary[] }>(`${WS}/board`),
-  watch: (id: string) => request<Watch>(`${WS}/watches/${encodeURIComponent(id)}`),
+  watch: (id: string) => request<WatchPage>(`${WS}/watches/${encodeURIComponent(id)}`),
+  setWatchApp: (id: string, appId: string | null) => request<WatchPage>(`${WS}/watches/${encodeURIComponent(id)}/app`, { method: 'PUT', body: { appId } }),
   runs: (id: string) => request<{ runs: Run[] }>(`${WS}/watches/${encodeURIComponent(id)}/runs`),
   snapshots: (id: string) => request<SnapshotList>(`${WS}/watches/${encodeURIComponent(id)}/snapshots`),
   /** Empty ids leave the choice to the worker: the baseline against the latest. */
@@ -263,7 +397,17 @@ export const api = {
     for (const [key, value] of Object.entries(query)) if (value !== undefined && value !== '') params.set(key, String(value))
     return request<Feed>(`${WS}/feed?${params}`)
   },
-  app: (id: string) => request<AppTimeline>(`${WS}/apps/${encodeURIComponent(id)}`),
+  apps: () => request<{ apps: AppSummary[] }>(`${WS}/apps`),
+  addApp: (link: string) => request<{ id: string; packageName: string }>(`${WS}/apps`, { method: 'POST', body: { link } }),
+  app: (id: string, query: { show?: TimelineShow; before?: string } = {}) => {
+    const params = new URLSearchParams()
+    if (query.show && query.show !== 'all') params.set('show', query.show)
+    if (query.before) params.set('before', query.before)
+    const search = params.toString()
+    return request<AppTimeline>(`${WS}/apps/${encodeURIComponent(id)}${search ? `?${search}` : ''}`)
+  },
+  uiSnapshots: (packageName: string) => request<{ snapshots: UiSnapshotRow[] }>(`${WS}/ui-snapshots?${new URLSearchParams({ package: packageName })}`),
+  uiCompare: (from: string, to: string) => request<UiComparison>(`${WS}/ui-snapshots/compare?${new URLSearchParams({ from, to })}`),
   alerts: () => request<AlertsView>(`${WS}/alerts`),
   addChannel: (kind: string, target: string) => request<{ id: string }>(`${WS}/channels`, { method: 'POST', body: { kind, target } }),
   testChannel: (id: string) => request<{ sent: true }>(`${WS}/channels/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} }),

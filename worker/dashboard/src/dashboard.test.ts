@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ago, bytes, clock, every, interval, localToUtc, runOutcome, short, utcToLocal } from './format'
-import { changesPath, matchRoute, section, watchPath } from './routes'
+import { appPath, changesPath, matchRoute, NAV, section, watchPath } from './routes'
+import { timelineBlocks } from './timeline'
+import type { TimelineEntry, UiComparison } from './api'
+import { flowsOf, pickPair, sameScreens, screenCounts, uiChangePath } from './ui-compare'
 
 test('every dashboard URL, old and new, lands on a screen', () => {
   assert.deepEqual(matchRoute('/dashboard'), { screen: 'overview' })
@@ -13,6 +16,15 @@ test('every dashboard URL, old and new, lands on a screen', () => {
   assert.deepEqual(matchRoute('/dashboard/changes'), { screen: 'changes' })
   assert.deepEqual(matchRoute('/dashboard/alerts'), { screen: 'alerts' })
   assert.deepEqual(matchRoute('/dashboard/account'), { screen: 'account' })
+  // KWIK-1292: Apps and one app's page are screens again; the old feed link still opens the feed.
+  assert.deepEqual(matchRoute('/dashboard/apps'), { screen: 'apps' })
+  assert.deepEqual(matchRoute('/dashboard/apps/app_1'), { screen: 'app', id: 'app_1' })
+  assert.deepEqual(matchRoute('/dashboard/apps/app_1/x'), { screen: 'missing' })
+  assert.equal(section({ screen: 'app', id: 'app_1' }), 'apps')
+  assert.equal(section({ screen: 'apps' }), 'apps')
+  assert.equal(appPath('app 1', 'watches'), '/dashboard/apps/app%201?tab=watches')
+  assert.equal(NAV.find((item) => item.section === 'apps')?.to, '/dashboard/apps')
+  assert.ok(!NAV.some((item) => item.to.includes('subject=app')))
   assert.deepEqual(matchRoute('/dashboard/nope'), { screen: 'missing' })
   assert.deepEqual(matchRoute('/dashboard/watches/w_1/extra'), { screen: 'missing' })
   assert.equal(section({ screen: 'watch', id: 'w_1' }), 'watches')
@@ -71,4 +83,48 @@ test('quiet hours are stored in UTC and shown in the browser zone', () => {
   // New York in winter is UTC-5: +300. Late evening there is the next UTC day.
   assert.equal(localToUtc('22:00', 300), '03:00')
   assert.equal(utcToLocal(3 * 60, 300), '22:00')
+})
+
+test('an app timeline puts each change under the release it came after, when that release is on the page', () => {
+  const entry = (id: string, patch: Partial<TimelineEntry>): TimelineEntry => ({ id, subject: 'watch', subjectId: 'w', name: 'W', where: null, at: 0, type: 'response', summary: id, release: null, releaseChangeId: null, ...patch })
+  const blocks = timelineBlocks([
+    entry('late', { releaseChangeId: 'rel' }),
+    entry('plain', {}),
+    entry('rel', { subject: 'app', subjectId: 'a', type: 'version', after: '2.0', analysed: false }),
+    entry('orphan', { releaseChangeId: 'gone' }),
+  ])
+  assert.deepEqual(
+    blocks.map((block) => (block.kind === 'release' ? `release:${block.release.id}[${block.under.map((item) => item.id).join(',')}]` : block.change.id)),
+    ['plain', 'release:rel[late]', 'orphan'],
+  )
+})
+
+test('the UI tab picks a flow and two runs: the asked ones, else the previous against the latest (KWIK-1295)', () => {
+  const row = (id: string, flowName: string, capturedAt: number) => ({ id, packageName: 'p', appId: null, versionName: id, versionCode: null, flowName, flowSha256: '', capturedAt, receivedAt: capturedAt, screenCount: 1, complete: true, shots: [] })
+  // Newest first, as the worker sends them.
+  const rows = [row('c3', 'checkout', 30), row('l1', 'login', 25), row('c2', 'checkout', 20), row('c1', 'checkout', 10)]
+  assert.deepEqual(flowsOf(rows), ['checkout', 'login'])
+  assert.deepEqual(pickPair(rows, { flow: '', from: '', to: '' }), { flow: 'checkout', runs: [rows[0], rows[2], rows[3]], from: 'c2', to: 'c3' })
+  assert.equal(pickPair(rows, { flow: 'checkout', from: 'c1', to: 'c2' })?.from, 'c1')
+  // An id from another flow falls back to that flow's defaults.
+  assert.deepEqual(pickPair(rows, { flow: 'login', from: 'c1', to: 'c3' }), { flow: 'login', runs: [rows[1]], from: 'l1', to: 'l1' })
+  assert.equal(pickPair(rows, { flow: 'checkout', from: '', to: 'c2' })?.from, 'c1')
+  assert.equal(pickPair([], { flow: '', from: '', to: '' }), null)
+})
+
+test('a UI change in the feed links straight to its compare; other changes do not', () => {
+  const ref = { from: 'uis_1', to: 'uis_2', flow: 'check out', fromVersion: '1', toVersion: '2' }
+  assert.equal(uiChangePath({ subject: 'app', subjectId: 'app 1', type: 'ui-screens', before: ref }), '/dashboard/apps/app%201?tab=ui&flow=check+out&from=uis_1&to=uis_2')
+  assert.equal(uiChangePath({ subject: 'app', subjectId: 'app_1', type: 'version', before: '1.0' }), null)
+  assert.equal(uiChangePath({ subject: 'app', subjectId: 'app_1', type: 'ui-text', before: null }), null)
+})
+
+test('the Same group is the newer run\'s screens that were neither added nor changed, inside what was compared', () => {
+  const screen = (id: string, step: number) => ({ id, activity: 'a', label: id, step, shotSha256: null, calls: [] })
+  const comparison = {
+    to: { screens: [screen('home', 0), screen('cart', 1), screen('pay', 2), screen('done', 4)] },
+    diff: { comparedUpToStep: 3, screens: { added: [{ id: 'pay', activity: 'a', label: 'pay', step: 2 }], removed: [], changed: [{ after: { id: 'cart' } }], unchanged: 1 } },
+  } as unknown as UiComparison
+  assert.deepEqual(sameScreens(comparison).map((item) => item.id), ['home'])
+  assert.deepEqual(screenCounts(comparison), { added: 1, removed: 0, changed: 1, same: 1 })
 })

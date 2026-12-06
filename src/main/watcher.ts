@@ -80,3 +80,11 @@ export function watchRequestOf(exchange: Exchange): { method: string; url: strin
   if (body && body.length > MAX_REQUEST_BODY) throw new Error('The request body is over 256 KB, too big to watch')
   return { method: exchange.method, url: exchange.url, headers, ...(body ? { body } : {}) }
 }
+
+/**
+ * The app that made the call, when the phone's socket table said (`exchange.app`). Sideglass Cloud links the
+ * watch to that tracked app; an older cloud ignores the field.
+ */
+export function watchPackageOf(exchange: Exchange): string | undefined {
+  return exchange.app && /^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(exchange.app) ? exchange.app : undefined
+}

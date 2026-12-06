@@ -5,7 +5,7 @@ import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
 import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
 import { adminSignInPage, adminWorkspacePage, checkEmailPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, welcomePage } from './pages'
-import { safeNext, type CloudService, type Principal } from './service'
+import { safeNext, UI_SHOT_MAX_BYTES, UI_SNAPSHOT_MAX_BYTES, type CloudService, type Principal } from './service'
 
 /**
  * HTTP API, the server-rendered sign-in and policy pages, and the dashboard shell. JSON under /v1. The
@@ -86,6 +86,7 @@ const bodies = {
   link: z.object({ link: text }),
   analysis: z.object({ packageName: anything, fileNames: anything, confirmedRight: anything, facts: anything }),
   baseline: z.object({ snapshotId: anything }),
+  watchApp: z.object({ appId: anything }),
   channel: z.object({ kind: anything, target: anything }),
   share: z.object({ title: anything, calls: anything }),
   reason: z.object({ reason: text }),
@@ -210,14 +211,6 @@ app.get('/dashboard/billing/return', async (c) => {
   return redirect(`/dashboard/account?billing=${confirmed ? 'return' : 'pending'}`)
 })
 
-// The old tracked-app page moved to the changes feed, filtered to that app. Only the app's own workspace is sent on.
-app.get('/dashboard/apps/:id', async (c) => {
-  const cloud = cloudOf(c)
-  const signedIn = await signedInBrowser(c)
-  if (signedIn instanceof Response) return signedIn
-  const { app: tracked } = await cloud.appTimeline(signedIn.principal, c.req.param('id'))
-  return redirect(`/dashboard/changes?subject=app&id=${encodeURIComponent(tracked.id)}`, signedIn.cookie ?? undefined)
-})
 
 // Every dashboard page is the same index.html; the React app reads the path. Signed out, the browser goes to sign in.
 const dashboardShell = async (c: C) => {
@@ -423,15 +416,28 @@ app.get('/v1/account/export', async (c) => {
 app.post('/v1/account/legal', async (c) => json(await cloudOf(c).acceptLegal(who(c), (await body(c, bodies.legal)).legal)))
 app.get(`${ws}/apps`, async (c) => json({ apps: await cloudOf(c).listApps(who(c)) }))
 app.post(`${ws}/apps`, async (c) => json(await cloudOf(c).addApp(who(c), (await body(c, bodies.link)).link), 201))
-app.get(`${ws}/apps/:id`, async (c) => json(await cloudOf(c).appTimeline(who(c), c.req.param('id'))))
+app.get(`${ws}/apps/:id`, async (c) =>
+  json(await cloudOf(c).appTimeline(who(c), c.req.param('id'), { before: c.req.query('before'), limit: Number(c.req.query('limit') ?? 50), show: c.req.query('show') })),
+)
 app.post(`${ws}/analyses`, async (c) => json(await cloudOf(c).recordAnalysis(who(c), (await body(c, bodies.analysis)) as Parameters<CloudService['recordAnalysis']>[1]), 201))
 app.get(`${ws}/analyses`, async (c) => json({ analyses: await cloudOf(c).listAnalyses(who(c)) }))
 app.get(`${ws}/watches`, async (c) => json({ watches: await cloudOf(c).listWatches(who(c)) }))
+// UI snapshots (KWIK-1295). `compare` is registered before `:id` so it is not read as an id.
+app.post(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).uploadUiSnapshot(who(c), await rawBody(c, UI_SNAPSHOT_MAX_BYTES, 'A UI snapshot can be at most 5 MB.')), 201))
+app.get(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).listUiSnapshots(who(c), { packageName: c.req.query('package'), flowName: c.req.query('flow') })))
+app.get(`${ws}/ui-snapshots/compare`, async (c) => json(await cloudOf(c).compareUiSnapshots(who(c), c.req.query('from'), c.req.query('to'))))
+app.get(`${ws}/ui-snapshots/:id`, async (c) => json(await cloudOf(c).getUiSnapshot(who(c), c.req.param('id'))))
+app.delete(`${ws}/ui-snapshots/:id`, async (c) => json(await cloudOf(c).removeUiSnapshot(who(c), c.req.param('id'))))
+app.put(`${ws}/ui-snapshots/:id/shots/:sha256`, async (c) =>
+  json(await cloudOf(c).putUiShot(who(c), c.req.param('id'), c.req.param('sha256'), await rawBody(c, UI_SHOT_MAX_BYTES, 'A screenshot can be at most 1 MB.'))),
+)
+app.get(`${ws}/ui-snapshots/:id/shots/:sha256`, async (c) => cloudOf(c).uiShot(who(c), c.req.param('id'), c.req.param('sha256')))
 app.post(`${ws}/watches`, async (c) => json(await cloudOf(c).createWatch(who(c), await body(c, bodies.any)), 201))
 app.get(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).getWatch(who(c), c.req.param('id'))))
 app.patch(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).setWatchExit(who(c), c.req.param('id'), await body(c, bodies.any))))
 app.delete(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).removeWatch(who(c), c.req.param('id'))))
 app.get(`${ws}/exits`, async (c) => json({ exits: cloudOf(c).listExits() }))
+app.put(`${ws}/watches/:id/app`, async (c) => json(await cloudOf(c).setWatchApp(who(c), c.req.param('id'), await body(c, bodies.watchApp))))
 app.put(`${ws}/watches/:id/country`, async (c) => json(await cloudOf(c).setWatchCountry(who(c), c.req.param('id'), (await body(c, bodies.country)).country)))
 app.post(`${ws}/watches/:id/compare`, async (c) => json(await cloudOf(c).compareWatch(who(c), c.req.param('id'), (await body(c, bodies.countries)).countries)))
 app.post(`${ws}/watches/:id/resume`, async (c) => json(await cloudOf(c).resumeWatch(who(c), c.req.param('id'))))
@@ -584,6 +590,15 @@ function readCookie(header: string | null, name: string): string | null {
 
 function bearer(c: C): string | null {
   return c.req.header('authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? null
+}
+
+/** The raw body, refused (413) past `max` bytes: by Content-Length before it is read, and by what arrived. */
+async function rawBody(c: C, max: number, message: string): Promise<Uint8Array> {
+  const declared = Number(c.req.header('content-length') ?? 0)
+  if (declared > max) throw new CloudError(413, 'size', message)
+  const bytes = new Uint8Array(await c.req.arrayBuffer())
+  if (bytes.byteLength > max) throw new CloudError(413, 'size', message)
+  return bytes
 }
 
 async function jsonBody(request: Request): Promise<unknown> {
