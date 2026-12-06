@@ -54,8 +54,8 @@ function snapshot(screens: UiSnapshotScreen[], extra: Partial<UiSnapshot> = {}):
 const SETTINGS = 'com.android.settings/.Settings'
 const DISPLAY = 'com.android.settings/.DisplaySettings'
 
-/** The home dump with the nodes carrying the given resource id and everything inside them cut out: a real layout change. */
-function withoutResource(xml: string, resourceId: string): string {
+/** [start, end) of the node carrying the resource id, children included. */
+function nodeRange(xml: string, resourceId: string): [number, number] {
   const start = xml.indexOf(`resource-id="${resourceId}"`)
   assert.ok(start > 0, `fixture has ${resourceId}`)
   const open = xml.lastIndexOf('<node', start)
@@ -63,9 +63,24 @@ function withoutResource(xml: string, resourceId: string): string {
   for (const m of xml.slice(open).matchAll(/<node\b[^>]*?(\/?)>|<\/node>/g)) {
     if (m[0] === '</node>') depth--
     else if (m[1] !== '/') depth++
-    if (depth === 0 && (m[0] === '</node>' || m[1] === '/')) return xml.slice(0, open) + xml.slice(open + (m.index ?? 0) + m[0].length)
+    if (depth === 0 && (m[0] === '</node>' || m[1] === '/')) return [open, open + (m.index ?? 0) + m[0].length]
   }
   throw new Error('unbalanced fixture')
+}
+
+/** The home dump with the nodes carrying the given resource id and everything inside them cut out: a real layout change. */
+function withoutResource(xml: string, resourceId: string): string {
+  const [a, b] = nodeRange(xml, resourceId)
+  return xml.slice(0, a) + xml.slice(b)
+}
+
+/** The dump with two non-nested nodes swapped: same widgets, different order. */
+function swapped(xml: string, idA: string, idB: string): string {
+  const [a0, a1] = nodeRange(xml, idA)
+  const [b0, b1] = nodeRange(xml, idB)
+  const [x0, x1, y0, y1] = a0 < b0 ? [a0, a1, b0, b1] : [b0, b1, a0, a1]
+  assert.ok(x1 <= y0, 'nodes are not nested')
+  return xml.slice(0, x0) + xml.slice(y0, y1) + xml.slice(x1, y0) + xml.slice(x0, x1) + xml.slice(y1)
 }
 
 const home = fixture('settings-home')
@@ -180,4 +195,34 @@ test('edges compare by label, notifications by channel and title', () => {
   const diff = diffUiSnapshots(a, b)
   assert.deepEqual(diff.edges, { added: [], removed: [] })
   assert.deepEqual(diff.notifications, { added: ['promo: Sale'], removed: [] })
+})
+
+test('the same widgets in a different order are a changed screen', () => {
+  const reordered = swapped(home, 'com.android.settings:id/app_bar', 'com.android.settings:id/main_content_scrollable_container')
+  const a = snapshot([screen(home, SETTINGS, 0)])
+  const b = snapshot([screen(reordered, SETTINGS, 0)])
+  assert.notEqual(a.screens[0].id, b.screens[0].id)
+  const diff = diffUiSnapshots(a, b)
+  assert.equal(diff.changed, true)
+  assert.equal(diff.screens.changed.length, 1)
+  assert.equal(diff.screens.changed[0].orderChanged, true)
+  assert.equal(diff.screens.added.length + diff.screens.removed.length, 0)
+  assert.match(diff.summary.join('\n'), /order of its widgets changed/)
+})
+
+test('a run that fails on step 0 says no step finished', () => {
+  const a = snapshot([screen(home, SETTINGS, 0)])
+  const failed = snapshot([], { complete: false, steps: [{ index: 0, do: 'launch', ok: false, error: 'no start' }], edges: [] })
+  const text = diffUiSnapshots(a, failed).summary.join('\n')
+  assert.match(text, /No step finished/)
+  assert.doesNotMatch(text, /step -1/)
+})
+
+test('a renamed activity keeps one label in navigation', () => {
+  const renamed = 'com.android.settings/.homepage.SettingsHomepageActivity'
+  const a = snapshot([screen(home, SETTINGS, 0), screen(display, DISPLAY, 1)])
+  const b = snapshot([screen(home, renamed, 0), screen(display, DISPLAY, 1)])
+  const diff = diffUiSnapshots(a, b)
+  assert.deepEqual(diff.edges, { added: [], removed: [] })
+  assert.equal(diff.changed, false)
 })

@@ -209,6 +209,8 @@ export interface ScreenChange {
   clickableRemoved: string[]
   /** The two screenshots differ. A coarse flag, it does not make a screen changed by itself. */
   shotChanged: boolean
+  /** The same structure lines in a different order: widgets moved without being added or removed. */
+  orderChanged: boolean
   callsAdded: string[]
   callsRemoved: string[]
 }
@@ -310,12 +312,14 @@ function compareScreens(before: UiSnapshotScreen, after: UiSnapshotScreen, simil
     clickableAdded: minus(clickableNames(after), clickableNames(before)),
     clickableRemoved: minus(clickableNames(before), clickableNames(after)),
     shotChanged: before.shotSha256 !== after.shotSha256,
+    orderChanged: before.structure.join('\n') !== after.structure.join('\n'),
     callsAdded: minus(after.calls.map(callKey), before.calls.map(callKey)),
     callsRemoved: minus(before.calls.map(callKey), after.calls.map(callKey)),
   }
 }
 
 const hasChange = (c: ScreenChange) =>
+  c.orderChanged ||
   c.structureAdded.length > 0 ||
   c.structureRemoved.length > 0 ||
   c.textChanges.length > 0 ||
@@ -383,12 +387,14 @@ export function diffUiSnapshots(before: UiSnapshot, after: UiSnapshot): UiSnapsh
   }
   changed.sort((p, q) => p.before.step - q.before.step)
 
-  const labelOf = (snap: UiSnapshot) => {
+  // A paired screen keeps one label on both sides, so renaming an activity does not read as new navigation.
+  const labelOf = (snap: UiSnapshot, side: 0 | 1) => {
     const m = new Map(snap.screens.map((s) => [s.id, s.label]))
+    for (const p of pairs) m.set(p[side].id, p[1].label)
     return (id: string) => m.get(id) ?? id
   }
-  const edgeKeys = (snap: UiSnapshot) => {
-    const label = labelOf(snap)
+  const edgeKeys = (snap: UiSnapshot, side: 0 | 1) => {
+    const label = labelOf(snap, side)
     return snap.edges.filter((e) => !limited || e.step <= limit).map((e) => `${label(e.from)} -> ${label(e.to)} (${e.label})`)
   }
   const notes = (snap: UiSnapshot) => snap.notifications.map((n) => `${n.channel}: ${n.title}`)
@@ -399,7 +405,7 @@ export function diffUiSnapshots(before: UiSnapshot, after: UiSnapshot): UiSnapsh
     comparedUpToStep: limited ? limit : null,
     failedSteps,
     screens: { added: right.map(ref), removed: left.map(ref), changed, unchanged },
-    edges: { added: minus(edgeKeys(after), edgeKeys(before)), removed: minus(edgeKeys(before), edgeKeys(after)) },
+    edges: { added: minus(edgeKeys(after, 1), edgeKeys(before, 0)), removed: minus(edgeKeys(before, 0), edgeKeys(after, 1)) },
     notifications: { added: minus(notes(after), notes(before)), removed: minus(notes(before), notes(after)) },
     summary: [],
   }
@@ -421,10 +427,12 @@ function summarize(d: UiSnapshotDiff): string[] {
   if (after && !before) out.push(`The flow broke in the new version at step ${after.index} (${after.do})${after.error ? `: ${after.error}` : ''}.`)
   else if (before && !after) out.push(`The flow broke in the old version at step ${before.index} (${before.do}) but ran to the end in the new one.`)
   else if (before && after) out.push(`The flow broke in both versions, at step ${before.index} in the old and step ${after.index} in the new.`)
-  if (d.comparedUpToStep !== null) out.push(`Compared only the screens reached up to step ${d.comparedUpToStep}, because a run stopped early.`)
+  if (d.comparedUpToStep !== null && d.comparedUpToStep < 0) out.push('No step finished in a run that stopped early, so no screens were compared.')
+  else if (d.comparedUpToStep !== null) out.push(`Compared only the screens reached up to step ${d.comparedUpToStep}, because a run stopped early.`)
   if (d.screens.removed.length) out.push(`${plural(d.screens.removed.length, 'screen')} removed: ${d.screens.removed.map((s) => s.label).join(', ')}.`)
   if (d.screens.added.length) out.push(`${plural(d.screens.added.length, 'screen')} added: ${d.screens.added.map((s) => s.label).join(', ')}.`)
   for (const c of d.screens.changed) {
+    if (c.orderChanged && !c.structureAdded.length && !c.structureRemoved.length) out.push(`${c.after.label} changed layout: the order of its widgets changed.`)
     const layout = c.structureAdded.length + c.structureRemoved.length + c.clickableAdded.length + c.clickableRemoved.length
     if (layout) {
       out.push(`${c.after.label} changed layout: ${c.structureAdded.length} structure lines added, ${c.structureRemoved.length} removed${c.clickableAdded.length || c.clickableRemoved.length ? `; buttons added: ${c.clickableAdded.join(', ') || 'none'}, removed: ${c.clickableRemoved.join(', ') || 'none'}` : ''}.`)
@@ -459,7 +467,7 @@ export function renderUiDiff(diff: UiSnapshotDiff): string {
   list('Screens removed', diff.screens.removed.map((s) => `${s.label} (${s.activity}, step ${s.step})`))
   list('Screens added', diff.screens.added.map((s) => `${s.label} (${s.activity}, step ${s.step})`))
   for (const c of diff.screens.changed) {
-    lines.push(`### ${c.after.label}${c.before.id === c.after.id ? '' : ` (was ${c.before.label})`}`, '', `Similarity ${c.similarity.toFixed(2)}${c.shotChanged ? ', screenshot differs' : ''}.`, '')
+    lines.push(`### ${c.after.label}${c.before.id === c.after.id ? '' : ` (was ${c.before.label})`}`, '', `Similarity ${c.similarity.toFixed(2)}${c.shotChanged ? ', screenshot differs' : ''}${c.orderChanged ? ', structure order changed' : ''}.`, '')
     if (c.textChanges.length) {
       lines.push('| Element | Before | After |', '|---|---|---|', ...c.textChanges.map((t) => `| ${cell(t.element)} | ${cell(t.before)} | ${cell(t.after)} |`), '')
     }
