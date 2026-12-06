@@ -5,9 +5,11 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { Adb } from '../src/main/adb'
+import { Adb, shellQuote } from '../src/main/adb'
 import { parseNotifications } from '../src/main/notifications'
 import { findAdbOnly } from '../src/main/sdk'
+import { manifestPackage } from '../src/main/clone/axml'
+import { readEntry } from '../src/main/clone/zip'
 import { installApks } from '../src/main/store/apk'
 import { ScreenMap } from '../src/main/screen-map'
 import { parseUiDump, structureHash, structureLines } from '../src/main/ui-dump'
@@ -20,6 +22,7 @@ import {
   deepScrub,
   foregroundActivity,
   inputTextArg,
+  inputTextChunks,
   layoutSignature,
   keyCode,
   packageOf,
@@ -126,11 +129,16 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
     await adb.shell('wm density'),
   )
   device.locale = clipString(device.locale)
+  device.model = clipString(device.model)
 
   if (values.apk) {
     say(`Installing ${values.apk}`)
     let result = await installApks(adb, [resolve(values.apk as string)]).catch((e: Error) => e.message)
     if (/VERSION_DOWNGRADE/.test(result)) {
+      // Only the flow's own app may be removed: an APK of another package that fails this way must not take it away.
+      const manifest = readEntry(readFileSync(resolve(values.apk as string)), 'AndroidManifest.xml')
+      const apkPackage = manifest ? manifestPackage(manifest) : ''
+      if (apkPackage !== pkg) throw new Error(`Install failed: ${result}`)
       // Comparing an older version with a newer one: the app's data is cleared before the flow anyway.
       say('  installed version is newer; uninstalling it first')
       await adb.shell(`pm uninstall ${pkg}`, 60_000)
@@ -215,7 +223,7 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
       case 'launch':
         // Resolve the launcher activity ourselves: monkey does not start an app whose launcher is an activity-alias.
         const resolved = (await adb.shell(`cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ${pkg}`).catch(() => '')).trim().split('\n').pop() ?? ''
-        if (resolved.startsWith(`${pkg}/`)) await adb.shell(`am start -W -n ${resolved}`, 60_000)
+        if (resolved.startsWith(`${pkg}/`)) await adb.shell(`am start -W -n ${shellQuote(resolved)}`, 60_000)
         else await adb.shell(`monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`, 30_000)
         return
       case 'waitFor':
@@ -238,7 +246,7 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
       case 'text': {
         const value = 'env' in step ? process.env[step.env] : step.value
         if (value === undefined) throw new Error(`environment variable ${'env' in step ? step.env : ''} is not set`)
-        await adb.shell(`input text ${inputTextArg(value)}`)
+        for (const chunk of inputTextChunks(value)) await adb.shell(`input text ${inputTextArg(chunk)}`)
         return
       }
       case 'key':
@@ -264,7 +272,7 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
     if (!values['keep-data']) await adb.shell(`pm clear ${pkg}`, 30_000)
 
     for (const [index, step] of flow.steps.entries()) {
-      const label = stepLabel(step)
+      const label = clipString(stepLabel(step))
       const row: UiSnapshotStep = { index, do: label, ok: true }
       steps.push(row)
       say(`Step ${index + 1}/${flow.steps.length}: ${label}`)
@@ -291,10 +299,10 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
     const snapshot: UiSnapshot = deepScrub(
       {
         format: UI_SNAPSHOT_FORMAT,
-        packageName: pkg,
-        versionName: version.versionName,
+        packageName: clipString(pkg),
+        versionName: clipString(version.versionName),
         versionCode: version.versionCode,
-        flow: { name: flow.name, sha256: sha256(flowText), steps: flow.steps.length },
+        flow: { name: clipString(flow.name), sha256: sha256(flowText), steps: flow.steps.length },
         device,
         capturedAt: started,
         durationMs: Date.now() - started,

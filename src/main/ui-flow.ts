@@ -211,6 +211,14 @@ export function swipePoints(dir: 'up' | 'down' | 'left' | 'right', width: number
   }
 }
 
+/**
+ * `input text` turns every `%s` into a space and has no way to escape it, so a literal `%s` is typed as two
+ * separate commands, one ending in `%` and the next starting with `s`. Each chunk goes through [inputTextArg].
+ */
+export function inputTextChunks(value: string): string[] {
+  return value.split(/(?<=%)(?=s)/)
+}
+
 /** Text for `adb shell input text`: spaces as %s, and everything the shell would reinterpret escaped. */
 export function inputTextArg(value: string): string {
   return value.replace(/[^A-Za-z0-9_.,:@/=+-]/g, (c) => (c === ' ' ? '%s' : c === '%' ? '\\%' : `\\${c}`))
@@ -294,7 +302,7 @@ export function parseVersion(dump: string): { versionName: string; versionCode: 
 /** Model, sdk, density and locale from `getprop` output lines (`[key]: [value]`) plus the screen size. */
 export function parseDevice(props: string, size: { width: number; height: number }, densityOut: string): UiSnapshot['device'] {
   const prop = (k: string) => new RegExp(`^\\[${k.replace(/\./g, '\\.')}\\]: \\[(.*)\\]$`, 'm').exec(props)?.[1] ?? ''
-  const density = /(?:Override|Physical) density: (\d+)/.exec(densityOut)
+  const density = /Override density: (\d+)/.exec(densityOut) ?? /Physical density: (\d+)/.exec(densityOut)
   const locale = prop('persist.sys.locale') || prop('ro.product.locale') || [prop('persist.sys.language'), prop('persist.sys.country')].filter(Boolean).join('-')
   return {
     model: prop('ro.product.model'),
@@ -312,14 +320,16 @@ export function settingValue(out: string): string | null {
   return v === '' || v === 'null' ? null : v
 }
 
-/** A copy of [value] with every typed secret replaced in all of its strings (and keys left alone). */
+/** A copy of [value] with every typed secret replaced in its text strings. Keys, hashes and ids are left alone so the snapshot stays valid. */
+const HASH_KEYS = new Set(['shotSha256', 'sha256', 'hash', 'id', 'screenId', 'from', 'to'])
+
 export function deepScrub<T>(value: T, secrets: readonly string[]): T {
   const live = secrets.filter((s) => s.length > 0)
   if (!live.length) return value
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrubSecrets(v, live)
     if (Array.isArray(v)) return v.map(walk)
-    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]))
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, HASH_KEYS.has(k) ? x : walk(x)]))
     return v
   }
   return walk(value) as T

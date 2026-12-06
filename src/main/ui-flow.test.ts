@@ -11,6 +11,7 @@ import {
   findElements,
   foregroundActivity,
   inputTextArg,
+  inputTextChunks,
   layoutSignature,
   parseDevice,
   parseFlow,
@@ -98,6 +99,9 @@ test('typed text is escaped for the shell', () => {
   assert.equal(inputTextArg('hello world'), 'hello%sworld')
   assert.equal(inputTextArg('a;b&c'), 'a\\;b\\&c')
   assert.equal(inputTextArg('100%'), '100\\%')
+  // `input text` would read %s as a space, so it is typed in two pieces.
+  assert.deepEqual(inputTextChunks('100%s a'), ['100%', 's a'])
+  assert.deepEqual(inputTextChunks('50% off'), ['50% off'])
 })
 
 test('password fields lose their text', () => {
@@ -112,6 +116,8 @@ test('a typed secret is scrubbed from every string', () => {
   assert.equal(scrubSecrets('nothing', ['']), 'nothing')
   const out = deepScrub({ a: ['x hunter2'], b: { c: 'hunter2', n: 3 } }, ['hunter2'])
   assert.deepEqual(out, { a: ['x ***'], b: { c: '***', n: 3 } })
+  // A short secret must not corrupt a hash.
+  assert.deepEqual(deepScrub({ shotSha256: 'ab12ab12', text: 'ab12' }, ['ab12']), { shotSha256: 'ab12ab12', text: '***' })
 })
 
 test('volatile elements are the ones whose text changed between two looks', () => {
@@ -146,5 +152,5 @@ test('reads the foreground activity, version and device from adb output', () => 
   assert.equal(foregroundActivity('nothing here'), '')
   assert.deepEqual(parseVersion('    versionCode=13 minSdk=26 targetSdk=35\n    versionName=1.7.0\n'), { versionName: '1.7.0', versionCode: 13 })
   const device = parseDevice('[ro.product.model]: [Pixel 7]\n[ro.build.version.sdk]: [33]\n[persist.sys.locale]: [en-US]\n', { width: 720, height: 1280 }, 'Physical density: 320\nOverride density: 280')
-  assert.deepEqual(device, { model: 'Pixel 7', sdk: 33, width: 720, height: 1280, density: 320, locale: 'en-US' })
+  assert.deepEqual(device, { model: 'Pixel 7', sdk: 33, width: 720, height: 1280, density: 280, locale: 'en-US' })
 })
