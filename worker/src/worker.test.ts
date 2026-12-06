@@ -1241,6 +1241,18 @@ test('a held app alert counts against the hourly cap once it goes out (KWIK-1289
   const deliver = (cloud as unknown as { deliver: (...args: unknown[]) => Promise<void> }).deliver.bind(cloud)
   for (let i = 0; i < 3; i++) await deliver(who.workspace, { id: `chng_more${i}`, workspaceId: who.workspace.id, subject: 'app', subjectId: app.id, at: clock.t, type: 'version', summary: `com.held.app: version changed again ${i}`, before: null, after: null, severity: 'high' }, 'com.held.app', null)
   assert.equal(mailer.sent.filter((mail) => /version changed again/.test(mail.subject)).length, 1)
+
+  // Quiet hours cannot pile up past the cap: held rows count, and a flush stops at the cap.
+  clock.t = Date.parse('2026-06-02T23:30:00Z')
+  for (let i = 0; i < 5; i++) await deliver(who.workspace, { id: `chng_night${i}`, workspaceId: who.workspace.id, subject: 'app', subjectId: app.id, at: clock.t, type: 'version', summary: `com.held.app: night change ${i}`, before: null, after: null, severity: 'high' }, 'com.held.app', null)
+  assert.equal(rows(cloud, 'held_alerts').length, 2)
+  for (const id of ['chng_night0', 'chng_night1']) await cloud.store.changes.add({ id, workspaceId: who.workspace.id, subject: 'app', subjectId: app.id, at: clock.t, type: 'version', summary: `com.held.app: night change ${id}`, before: null, after: null, severity: 'high' })
+  clock.t = Date.parse('2026-06-03T07:00:00Z')
+  // Two sends in the hour before quiet hours end use up the cap.
+  for (let i = 0; i < 2; i++) await cloud.store.alertSends.add({ id: `al_pre${i}`, workspaceId: who.workspace.id, channelId: 'ch_x', watchId: null, subjectId: app.id, changeId: null, at: clock.t - 60_000, text: 'earlier' })
+  await cloud.tick(clock.t)
+  assert.equal(mailer.sent.filter((mail) => /night change/.test(mail.subject)).length, 0)
+  assert.equal(rows(cloud, 'held_alerts').length, 0)
 })
 
 test('a rule sends high-severity changes to Slack and the rest to email only, above its minimum severity (KWIK-1289)', async () => {
@@ -1327,17 +1339,32 @@ test('watch health: failing on the third bad run once per streak, recovered on t
   await run('', 503)
   assert.deepEqual(await types(), ['watch-failing:high'])
   assert.match(alertMails().at(-1)!.subject, /failing, got 502 from api\.example\.com 3 runs in a row \(high\)/)
+  // A 401 ends the streak but is not a good run: no recovery yet.
+  await run('', 503)
+  await run('', 503)
+  await run('', 401)
+  assert.deepEqual(await types(), ['watch-failing:high'])
+  // A new streak alerts again; the 2xx after it is the recovery.
+  await run('', 503)
+  await run('', 503)
+  await run('', 503)
   await run('{"ok":true}')
-  assert.deepEqual(await types(), ['watch-failing:high', 'watch-recovered:normal'])
+  assert.deepEqual(await types(), ['watch-failing:high', 'watch-failing:high', 'watch-recovered:normal'])
   // A short streak that recovers says nothing.
   await run('', 503)
   await run('{"ok":true}')
-  assert.equal((await types()).length, 2)
+  assert.equal((await types()).length, 3)
+  // The same body under a 4xx is a high change, said once.
+  await run('{"ok":true}', 404)
+  await run('{"ok":true}', 404)
+  assert.deepEqual((await types()).slice(3), ['response:high'])
+  assert.match((await cloud.store.changes.list(who.workspace.id)).at(-1)!.summary, /status 200 → 404, same body/)
+  await run('{"ok":true}')
   for (let i = 0; i < 3; i++) {
     await patchWatch(cloud, who.workspace.id, watch.id, { paused: false })
     await run('', 401)
   }
-  assert.deepEqual((await types()).slice(2), ['watch-paused:high'])
+  assert.deepEqual((await types()).slice(-1), ['watch-paused:high'])
   const paused = (await cloud.store.changes.list(who.workspace.id)).at(-1)!
   assert.deepEqual(paused.after, { reason: 'auth' })
   assert.match(alertMails().at(-1)!.text, /answered 401 three times/)
