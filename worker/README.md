@@ -139,10 +139,14 @@ Pushes to `main` deploy through Cloudflare Workers Builds (`sideglass-worker` â†
 
 | Setting | Value |
 |---|---|
-| Build command | `pnpm install --frozen-lockfile --filter sideglass-worker --filter sideglass-dashboard && pnpm --dir worker build:dashboard` |
-| Deploy command | `cd worker && npx wrangler d1 migrations apply sideglass-worker-db --remote && npx wrangler deploy` (the same steps as `pnpm --dir worker deploy:prod`) |
+| Build command | `pnpm install --frozen-lockfile && pnpm --dir worker build:dashboard` |
+| Deploy command | `cd worker && npx wrangler d1 migrations apply sideglass-worker-db --remote && npx wrangler deploy` (applies the D1 migrations, then deploys) |
+| Build variable | `PNPM_VERSION` = `11`, the major CI uses. Without it the build image picks its own older pnpm, which does not read `allowBuilds` in `pnpm-workspace.yaml` |
 | Preview builds | Off |
 | Watch paths | `worker/*`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` |
+
+The install is the whole workspace: pnpm links every workspace package, the Electron app included, even with `--filter`.
+`pnpm --dir worker deploy:prod` does both commands by hand: it builds the dashboard, applies the migrations and deploys.
 
 The build's API token (`Workers Builds â€“ 2026-11-14`, shared with `thecurio-auth`) needs D1 edit as well as Workers edit, for the migrations.
 
