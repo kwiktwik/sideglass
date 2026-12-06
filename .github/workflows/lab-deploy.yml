@@ -1,0 +1,31 @@
+name: Lab deploy
+
+# Builds and restarts the lab server (lab.kwiktwik.com) on the lab box itself, through the
+# self-hosted runner there (label sideglass-lab). Only pushes to main that touch the lab run it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'electron.vite.config.ts'
+      - 'deploy/lab/**'
+      - '.github/workflows/lab-deploy.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: lab-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, sideglass-lab]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash deploy/lab/deploy.sh

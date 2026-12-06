@@ -135,6 +135,22 @@ pnpm --dir worker deploy:dry      # bundles to worker/dist, uploads nothing
 pnpm --dir worker exec wrangler deploy
 ```
 
+Pushes to `main` deploy through Cloudflare Workers Builds (`sideglass-worker` → Settings → Builds, repo
+`kwiktwik/sideglass`, root `/`), like `thecurio-auth`:
+
+| Setting | Value |
+|---|---|
+| Build command | `pnpm install --frozen-lockfile && pnpm --dir worker build:dashboard` |
+| Deploy command | `cd worker && npx wrangler d1 migrations apply sideglass-worker-db --remote && npx wrangler deploy` (applies the D1 migrations, then deploys) |
+| Build variable | `PNPM_VERSION` = `11`, the major CI uses. Without it the build image picks its own older pnpm, which does not read `allowBuilds` in `pnpm-workspace.yaml` |
+| Preview builds | Off |
+| Watch paths | `worker/*`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` |
+
+The install is the whole workspace: pnpm links every workspace package, the Electron app included, even with `--filter`.
+`pnpm --dir worker deploy:prod` does both commands by hand: it builds the dashboard, applies the migrations and deploys.
+
+The build's API token (`Workers Builds – 2026-11-14`, shared with `thecurio-auth`) needs D1 edit as well as Workers edit, for the migrations.
+
 It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins. The desktop app moves an account saved on the workers.dev address to the custom domain when it loads it.
 
 ## Secrets and variables
