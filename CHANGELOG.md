@@ -10,6 +10,9 @@ to [github.com/kwiktwik/sideglass](https://github.com/kwiktwik/sideglass/pulls).
 
 ### Added
 
+- UI snapshot format and diff (`src/main/ui-snapshot.ts`): pairs screens across two runs by structure so a layout change shows as one changed screen, and reports text, clickable, call, navigation and notification changes (KWIK-1290).
+
+
 - Managed geo exits (P4-27, P4-28): pick a country for the phone (Settings, or `set_network_exit` with kind `country`) or for a cloud watch; every capture and watch run records the exit used, and a watch can be compared across countries with differences (prices first) highlighted.
 
 - App profile (T-6, **Profile** tab, MCP `app_profile`): one page per app with permissions, exported components and why, deep links as a route map, SDKs and libraries, native libraries, and the signing certificate (v1/v2/v3/v3.1 schemes, SHA-256/SHA-1/MD5, key-rotation lineage) read from the APK Signing Block. Exports JSON and Markdown.
