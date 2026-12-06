@@ -4,6 +4,7 @@ import { day, dayHeading, stamp } from '../format'
 import { ChangeDiff, changeCounts, Counts } from '../ledger'
 import { Link, setQuery, useNow, useQueryParam } from '../router'
 import { appPath, watchPath } from '../routes'
+import { uiChangePath } from '../ui-compare'
 import { ScreenHead } from '../shell'
 import { Empty, Failure, Groove, Region, Skeleton, useResource } from '../ui'
 
@@ -164,6 +165,11 @@ function Days({ changes, now, openId, setOpenId }: { changes: FeedChange[]; now:
                     <td className="wide">
                       {change.summary}{' '}
                       {change.severity && change.severity !== 'normal' ? <span className={`sev sev-${change.severity}`}>{change.severity}</span> : null}{' '}
+                      {uiChangePath(change) ? (
+                        <Link className="btn btn-quiet" to={uiChangePath(change)!}>
+                          Compare the screens
+                        </Link>
+                      ) : null}{' '}
                       {hasDetail(change) ? (
                         <button type="button" className="btn btn-quiet" aria-expanded={open} onClick={() => setOpenId(open ? '' : change.id)}>
                           {open ? 'Hide' : 'Show the change'}

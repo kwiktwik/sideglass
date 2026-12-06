@@ -86,6 +86,11 @@ export function ChangeDiff({ change }: { change: FeedChange }) {
     if (change.lines?.length) return <DiffLines lines={textLines(change.lines)} label="The change" />
     return null
   }
+  if (change.type.startsWith('ui-')) {
+    // A UI snapshot change: the diff's summary lines. Its compare ref (`before`) is the link beside it.
+    const lines = Array.isArray(change.after) ? change.after.filter((line): line is string => typeof line === 'string') : []
+    return lines.length ? <DiffLines lines={lines.map((text) => ({ sign: ' ', text }))} label="What changed on screen" /> : null
+  }
   if (change.type === 'screenshots') {
     return (
       <div className="shots">

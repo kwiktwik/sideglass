@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import { ago, bytes, clock, every, interval, localToUtc, runOutcome, short, utcToLocal } from './format'
 import { appPath, changesPath, matchRoute, NAV, section, watchPath } from './routes'
 import { timelineBlocks } from './timeline'
-import type { TimelineEntry } from './api'
+import type { TimelineEntry, UiComparison } from './api'
+import { flowsOf, pickPair, sameScreens, screenCounts, uiChangePath } from './ui-compare'
 
 test('every dashboard URL, old and new, lands on a screen', () => {
   assert.deepEqual(matchRoute('/dashboard'), { screen: 'overview' })
@@ -96,4 +97,34 @@ test('an app timeline puts each change under the release it came after, when tha
     blocks.map((block) => (block.kind === 'release' ? `release:${block.release.id}[${block.under.map((item) => item.id).join(',')}]` : block.change.id)),
     ['plain', 'release:rel[late]', 'orphan'],
   )
+})
+
+test('the UI tab picks a flow and two runs: the asked ones, else the previous against the latest (KWIK-1295)', () => {
+  const row = (id: string, flowName: string, capturedAt: number) => ({ id, packageName: 'p', appId: null, versionName: id, versionCode: null, flowName, flowSha256: '', capturedAt, receivedAt: capturedAt, screenCount: 1, complete: true, shots: [] })
+  // Newest first, as the worker sends them.
+  const rows = [row('c3', 'checkout', 30), row('l1', 'login', 25), row('c2', 'checkout', 20), row('c1', 'checkout', 10)]
+  assert.deepEqual(flowsOf(rows), ['checkout', 'login'])
+  assert.deepEqual(pickPair(rows, { flow: '', from: '', to: '' }), { flow: 'checkout', runs: [rows[0], rows[2], rows[3]], from: 'c2', to: 'c3' })
+  assert.equal(pickPair(rows, { flow: 'checkout', from: 'c1', to: 'c2' })?.from, 'c1')
+  // An id from another flow falls back to that flow's defaults.
+  assert.deepEqual(pickPair(rows, { flow: 'login', from: 'c1', to: 'c3' }), { flow: 'login', runs: [rows[1]], from: 'l1', to: 'l1' })
+  assert.equal(pickPair(rows, { flow: 'checkout', from: '', to: 'c2' })?.from, 'c1')
+  assert.equal(pickPair([], { flow: '', from: '', to: '' }), null)
+})
+
+test('a UI change in the feed links straight to its compare; other changes do not', () => {
+  const ref = { from: 'uis_1', to: 'uis_2', flow: 'check out', fromVersion: '1', toVersion: '2' }
+  assert.equal(uiChangePath({ subject: 'app', subjectId: 'app 1', type: 'ui-screens', before: ref }), '/dashboard/apps/app%201?tab=ui&flow=check+out&from=uis_1&to=uis_2')
+  assert.equal(uiChangePath({ subject: 'app', subjectId: 'app_1', type: 'version', before: '1.0' }), null)
+  assert.equal(uiChangePath({ subject: 'app', subjectId: 'app_1', type: 'ui-text', before: null }), null)
+})
+
+test('the Same group is the newer run\'s screens that were neither added nor changed, inside what was compared', () => {
+  const screen = (id: string, step: number) => ({ id, activity: 'a', label: id, step, shotSha256: null, calls: [] })
+  const comparison = {
+    to: { screens: [screen('home', 0), screen('cart', 1), screen('pay', 2), screen('done', 4)] },
+    diff: { comparedUpToStep: 3, screens: { added: [{ id: 'pay', activity: 'a', label: 'pay', step: 2 }], removed: [], changed: [{ after: { id: 'cart' } }], unchanged: 1 } },
+  } as unknown as UiComparison
+  assert.deepEqual(sameScreens(comparison).map((item) => item.id), ['home'])
+  assert.deepEqual(screenCounts(comparison), { added: 1, removed: 0, changed: 1, same: 1 })
 })

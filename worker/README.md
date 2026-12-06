@@ -38,7 +38,7 @@ Worker first, which checks the session (no session: `/login?next=…`; no accoun
 | Watches | `/dashboard/watches?show=all\|changed\|attention\|paused&q=` | `GET /v1/workspaces/current/board` |
 | Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id` (with its app and suggested apps), `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline`, `PUT watches/:id/app`; "Alerts for this watch": `alerts`, `PUT rules`, `DELETE rules/:id` |
 | Apps | `/dashboard/apps` | `GET /v1/workspaces/current/apps` (each app with its version, last check and error, linked watch count, changes in 7 days, newest change); Track an app posts `apps` |
-| App | `/dashboard/apps/:id?tab=timeline\|watches&show=all\|app\|api\|high&open=` | `GET apps/:id` (`before=<at>_<id>`, `show=`), `PUT watches/:id/app` |
+| App | `/dashboard/apps/:id?tab=timeline\|watches\|ui&show=all\|app\|api\|high&open=&flow=&from=&to=` | `GET apps/:id` (`before=<at>_<id>`, `show=`), `PUT watches/:id/app`; the UI tab: `GET ui-snapshots?package=`, `GET ui-snapshots/compare?from=&to=`, `GET ui-snapshots/:id/shots/:sha256` |
 | Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (channels with webhook URLs masked, rules, the last 50 sends and held alerts with the change each was about), `PUT rules`, `DELETE rules/:id` |
 | Account | `/dashboard/account?billing=` | `/v1/me`, `tokens`; billing buttons post to `/dashboard/billing*` |
 
@@ -111,7 +111,7 @@ calls it through the remote binding. Tests use the in-memory `test/fake-auth.ts`
 | `DB` | D1 `sideglass-worker-db` (`a5751a7a-d81e-47e6-8e4f-5a95941f9e40`), every record |
 | `WATCH_ALARM` | Durable Object class `WatchAlarm` (SQLite-backed, migration `v1`), one per watch, keyed `workspaceId:watchId`. Its alarm runs the watch at `nextRunAt`, so intervals below a minute work (the fastest is 10 s). Runs and changes still go to D1 (`watch_runs`, `change_events`). Creating, resuming or rescheduling a watch sets the alarm; pausing (auth failures, the block list, a plan downgrade or capacity choice), suspending, deleting it or the account clears it. Per-host caps hold across objects because they are in D1: the per-minute ceiling (a slot is taken in one statement, so simultaneous alarms cannot all pass it), backoff on 429 and 5xx, and the pause after three 401 or 403 answers |
 | `DELETION_QUEUE` | Queue `sideglass-worker-deletion`. The hourly cron sends `{ userId }` for each account past its deletion date; `queue()` in the same Worker deletes the workspaces, the R2 exports and the watch alarms, emails the confirmation, and only then removes the user row. A failed email fails the message, so the queue retries it (5 times) and the retry can still reach the address; a cancelled deletion is skipped |
-| `BUCKET` | R2 `sideglass-worker`. `GET /v1/account/export` writes `exports/<workspaceId>/<id>.json` and returns `{ url, expiresAt }`, a link signed with the master key (HMAC) that works for 15 minutes; the dashboard's export link redirects to it. The hourly cron removes export files after a day |
+| `BUCKET` | R2 `sideglass-worker`. Watch snapshots (`snapshots/<workspaceId>/…`), UI snapshots (`ui/<workspaceId>/snapshots/<id>.json`, encrypted) and their screenshots (`ui/<workspaceId>/shots/<sha256>`, once per workspace); without it UI snapshots are refused (503). `GET /v1/account/export` writes `exports/<workspaceId>/<id>.json` and returns `{ url, expiresAt }`, a link signed with the master key (HMAC) that works for 15 minutes; the dashboard's export link redirects to it. The hourly cron removes export files after a day |
 | Cron leases | Each schedule takes a D1 lease (`cron:<schedule>`) for its run, so a schedule Cloudflare delivers twice runs once. The three schedules still run side by side. The manual route keeps its own `tick` lease |
 | Cron `* * * * *` | Listing checks, held alerts after quiet hours, the per-host call window, and setting again any watch alarm more than 5 minutes late |
 | Cron `0 * * * *` | Billing grace and cancellation expiry (which pauses watches over the plan), deletion due dates onto the queue, run history, old exports |
@@ -199,6 +199,39 @@ changes inside the plan's history, newest first, paged with the feed's cursor (`
 groups its sentences under each app (a linked watch's under its app, other watches last) and leads with high severity;
 without any app it is the plain list as before.
 
+## UI snapshots (KWIK-1295)
+
+The runner in KWIK-1287 runs a flow on a phone and uploads a UI snapshot of every screen it reached
+(`src/main/ui-snapshot.ts`, which the worker imports for the type, `validateUiSnapshot` and `diffUiSnapshots`; there is no
+second copy). D1 keeps the row (`ui_snapshots`: package, app, version, flow name and sha256, captured and received at, screen
+count, `complete`, the R2 key and the screenshot hashes it names) and `ui_shots` the screenshots the workspace has. The body
+is encrypted with the workspace key in R2 at `ui/<workspaceId>/snapshots/<id>.json`; screenshots are at
+`ui/<workspaceId>/shots/<sha256>`, stored once per workspace. Without `BUCKET` every route that needs R2 answers 503; nothing
+goes to D1 instead. Workspace API token or session, owner only; uploads, screenshots and deletes are refused while suspended.
+
+| Route | What |
+|---|---|
+| `POST /v1/workspaces/current/ui-snapshots` | A `UiSnapshot` plus `"confirmedRight": true` (400 without it), at most 5 MB (413), checked with `validateUiSnapshot`. `201 { id, missingShots, tracked, url }`: `missingShots` are the screenshot hashes this workspace does not have yet |
+| `PUT …/ui-snapshots/:id/shots/:sha256` | Raw PNG, JPEG or WebP (by its bytes, 415 otherwise), at most 1 MB. 404 unless the snapshot names that hash; 400 unless the bytes hash to it |
+| `GET …/ui-snapshots?package=&flow=` | Rows, newest captured first |
+| `GET …/ui-snapshots/:id` | The row and the body |
+| `GET …/ui-snapshots/:id/shots/:sha256` | The image (`cache-control: private, no-store`), only through a snapshot that names it. Never a public or signed link, never in an alert |
+| `GET …/ui-snapshots/compare?from=&to=` | Both rows with their steps and screens (screenshot hash and calls), `diffUiSnapshots(from, to)`, and `watches`: by screen of `to`, the linked watches whose method, host and path template (`templatePath`) a call of that screen matches, with their last change. Both must be the same package |
+| `DELETE …/ui-snapshots/:id` | Removes the row and the body; a screenshot goes when no other snapshot in the workspace names it |
+
+On upload, when the workspace tracks the package and the same flow has a run captured before this one, the two are diffed
+and each kind with findings is recorded once on the app, with the diff's own summary lines, and alerted through `deliver()`:
+`ui-flow-broken` (high; the previous run was complete and this one is not), `ui-screens`, `ui-layout` (structure or
+buttons, and calls a changed screen gained or lost), `ui-navigation`, `ui-notifications` (normal) and `ui-text` (low; volatile
+texts never count). The change keeps `{ from, to, flow, fromVersion, toVersion }` in `before` and the lines in `after`; its
+alert link, and its row in the Changes feed and on the timeline, open that compare on the app's UI tab. An untracked package
+is stored and answers `tracked: false`. Each upload is a new row, so the same version uploaded again is diffed against the
+one before it.
+
+Plans keep `uiSnapshots` per app and flow (Free 2, Pro 20, Team 100: placeholders until confirmed); the oldest captured is
+pruned on upload, never the one just uploaded. With `SIDEGLASS_BILLING` off none is pruned below 100. The export has the
+rows (not the bodies or images); account deletion removes `ui/<workspaceId>/` and the rows.
+
 ## Alerts (KWIK-1289)
 
 Every change event has a `severity` (`high`, `normal`, `low`), set when it is recorded by `src/severity.ts`; rows from
@@ -229,9 +262,9 @@ Watches and alert webhooks only call public addresses. A Worker cannot see the a
 
 Sign-up stores the accepted terms, privacy policy, and acceptable-use version (`/legal/terms`, `/legal/privacy`, `/legal/acceptable-use`). Sign-up is refused without the current versions. When a version is bumped in `src/legal.ts`, existing accounts keep working; the dashboard (or `POST /v1/account/legal` from a browser session) records the new acceptance and keeps the earlier one in `legalHistory`, which the export includes. The texts are drafts until legal review (`LEGAL_REVIEWED`). A new account gets a personal workspace.
 
-Account deletion (`POST /v1/account/deletion`, or Delete account on the dashboard; a session only, never an API token) schedules the purge for 30 days later and stops the account at once: every subscription that has not ended (one folded back to Free after grace included) is set to end at its period end (`cancelAtPeriodEnd` on the billing provider; Stripe `cancel_at_period_end=true`), so nothing renews after the data is gone, and if the provider refuses, nothing is scheduled; the purge does it again before erasing, in case the subscription was renewed; every workspace the person owns is paused like a suspension (watches, listing checks and alerts, held ones included, stop); API tokens are revoked and new ones refused; the billing portal stays closed; and the owner gets an email with the date. Asking again keeps the date and sends no second email but finishes the stop, so a request that failed part way can be retried. Held alerts stay held while paused. `DELETE /v1/account/deletion` (Keep my account) resumes the paused workspaces. Revoked tokens stay revoked, and the subscription stays set to end until it is renewed on the billing page. An admin suspension is left alone, and an admin cannot lift any suspension while the owner's deletion is pending. The export (`GET /v1/account/export`) holds the person and every workspace they own: apps, snapshots, changes, watches, runs, analyses, alert channels and rules, and API token names (never the token or its hash).
+Account deletion (`POST /v1/account/deletion`, or Delete account on the dashboard; a session only, never an API token) schedules the purge for 30 days later and stops the account at once: every subscription that has not ended (one folded back to Free after grace included) is set to end at its period end (`cancelAtPeriodEnd` on the billing provider; Stripe `cancel_at_period_end=true`), so nothing renews after the data is gone, and if the provider refuses, nothing is scheduled; the purge does it again before erasing, in case the subscription was renewed; every workspace the person owns is paused like a suspension (watches, listing checks and alerts, held ones included, stop); API tokens are revoked and new ones refused; the billing portal stays closed; and the owner gets an email with the date. Asking again keeps the date and sends no second email but finishes the stop, so a request that failed part way can be retried. Held alerts stay held while paused. `DELETE /v1/account/deletion` (Keep my account) resumes the paused workspaces. Revoked tokens stay revoked, and the subscription stays set to end until it is renewed on the billing page. An admin suspension is left alone, and an admin cannot lift any suspension while the owner's deletion is pending. The export (`GET /v1/account/export`) holds the person and every workspace they own: apps, snapshots, changes, watches, runs, analyses, UI snapshot rows, alert channels and rules, and API token names (never the token or its hash).
 
-Plans and limits are data. `worker/data/plans.json` seeds Free, Pro and Team (price per user, watches, fastest interval, tracked apps, listing cadence, history, alerts per hour, cloud phones, share links). `GET /v1/admin/plans` shows the records in use and `PUT /v1/admin/plans` replaces them (admin token; all three plans, validated). Every paid endpoint and `GET /v1/workspaces/current/entitlements` read the stored records on each request, so a change applies to the next call. Lowering a limit pauses what is over it; nothing is deleted.
+Plans and limits are data. `worker/data/plans.json` seeds Free, Pro and Team (price per user, watches, fastest interval, tracked apps, listing cadence, history, alerts per hour, cloud phones, UI snapshots kept per app and flow, share links). A stored plan without `uiSnapshots` reads as the shipped number. `GET /v1/admin/plans` shows the records in use and `PUT /v1/admin/plans` replaces them (admin token; all three plans, validated). Every paid endpoint and `GET /v1/workspaces/current/entitlements` read the stored records on each request, so a change applies to the next call. Lowering a limit pauses what is over it; nothing is deleted.
 
 ## Admin console
 

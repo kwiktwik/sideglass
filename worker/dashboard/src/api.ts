@@ -281,6 +281,98 @@ export interface AppTimeline {
   timeline: { entries: TimelineEntry[]; next: string | null }
 }
 
+/** One stored UI snapshot (KWIK-1295): a run of one flow on one app version. The body and screenshots stay on the server. */
+export interface UiSnapshotRow {
+  id: string
+  packageName: string
+  appId: string | null
+  versionName: string
+  versionCode: number | null
+  flowName: string
+  flowSha256: string
+  capturedAt: number
+  receivedAt: number
+  screenCount: number
+  complete: boolean
+  shots: string[]
+}
+
+export interface UiCall {
+  method: string
+  host: string
+  template: string
+}
+
+export interface UiScreen {
+  id: string
+  activity: string
+  label: string
+  step: number
+  shotSha256: string | null
+  calls: UiCall[]
+}
+
+export interface UiStep {
+  index: number
+  do: string
+  ok: boolean
+  error?: string
+}
+
+export interface UiScreenRef {
+  id: string
+  activity: string
+  label: string
+  step: number
+}
+
+export interface UiScreenChange {
+  before: UiScreenRef
+  after: UiScreenRef
+  similarity: number
+  structureAdded: string[]
+  structureRemoved: string[]
+  textChanges: { element: string; before: string; after: string }[]
+  clickableAdded: string[]
+  clickableRemoved: string[]
+  shotChanged: boolean
+  orderChanged: boolean
+  callsAdded: string[]
+  callsRemoved: string[]
+}
+
+/** diffUiSnapshots from src/main/ui-snapshot.ts, as the compare returns it. */
+export interface UiDiff {
+  changed: boolean
+  incomplete: { before: boolean; after: boolean }
+  comparedUpToStep: number | null
+  failedSteps: { before?: UiStep; after?: UiStep }
+  screens: { added: UiScreenRef[]; removed: UiScreenRef[]; changed: UiScreenChange[]; unchanged: number }
+  edges: { added: string[]; removed: string[] }
+  notifications: { added: string[]; removed: string[] }
+  summary: string[]
+}
+
+/** A linked watch whose request a screen of the newer run calls. */
+export interface UiLinkedWatch {
+  id: string
+  name: string
+  method: string
+  url: string
+  lastChange: { id: string; at: number; summary: string; severity: Severity } | null
+}
+
+export interface UiComparison {
+  from: UiSnapshotRow & { steps: UiStep[]; screens: UiScreen[] }
+  to: UiSnapshotRow & { steps: UiStep[]; screens: UiScreen[] }
+  diff: UiDiff
+  /** By the newer run's screen id. */
+  watches: Record<string, UiLinkedWatch[]>
+}
+
+/** A screenshot, served only to this workspace through the snapshot that names it. */
+export const uiShotUrl = (snapshotId: string, sha256: string) => `${WS}/ui-snapshots/${encodeURIComponent(snapshotId)}/shots/${encodeURIComponent(sha256)}`
+
 export const api = {
   me: () => request<Me>('/v1/me'),
   overview: () => request<Overview>(`${WS}/overview`),
@@ -314,6 +406,8 @@ export const api = {
     const search = params.toString()
     return request<AppTimeline>(`${WS}/apps/${encodeURIComponent(id)}${search ? `?${search}` : ''}`)
   },
+  uiSnapshots: (packageName: string) => request<{ snapshots: UiSnapshotRow[] }>(`${WS}/ui-snapshots?${new URLSearchParams({ package: packageName })}`),
+  uiCompare: (from: string, to: string) => request<UiComparison>(`${WS}/ui-snapshots/compare?${new URLSearchParams({ from, to })}`),
   alerts: () => request<AlertsView>(`${WS}/alerts`),
   addChannel: (kind: string, target: string) => request<{ id: string }>(`${WS}/channels`, { method: 'POST', body: { kind, target } }),
   testChannel: (id: string) => request<{ sent: true }>(`${WS}/channels/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} }),

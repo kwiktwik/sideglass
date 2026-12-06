@@ -1333,7 +1333,12 @@ export class CloudService {
 
   /** One change per kind of finding, on the app, through the same rules and alerts as every app change. */
   private async recordUiChanges(workspace: Workspace, app: TrackedApp, previous: UiSnapshotRow, row: UiSnapshotRow, snapshot: UiSnapshot): Promise<void> {
-    const before = await this.uiBody(workspace, previous)
+    // A previous body gone from R2 leaves nothing to compare against; the new run is still stored.
+    const before = await this.uiBody(workspace, previous).catch((error) => {
+      if (error instanceof CloudError && error.status === 410) return null
+      throw error
+    })
+    if (!before) return
     const diff = diffUiSnapshots(before, snapshot)
     const ref: UiCompareRef = { from: previous.id, to: row.id, flow: row.flowName, fromVersion: previous.versionName, toVersion: row.versionName }
     for (const found of uiChanges(before, snapshot, diff)) {

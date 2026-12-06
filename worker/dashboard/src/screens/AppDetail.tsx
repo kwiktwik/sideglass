@@ -6,12 +6,15 @@ import { Link, useNow, useQueryParam } from '../router'
 import { watchPath } from '../routes'
 import { ScreenHead } from '../shell'
 import { releasedVersion, timelineBlocks } from '../timeline'
+import { uiChangePath } from '../ui-compare'
+import { UiTab } from './AppUi'
 import { Empty, Failure, Groove, Notice, Region, Skeleton, Status, Tabs, useAction, useResource } from '../ui'
 
-type Tab = 'timeline' | 'watches'
+type Tab = 'timeline' | 'watches' | 'ui'
 const TABS: { value: Tab; label: string }[] = [
   { value: 'timeline', label: 'Timeline' },
   { value: 'watches', label: 'Watches' },
+  { value: 'ui', label: 'UI' },
 ]
 const SHOWS: TimelineShow[] = ['all', 'app', 'api', 'high']
 
@@ -72,6 +75,8 @@ export function AppDetail({ id }: { id: string }) {
             />
             <Timeline key={`${id}:${show}`} id={id} show={show} first={data.timeline} packageName={data.app.packageName} now={now} />
           </>
+        ) : tab === 'ui' ? (
+          <UiTab packageName={data.app.packageName} />
         ) : (
           <WatchesTab data={data} reload={reload} />
         )}
@@ -153,6 +158,7 @@ function Timeline({ id, show, first, packageName, now }: { id: string; show: Tim
 /** One change: when, what (an API answer links to its watch), how much it matters, and its diff on demand. */
 function Entry({ entry, now, openId, setOpenId, packageName }: { entry: TimelineEntry; now: number; openId: string; setOpenId: (id: string) => void; packageName?: string }) {
   const open = openId === entry.id
+  const ui = uiChangePath(entry)
   const detail = entry.subject === 'watch' ? Boolean(entry.json?.length || entry.lines?.length) : entry.before !== undefined || entry.after !== undefined
   return (
     <li className="entry">
@@ -173,6 +179,11 @@ function Entry({ entry, now, openId, setOpenId, packageName }: { entry: Timeline
             {' '}
             after {packageName} {entry.release.version}
           </span>
+        ) : null}{' '}
+        {ui ? (
+          <Link className="btn btn-quiet" to={ui}>
+            Compare the screens
+          </Link>
         ) : null}{' '}
         {detail && entry.type !== 'ignore-suggestion' ? (
           <button type="button" className="btn btn-quiet" aria-expanded={open} onClick={() => setOpenId(open ? '' : entry.id)}>
