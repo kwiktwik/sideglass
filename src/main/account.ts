@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname } from 'node:path'
 import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { promptToShow, type PromptLimits, type UpgradePromptId } from './prompts'
-import { watchRequestOf, type TokenCipher, type WatchOptions } from './watcher'
+import { watchPackageOf, watchRequestOf, type TokenCipher, type WatchOptions } from './watcher'
 import type { Exchange } from './proxy'
 
 /**
@@ -339,7 +339,7 @@ export async function createCloudWatch(file: string, cipher: TokenCipher, exchan
   const request = watchRequestOf(exchange)
   return cloudJson(origin, '/v1/workspaces/current/watches', loaded.token, {
     method: 'POST',
-    body: JSON.stringify({ name: options.name, request, every: options.every, ignoreKeys: options.ignoreKeys }),
+    body: JSON.stringify({ name: options.name, request, every: options.every, ignoreKeys: options.ignoreKeys, packageName: watchPackageOf(exchange) }),
   }, fetcher)
 }
 

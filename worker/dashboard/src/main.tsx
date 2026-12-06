@@ -4,6 +4,8 @@ import { Link, useRoute } from './router'
 import { Shell, ScreenHead } from './shell'
 import { Account } from './screens/Account'
 import { Alerts } from './screens/Alerts'
+import { AppDetail } from './screens/AppDetail'
+import { Apps } from './screens/Apps'
 import { Changes } from './screens/Changes'
 import { Overview } from './screens/Overview'
 import { WatchDetail } from './screens/WatchDetail'
@@ -22,6 +24,10 @@ function Screen() {
       return <WatchDetail key={route.id} id={route.id} />
     case 'changes':
       return <Changes />
+    case 'apps':
+      return <Apps />
+    case 'app':
+      return <AppDetail key={route.id} id={route.id} />
     case 'alerts':
       return <Alerts />
     case 'account':

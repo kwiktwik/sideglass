@@ -16,10 +16,10 @@ const HOUR = 60 * MIN
 const DAY = 24 * HOUR
 
 const watches = [
-  { id: 'w_prices', name: 'Prices', method: 'GET', url: 'https://api.example.com/v2/prices?region=in', host: 'api.example.com', everySeconds: 300, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: ['requestId'], headers: [{ name: 'authorization', value: 'Bearer eyJh…' }, { name: 'accept', value: 'application/json' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: ['serverTime'], createdAt: NOW - 20 * DAY, nextRunAt: NOW + 3 * MIN },
-  { id: 'w_feature', name: 'Feature flags', method: 'GET', url: 'https://config.example.com/flags/android', host: 'config.example.com', everySeconds: 3600, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 12 * DAY, nextRunAt: NOW + 40 * MIN },
-  { id: 'w_login', name: 'Login config', method: 'POST', url: 'https://auth.example.com/v1/login/config', host: 'auth.example.com', everySeconds: 900, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [{ name: 'cookie', value: 'sid=8f…' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 6 * DAY, nextRunAt: NOW + 9 * MIN },
-  { id: 'w_offers', name: 'Offers banner', method: 'GET', url: 'https://cdn.example.com/offers/home.json', host: 'cdn.example.com', everySeconds: 86_400, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [], paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers. Capture the request again with a fresh token.', suggestIgnoreKeys: null, createdAt: NOW - 30 * DAY, nextRunAt: NOW },
+  { id: 'w_prices', name: 'Prices', method: 'GET', url: 'https://api.example.com/v2/prices?region=in', host: 'api.example.com', everySeconds: 300, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: ['requestId'], headers: [{ name: 'authorization', value: 'Bearer eyJh…' }, { name: 'accept', value: 'application/json' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: ['serverTime'], createdAt: NOW - 20 * DAY, nextRunAt: NOW + 3 * MIN, appId: 'app_demo' },
+  { id: 'w_feature', name: 'Feature flags', method: 'GET', url: 'https://config.example.com/flags/android', host: 'config.example.com', everySeconds: 3600, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 12 * DAY, nextRunAt: NOW + 40 * MIN, appId: null },
+  { id: 'w_login', name: 'Login config', method: 'POST', url: 'https://auth.example.com/v1/login/config', host: 'auth.example.com', everySeconds: 900, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [{ name: 'cookie', value: 'sid=8f…' }], paused: false, pauseReason: null, pauseDetail: null, suggestIgnoreKeys: null, createdAt: NOW - 6 * DAY, nextRunAt: NOW + 9 * MIN, appId: null },
+  { id: 'w_offers', name: 'Offers banner', method: 'GET', url: 'https://cdn.example.com/offers/home.json', host: 'cdn.example.com', everySeconds: 86_400, exit: 'cloud', callsFrom: 'Sideglass Cloud (Cloudflare)', ignoreKeys: [], headers: [], paused: true, pauseReason: 'auth', pauseDetail: 'Paused after three 401 answers. Capture the request again with a fresh token.', suggestIgnoreKeys: null, createdAt: NOW - 30 * DAY, nextRunAt: NOW, appId: null },
 ]
 
 const summaries = [
@@ -37,7 +37,7 @@ const priceDiff = [
 ]
 
 const feed = [
-  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', where: 'GET api.example.com/v2/prices?region=in', at: NOW - 38 * MIN, type: 'response', summary: 'Prices: 4 JSON fields changed', severity: 'high', json: priceDiff, lines: null },
+  { id: 'c1', subject: 'watch', subjectId: 'w_prices', name: 'Prices', where: 'GET api.example.com/v2/prices?region=in', at: NOW - 38 * MIN, type: 'response', summary: 'Prices: 4 JSON fields changed', severity: 'high', releaseChangeId: 'c2', json: priceDiff, lines: null },
   { id: 'c2', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'version', summary: 'com.example.shop: version 4.12.0 → 4.13.1', severity: 'high', before: '4.12.0', after: '4.13.1' },
   { id: 'c3', subject: 'app', subjectId: 'app_demo', name: 'com.example.shop', where: 'Play Store listing', at: NOW - 5 * HOUR, type: 'changelog', summary: 'com.example.shop: changelog edited', severity: 'low', before: 'Bug fixes.', after: 'New checkout. Pay later with UPI.' },
   { id: 'c4', subject: 'watch', subjectId: 'w_feature', name: 'Feature flags', where: 'GET config.example.com/flags/android', at: NOW - 26 * HOUR, type: 'body', summary: 'Feature flags: 2 fields changed', json: [{ path: 'flags.newCheckout', old: false, new: true }, { path: 'flags.payLater.rollout', old: 10, new: 50 }], lines: null },
@@ -94,7 +94,7 @@ const held = [
 ]
 
 const changeTypes = {
-  watch: ['response', 'ignore-suggestion', 'watch-failing', 'watch-recovered', 'watch-paused'],
+  watch: ['response', 'ignore-suggestion', 'watch-failing', 'watch-recovered', 'watch-paused', 'watch-endpoint-removed'],
   app: ['version', 'updatedAt', 'changelog', 'description', 'rating', 'price', 'screenshots', 'iap', 'endpoints', 'sdks', 'permissions', 'strings', 'secrets'],
 }
 
@@ -119,12 +119,30 @@ const me = { email: 'dev@example.com', name: null, workspaceId: 'ws_demo', legal
 
 const tokens = [{ id: 'tok_ci', name: 'CI', prefix: 'sg_live_3f9a', createdAt: NOW - 8 * DAY, revokedAt: null, lastUsedAt: NOW - 3 * HOUR }]
 
+const shop = { id: 'app_demo', packageName: 'com.example.shop', playUrl: 'https://play.google.com/store/apps/details?id=com.example.shop', paused: false, pauseReason: null, lastFetchedAt: NOW - HOUR, lastError: null }
+
+// The Apps screen (KWIK-1292): one healthy app with a linked watch, one whose listing check fails.
+const apps = [
+  { ...shop, version: '4.13.1', linkedWatches: 1, changesWeek: 4, newestChange: { id: 'c1', subject: 'watch', subjectId: 'w_prices', at: NOW - 38 * MIN, type: 'response', summary: 'Prices: 4 JSON fields changed', severity: 'high' } },
+  { id: 'app_news', packageName: 'com.example.news', playUrl: 'https://play.google.com/store/apps/details?id=com.example.news', paused: false, pauseReason: null, lastFetchedAt: NOW - 3 * HOUR, lastError: 'Play Store answered 503.', version: '2.0.4', linkedWatches: 0, changesWeek: 0, newestChange: null },
+]
+
+const shopTimeline = feed.filter((change) => change.subject === 'app' || change.subjectId === 'w_prices').map((change) => ({
+  ...change,
+  release: change.releaseChangeId === 'c2' ? { id: 'c2', version: '4.13.1', at: NOW - 5 * HOUR } : null,
+  ...(change.type === 'version' ? { analysed: false } : {}),
+}))
+
 const app = {
-  app: { id: 'app_demo', packageName: 'com.example.shop', playUrl: 'https://play.google.com/store/apps/details?id=com.example.shop', paused: false, pauseReason: null, lastFetchedAt: NOW - HOUR, lastError: null },
+  app: shop,
   snapshots: [
     { id: 'sn2', fetchedAt: NOW - 5 * HOUR, listing: { version: '4.13.1', rating: 4.3, price: null } },
     { id: 'sn1', fetchedAt: NOW - 12 * DAY, listing: { version: '4.12.0', rating: 4.3, price: null } },
   ],
+  changes: feed.filter((change) => change.subject === 'app'),
+  watches: [{ id: 'w_prices', name: 'Prices', method: 'GET', url: watches[0].url, host: watches[0].host, paused: false, pauseReason: null, lastChange: { id: 'c1', at: NOW - 38 * MIN, summary: 'Prices: 4 JSON fields changed', severity: 'high' } }],
+  suggestions: [{ id: 'w_login', name: 'Login config', method: 'POST', url: watches[2].url, host: watches[2].host }],
+  timeline: { entries: shopTimeline, next: null },
 }
 
 function empty(path: string): unknown {
@@ -135,6 +153,8 @@ function empty(path: string): unknown {
   if (path.endsWith('/tokens')) return { tokens: [] }
   if (path.endsWith('/runs')) return { runs: [] }
   if (path.endsWith('/snapshots')) return { baselineSnapshotId: null, latestSnapshotId: null, snapshots: [] }
+  if (/\/apps(\?|$)/.test(path)) return { apps: [] }
+  if (/\/apps\/[^/?]+(\?|$)/.test(path)) return { ...app, snapshots: [], changes: [], watches: [], suggestions: [], timeline: { entries: [], next: null } }
   return full(path)
 }
 
@@ -156,8 +176,20 @@ function full(path: string): unknown {
   if (/\/watches\/[^/]+\/snapshots$/.test(path)) return snapshots
   if (/\/watches\/[^/]+\/compare(\?|$)/.test(path)) return comparison
   const watch = /\/watches\/([^/?]+)$/.exec(path)
-  if (watch) return watches.find((item) => item.id === watch[1]) ?? null
-  if (/\/apps\/[^/?]+$/.test(path)) return app
+  if (watch) {
+    const found = watches.find((item) => item.id === watch[1])
+    if (!found) return null
+    // Prices is part of the shop app; Login config calls a host the shop's latest build calls.
+    return { ...found, app: found.appId ? { id: shop.id, packageName: shop.packageName } : null, suggestedApps: found.id === 'w_login' ? [{ id: shop.id, packageName: shop.packageName }] : [] }
+  }
+  if (/\/apps(\?|$)/.test(path)) return { apps }
+  const one = /\/apps\/([^/?]+)(?:\?(.*))?$/.exec(path)
+  if (one) {
+    if (one[1] !== shop.id) return apps.some((item) => item.id === one[1]) ? { ...app, app: apps.find((item) => item.id === one[1]), snapshots: [], changes: [], watches: [], suggestions: [], timeline: { entries: [], next: null } } : null
+    const show = new URLSearchParams(one[2] ?? '').get('show')
+    const entries = shopTimeline.filter((entry) => (show === 'app' ? entry.subject === 'app' : show === 'api' ? entry.subject === 'watch' : show === 'high' ? entry.severity === 'high' : true))
+    return { ...app, timeline: { entries, next: null } }
+  }
   return null
 }
 

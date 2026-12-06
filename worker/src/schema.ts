@@ -140,6 +140,7 @@ export const changeEvents = sqliteTable('change_events', {
   before: json<unknown>('before'),
   after: json<unknown>('after'),
   severity: text('severity').$type<Severity>(),
+  releaseChangeId: text('release_change_id'),
 }, (t) => [index('change_events_workspace').on(t.workspaceId, t.at), index('change_events_subject').on(t.workspaceId, t.subject, t.subjectId)])
 
 export const analyses = sqliteTable('analyses', {
@@ -187,6 +188,7 @@ export const watches = sqliteTable('watches', {
   suggestionSent: bool('suggestion_sent').notNull(),
   lastBodyCipher: text('last_body_cipher'),
   baselineSnapshotId: text('baseline_snapshot_id'),
+  appId: text('app_id'),
 }, (t) => [index('watches_workspace').on(t.workspaceId, t.createdAt), index('watches_due').on(t.paused, t.nextRunAt)])
 
 export const watchRuns = sqliteTable('watch_runs', {

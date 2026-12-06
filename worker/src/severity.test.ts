@@ -11,6 +11,10 @@ test('severity: app changes by type, with the listing and build type names the c
   assert.equal(APP_TYPES.length, 13)
 })
 
+test('severity: a linked watch whose endpoint a new build dropped is high (KWIK-1292)', () => {
+  assert.equal(watchSeverity({ type: 'watch-endpoint-removed' }), 'high')
+})
+
 test('severity: watch responses', () => {
   const change = (path: string, old: unknown, next: unknown) => ({ path, old, new: next })
   assert.equal(watchSeverity({ type: 'response', changes: [change('title', 'a', 'b')] }), 'normal')

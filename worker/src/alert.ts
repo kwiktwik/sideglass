@@ -1,4 +1,5 @@
 import type { AlertChannel, AlertRule, ChangeEvent, JsonChange } from './model'
+import { releaseNote, type ReleaseRef } from './releases'
 import type { Severity } from './severity'
 import { maskChange, maskText } from './snapshots'
 
@@ -26,6 +27,8 @@ export interface AlertEventBody {
   at: number
   url: string
   changes: AlertChangeLine[]
+  /** Set when the change came within the release window of its app's release (a watch linked to an app). */
+  release?: ReleaseRef
 }
 
 /** What every channel gets. `text` stays first, so a webhook receiver that read `{ text }` keeps working. */
@@ -78,10 +81,14 @@ export function changeUrl(origin: string, change: Pick<ChangeEvent, 'id' | 'subj
   return `${origin}/dashboard/changes?${params}`
 }
 
-/** One alert for one change. `name` is the watch's name or the app's package. */
-export function buildAlert(origin: string, change: ChangeEvent, name: string): AlertEvent {
+/**
+ * One alert for one change. `name` is the watch's name or the app's package. `release` is the release the
+ * change came after (its `releaseChangeId`), with the app's package: the text then ends with it.
+ */
+export function buildAlert(origin: string, change: ChangeEvent, name: string, release?: ReleaseRef & { packageName: string }): AlertEvent {
+  const after = release ? `, ${releaseNote(release.packageName, release.version, release.at, change.at)}` : ''
   return {
-    text: `${change.summary} (${change.severity})`,
+    text: `${change.summary} (${change.severity})${after}`,
     event: {
       id: change.id,
       type: change.type,
@@ -93,6 +100,7 @@ export function buildAlert(origin: string, change: ChangeEvent, name: string): A
       at: change.at,
       url: changeUrl(origin, change),
       changes: alertLines(change),
+      ...(release ? { release: { appId: release.appId, version: release.version, at: release.at } } : {}),
     },
   }
 }

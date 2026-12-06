@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ago, bytes, clock, every, interval, localToUtc, runOutcome, short, utcToLocal } from './format'
-import { changesPath, matchRoute, section, watchPath } from './routes'
+import { appPath, changesPath, matchRoute, NAV, section, watchPath } from './routes'
+import { timelineBlocks } from './timeline'
+import type { TimelineEntry } from './api'
 
 test('every dashboard URL, old and new, lands on a screen', () => {
   assert.deepEqual(matchRoute('/dashboard'), { screen: 'overview' })
@@ -13,6 +15,15 @@ test('every dashboard URL, old and new, lands on a screen', () => {
   assert.deepEqual(matchRoute('/dashboard/changes'), { screen: 'changes' })
   assert.deepEqual(matchRoute('/dashboard/alerts'), { screen: 'alerts' })
   assert.deepEqual(matchRoute('/dashboard/account'), { screen: 'account' })
+  // KWIK-1292: Apps and one app's page are screens again; the old feed link still opens the feed.
+  assert.deepEqual(matchRoute('/dashboard/apps'), { screen: 'apps' })
+  assert.deepEqual(matchRoute('/dashboard/apps/app_1'), { screen: 'app', id: 'app_1' })
+  assert.deepEqual(matchRoute('/dashboard/apps/app_1/x'), { screen: 'missing' })
+  assert.equal(section({ screen: 'app', id: 'app_1' }), 'apps')
+  assert.equal(section({ screen: 'apps' }), 'apps')
+  assert.equal(appPath('app 1', 'watches'), '/dashboard/apps/app%201?tab=watches')
+  assert.equal(NAV.find((item) => item.section === 'apps')?.to, '/dashboard/apps')
+  assert.ok(!NAV.some((item) => item.to.includes('subject=app')))
   assert.deepEqual(matchRoute('/dashboard/nope'), { screen: 'missing' })
   assert.deepEqual(matchRoute('/dashboard/watches/w_1/extra'), { screen: 'missing' })
   assert.equal(section({ screen: 'watch', id: 'w_1' }), 'watches')
@@ -71,4 +82,18 @@ test('quiet hours are stored in UTC and shown in the browser zone', () => {
   // New York in winter is UTC-5: +300. Late evening there is the next UTC day.
   assert.equal(localToUtc('22:00', 300), '03:00')
   assert.equal(utcToLocal(3 * 60, 300), '22:00')
+})
+
+test('an app timeline puts each change under the release it came after, when that release is on the page', () => {
+  const entry = (id: string, patch: Partial<TimelineEntry>): TimelineEntry => ({ id, subject: 'watch', subjectId: 'w', name: 'W', where: null, at: 0, type: 'response', summary: id, release: null, releaseChangeId: null, ...patch })
+  const blocks = timelineBlocks([
+    entry('late', { releaseChangeId: 'rel' }),
+    entry('plain', {}),
+    entry('rel', { subject: 'app', subjectId: 'a', type: 'version', after: '2.0', analysed: false }),
+    entry('orphan', { releaseChangeId: 'gone' }),
+  ])
+  assert.deepEqual(
+    blocks.map((block) => (block.kind === 'release' ? `release:${block.release.id}[${block.under.map((item) => item.id).join(',')}]` : block.change.id)),
+    ['plain', 'release:rel[late]', 'orphan'],
+  )
 })

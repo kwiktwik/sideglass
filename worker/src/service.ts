@@ -6,11 +6,12 @@ import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret
 import { CloudError } from './errors'
 import { maskBody, maskChange, maskText, snapshotKey } from './snapshots'
 import { buildAlert, emailMessage, routeChannels, slackMessage, testAlert, type AlertEvent } from './alert'
-import { APP_TYPES, appSeverity, atLeast, isSeverity, WATCH_TYPES, watchSeverity, type Severity } from './severity'
+import { APP_TYPES, appSeverity, atLeast, isSeverity, SEVERITIES, WATCH_TYPES, watchSeverity, type Severity } from './severity'
 import { EXIT_IP_HEADER, type GeoExits } from './exits'
 import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from '../../src/shared-geo'
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
+import { RELEASE_WINDOW_MS, releaseVersion, suggestApps, watchCallsEndpoint } from './releases'
 import { Phones, type Allowance, type HeartbeatReply, type PhoneHost, type PhoneTokens } from './phones'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
@@ -1080,18 +1081,101 @@ export class CloudService {
     return { id: app.id, packageName: pkg, listing }
   }
 
+  /** The tracked apps, each with its current version, linked watches, and its and their changes. */
   async listApps(principal: Principal) {
     this.assertOwner(principal)
-    return this.store.apps.list(principal.workspace.id)
+    const workspaceId = principal.workspace.id
+    const now = this.now()
+    const [apps, watches] = [await this.store.apps.list(workspaceId), await this.store.watches.list(workspaceId)]
+    const from = await this.historyFrom(principal.workspace)
+    const out = []
+    for (const app of apps) {
+      const linked = watches.filter((watch) => watch.appId === app.id).map((watch) => watch.id)
+      const changes = await this.store.changes.forApp(workspaceId, app.id, linked, { from })
+      const newest = latest(changes, (change) => change.at)
+      out.push({
+        ...app,
+        version: (await this.store.snapshots.latest(workspaceId, app.id))?.listing.version ?? null,
+        lastError: app.lastError ?? null,
+        linkedWatches: linked.length,
+        changesWeek: changes.filter((change) => change.at >= now - 7 * DAY_MS).length,
+        newestChange: newest ? { id: newest.id, subject: newest.subject, subjectId: newest.subjectId, at: newest.at, type: newest.type, summary: newest.summary, severity: newest.severity } : null,
+      })
+    }
+    return out
   }
 
-  async appTimeline(principal: Principal, appId: string) {
+  /**
+   * One app's page: the app, its listing versions, the watches linked to it and the ones that look like they
+   * belong to it, and one timeline of its own changes and its watches' changes, newest first, inside the plan's
+   * history. `before` is the feed's cursor (`<at>_<id>`). `show` narrows the timeline: `app`, `api` or `high`.
+   * `changes` (the app's own changes, newest first) is kept for older clients.
+   */
+  async appTimeline(principal: Principal, appId: string, input: { before?: string; limit?: number; show?: string } = {}) {
     this.assertOwner(principal)
-    const app = await this.store.apps.get(principal.workspace.id, appId)
+    const workspaceId = principal.workspace.id
+    const app = await this.store.apps.get(workspaceId, appId)
     if (!app) throw new CloudError(404, 'app', 'No such tracked app.')
-    const snapshots = newestFirst(await this.store.snapshots.list(principal.workspace.id, app.id), (snapshot) => snapshot.fetchedAt)
-    const changes = newestFirst(await this.store.changes.list(principal.workspace.id, { subject: 'app', subjectId: app.id }), (change) => change.at)
-    return { app, snapshots, changes }
+    const snapshots = newestFirst(await this.store.snapshots.list(workspaceId, app.id), (snapshot) => snapshot.fetchedAt)
+    const changes = newestFirst(await this.store.changes.list(workspaceId, { subject: 'app', subjectId: app.id }), (change) => change.at)
+    const watches = await this.store.watches.list(workspaceId)
+    const linked = watches.filter((watch) => watch.appId === app.id)
+    const merged = await this.store.changes.forApp(workspaceId, app.id, linked.map((watch) => watch.id), { from: await this.historyFrom(principal.workspace) })
+    const show = input.show === 'app' || input.show === 'api' || input.show === 'high' ? input.show : 'all'
+    const shown = merged.filter((change) => (show === 'app' ? change.subject === 'app' : show === 'api' ? change.subject === 'watch' : show === 'high' ? change.severity === 'high' : true))
+    const { page, next } = pageOf(shown, input)
+    // Releases the page points at, even when the release itself is on another page or past the history.
+    const releaseIds = [...new Set(page.map((change) => change.releaseChangeId).filter((id): id is string => !!id))]
+    const releases = new Map((await this.store.changes.byIds(workspaceId, releaseIds)).map((change) => [change.id, change]))
+    const analysed = new Set((await this.store.analyses.list(workspaceId)).filter((analysis) => analysis.packageName === app.packageName).map((analysis) => analysis.version))
+    const names = this.namesOf(watches, [app])
+    const suggestions = await this.appSuggestions(workspaceId, watches, [app])
+    return {
+      app: { ...app, lastError: app.lastError ?? null },
+      snapshots,
+      changes,
+      watches: linked.map((watch) => {
+        const last = latest(merged.filter((change) => change.subject === 'watch' && change.subjectId === watch.id), (change) => change.at)
+        return {
+          id: watch.id,
+          name: watch.name,
+          method: watch.method,
+          url: watch.url,
+          host: watch.host,
+          paused: watch.paused || Boolean(principal.workspace.suspendedAt),
+          pauseReason: principal.workspace.suspendedAt ? 'suspended' : watch.pauseReason,
+          lastChange: last ? { id: last.id, at: last.at, summary: last.summary, severity: last.severity } : null,
+        }
+      }),
+      suggestions: watches.filter((watch) => suggestions.get(watch.id)?.length).map((watch) => ({ id: watch.id, name: watch.name, method: watch.method, url: watch.url, host: watch.host })),
+      timeline: {
+        entries: page.map((change) => {
+          const release = change.releaseChangeId ? releases.get(change.releaseChangeId) : undefined
+          const isRelease = change.subject === 'app' && change.type === 'version'
+          return {
+            ...this.feedEntry(change, names),
+            release: release ? { id: release.id, version: releaseVersion(release.after), at: release.at } : null,
+            // A release with no analysis of that version: the dashboard asks for one, since the cloud cannot fetch the APK.
+            ...(isRelease ? { analysed: analysed.has(releaseVersion(change.after)) } : {}),
+          }
+        }),
+        next,
+      },
+    }
+  }
+
+  /** Apps each watch with no app looks like it belongs to, by the hosts of each app's latest analysis. */
+  private async appSuggestions(workspaceId: string, watches: Watch[], apps: TrackedApp[]): Promise<Map<string, TrackedApp[]>> {
+    const out = new Map<string, TrackedApp[]>()
+    const open = watches.filter((watch) => !watch.appId)
+    if (!open.length) return out
+    const hosts = []
+    for (const app of apps) hosts.push({ app, hosts: (await this.store.analyses.latest(workspaceId, app.packageName))?.hosts ?? [] })
+    for (const watch of open) {
+      const found = suggestApps(watch, hosts)
+      if (found.length) out.set(watch.id, found)
+    }
+    return out
   }
 
   async fetchDueListings(now = this.now()): Promise<number> {
@@ -1166,7 +1250,7 @@ export class CloudService {
 
   // --- watches ---
 
-  async createWatch(principal: Principal, input: unknown): Promise<{ id: string; name: string }> {
+  async createWatch(principal: Principal, input: unknown): Promise<{ id: string; name: string; appId: string | null }> {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
     const body = (input ?? {}) as Record<string, unknown>
@@ -1203,6 +1287,9 @@ export class CloudService {
     const rawBody = typeof request.body === 'string' ? request.body : ''
     if (rawBody.length > MAX_BODY) throw new CloudError(400, 'body', 'The request body is over 256 KB, too big to watch.')
     const headers = await this.sealHeaders(principal.workspace, request.headers)
+    // The desktop sends the package of the captured call when it knows it. A package this workspace does not track links nothing.
+    const pkg = typeof body.packageName === 'string' ? packageFromPlayLink(body.packageName) : null
+    const linked = pkg ? await this.store.apps.byPackage(principal.workspace.id, pkg) : null
     const watch: Watch = {
       id: randomId('w'),
       workspaceId: principal.workspace.id,
@@ -1229,12 +1316,13 @@ export class CloudService {
       suggestionSent: false,
       lastBodyCipher: null,
       baselineSnapshotId: null,
+      appId: linked?.id ?? null,
     }
     await this.store.watches.put(watch)
     // Created under the limit, so it is wanted: a saved choice would otherwise plan-pause it on the next read.
     const choice = await this.store.choices.get(principal.workspace.id)
     if (choice) await this.store.choices.put({ ...choice, watchIds: [...choice.watchIds, watch.id] })
-    return { id: watch.id, name: watch.name }
+    return { id: watch.id, name: watch.name, appId: watch.appId }
   }
 
   async listWatches(principal: Principal) {
@@ -1259,8 +1347,27 @@ export class CloudService {
     return this.publicWatch(watch, principal.workspace)
   }
 
+  /** The watch, the app it belongs to, and the apps it looks like it belongs to when it has none. */
   async getWatch(principal: Principal, watchId: string) {
-    return this.publicWatch(await this.mustWatch(principal, watchId), principal.workspace)
+    const watch = await this.mustWatch(principal, watchId)
+    const apps = await this.store.apps.list(principal.workspace.id)
+    const app = watch.appId ? apps.find((item) => item.id === watch.appId) : undefined
+    const suggestions = await this.appSuggestions(principal.workspace.id, [watch], apps)
+    return {
+      ...this.publicWatch(watch, principal.workspace),
+      app: app ? { id: app.id, packageName: app.packageName } : null,
+      suggestedApps: (suggestions.get(watch.id) ?? []).map((item) => ({ id: item.id, packageName: item.packageName })),
+    }
+  }
+
+  /** Links a watch to a tracked app in the same workspace, or unlinks it with `appId: null`. */
+  async setWatchApp(principal: Principal, watchId: string, input: unknown) {
+    const watch = await this.mustWatch(principal, watchId)
+    const appId = (input as { appId?: unknown } | null)?.appId
+    if (appId !== null && typeof appId !== 'string') throw new CloudError(400, 'app', 'Say which tracked app this watch belongs to, or null for none.')
+    if (appId !== null && !(await this.store.apps.get(principal.workspace.id, appId))) throw new CloudError(404, 'app', 'No such tracked app.')
+    await this.store.watches.setApp(principal.workspace.id, watch.id, appId)
+    return this.getWatch(principal, watch.id)
   }
 
   async removeWatch(principal: Principal, watchId: string): Promise<{ removed: true }> {
@@ -1507,37 +1614,42 @@ export class CloudService {
     const subject = input.subject === 'watch' || input.subject === 'app' ? input.subject : undefined
     const limit = Number.isInteger(input.limit) && input.limit! > 0 ? Math.min(input.limit!, 100) : 50
     const cursor = /^(\d+)_(.+)$/.exec(input.before ?? '')
-    const all = (await this.store.changes.list(workspaceId, {
+    const all = await this.store.changes.list(workspaceId, {
       subject,
       subjectId: subject && input.id ? input.id : undefined,
       from: await this.historyFrom(principal.workspace),
       to: cursor ? Number(cursor[1]) : undefined,
-    }))
-      .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
-      .filter((change) => !cursor || change.at < Number(cursor[1]) || change.id < cursor[2])
-    const page = all.slice(0, limit)
+    })
+    const { page, next } = pageOf(all, { before: input.before, limit })
+    const names = this.namesOf(await this.store.watches.list(workspaceId), await this.store.apps.list(workspaceId))
+    return { changes: page.map((change) => this.feedEntry(change, names)), next }
+  }
+
+  /** `where` is the line under the name: the watch's request without its scheme, or the listing an app change came from. */
+  private namesOf(watches: Watch[], apps: TrackedApp[]): Map<string, { name: string; where: string }> {
     const names = new Map<string, { name: string; where: string }>()
-    // `where` is the line under the name: the watch's request without its scheme, or the listing an app change came from.
-    for (const watch of await this.store.watches.list(workspaceId)) names.set(`watch:${watch.id}`, { name: watch.name, where: `${watch.method} ${watch.url.replace(/^https?:\/\//, '')}` })
-    for (const app of await this.store.apps.list(workspaceId)) names.set(`app:${app.id}`, { name: app.packageName, where: 'Play Store listing' })
-    const last = page.at(-1)
+    for (const watch of watches) names.set(`watch:${watch.id}`, { name: watch.name, where: `${watch.method} ${watch.url.replace(/^https?:\/\//, '')}` })
+    for (const app of apps) names.set(`app:${app.id}`, { name: app.packageName, where: 'Play Store listing' })
+    return names
+  }
+
+  /** One change as the feed and the app timeline show it. */
+  private feedEntry(change: ChangeEvent, names: Map<string, { name: string; where: string }>) {
     return {
-      changes: page.map((change) => ({
-        id: change.id,
-        subject: change.subject,
-        subjectId: change.subjectId,
-        name: names.get(`${change.subject}:${change.subjectId}`)?.name ?? null,
-        where: names.get(`${change.subject}:${change.subjectId}`)?.where ?? null,
-        at: change.at,
-        type: change.type,
-        summary: change.summary,
-        severity: change.severity,
-        // A watch change keeps its JSON diff in `before` and its text diff in `after`; an app change, the two listing values.
-        ...(change.subject === 'watch'
-          ? { json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null, lines: Array.isArray(change.after) ? (change.after as string[]) : null }
-          : { before: change.before, after: change.after }),
-      })),
-      next: last && all.length > limit ? `${last.at}_${last.id}` : null,
+      id: change.id,
+      subject: change.subject,
+      subjectId: change.subjectId,
+      name: names.get(`${change.subject}:${change.subjectId}`)?.name ?? null,
+      where: names.get(`${change.subject}:${change.subjectId}`)?.where ?? null,
+      at: change.at,
+      type: change.type,
+      summary: change.summary,
+      severity: change.severity,
+      releaseChangeId: change.releaseChangeId ?? null,
+      // A watch change keeps its JSON diff in `before` and its text diff in `after`; an app change, the two listing values.
+      ...(change.subject === 'watch'
+        ? { json: Array.isArray(change.before) ? (change.before as JsonChange[]) : null, lines: Array.isArray(change.after) ? (change.after as string[]) : null }
+        : { before: change.before, after: change.after }),
     }
   }
 
@@ -1663,9 +1775,15 @@ export class CloudService {
       const user = await this.store.users.byId(workspace.ownerId)
       if (!user || user.deletion) continue
       const since = now - 7 * 86_400_000
+      // An app's changes, and its linked watches' changes, go under the app's package. Other watches go together.
+      const apps = new Map((await this.store.apps.list(workspace.id)).map((app) => [app.id, app.packageName]))
+      const appOfWatch = new Map((await this.store.watches.list(workspace.id)).map((watch) => [watch.id, watch.appId ? apps.get(watch.appId) ?? null : null]))
+      const groupOf = (event: ChangeEvent) => (event.subject === 'app' ? apps.get(event.subjectId) ?? null : appOfWatch.get(event.subjectId) ?? null)
       const events = await this.store.changes.list(workspace.id, { from: since, to: now })
-      const sentences = await this.digestSentences(events)
-      const text = renderDigest(this.origin, sentences)
+      // High-severity changes first, so the writer (and the fallback) lead with them.
+      const ordered = [...events].sort((a, b) => SEVERITIES.indexOf(b.severity) - SEVERITIES.indexOf(a.severity))
+      const sentences = await this.digestSentences(ordered)
+      const text = renderDigest(this.origin, groupDigest(ordered.map((event) => ({ id: event.id, severity: event.severity, group: groupOf(event) })), sentences))
       const channels = (await this.store.channels.list(workspace.id)).filter((channel) => channel.kind === 'email' || channel.kind === 'slack')
       if (!channels.length && user.email && this.mailer) {
         await this.mailer.send({ to: user.email, subject: 'Sideglass weekly digest', text }).catch((error: Error) => console.error(`digest mail failed: ${error.message}`))
@@ -2066,6 +2184,7 @@ export class CloudService {
       createdAt: watch.createdAt,
       nextRunAt: watch.nextRunAt,
       baselineSnapshotId: watch.baselineSnapshotId,
+      appId: watch.appId ?? null,
     }
   }
 
@@ -2299,9 +2418,26 @@ export class CloudService {
   }
 
   private async addChange(workspaceId: string, subject: 'app' | 'watch', subjectId: string, type: string, summary: string, before: unknown, after: unknown, severity: Severity): Promise<ChangeEvent> {
-    const change: ChangeEvent = { id: randomId('chng'), workspaceId, subject, subjectId, at: this.now(), type, summary, before, after, severity }
+    const at = this.now()
+    const release = subject === 'watch' ? await this.releaseFor(workspaceId, subjectId, at) : null
+    const change: ChangeEvent = { id: randomId('chng'), workspaceId, subject, subjectId, at, type, summary, before, after, severity, releaseChangeId: release?.id ?? null }
     await this.store.changes.add(change)
     return change
+  }
+
+  /** The newest release (a listing `version` change) of the watch's app inside the release window before `at`. */
+  private async releaseFor(workspaceId: string, watchId: string, at: number): Promise<ChangeEvent | null> {
+    const appId = (await this.store.watches.get(workspaceId, watchId))?.appId
+    if (!appId) return null
+    const releases = await this.store.changes.list(workspaceId, { subject: 'app', subjectId: appId, type: 'version', from: at - RELEASE_WINDOW_MS, to: at })
+    return latest(releases, (change) => change.at) ?? null
+  }
+
+  /** The alert for a change, with the release it came after when it has one. `name` is the watch's name or the app's package. */
+  private async alertFor(workspaceId: string, change: ChangeEvent, name: string): Promise<AlertEvent> {
+    const [release] = change.releaseChangeId ? await this.store.changes.byIds(workspaceId, [change.releaseChangeId]) : []
+    const app = release ? await this.store.apps.get(workspaceId, release.subjectId) : null
+    return buildAlert(this.origin, change, name, release && app ? { appId: app.id, packageName: app.packageName, version: releaseVersion(release.after), at: release.at } : undefined)
   }
 
   /**
@@ -2310,7 +2446,7 @@ export class CloudService {
    * cap counts every send about the same watch or app. `name` is the watch's name or the app's package.
    */
   private async deliver(workspace: Workspace, change: ChangeEvent, name: string, watchId: string | null): Promise<void> {
-    const alert = buildAlert(this.origin, change, name)
+    const alert = await this.alertFor(workspace.id, change, name)
     if (this.rawSecretIn(JSON.stringify(alert)) || workspace.suspendedAt) return
     const rules = (await this.store.rules.list(workspace.id)).filter((rule) => rule.subject === change.subject)
     const rule = rules.find((item) => item.subjectId === change.subjectId) ?? rules.find((item) => item.subjectId === '*')
@@ -2389,7 +2525,7 @@ export class CloudService {
       }
       // Rendered from the stored change, so a held alert carries the same link and lines as one sent at once.
       const [change] = alert.changeId ? await this.store.changes.byIds(alert.workspaceId, [alert.changeId]) : []
-      const message = change ? buildAlert(this.origin, change, await this.subjectName(alert.workspaceId, change)) : { text: alert.text }
+      const message = change ? await this.alertFor(alert.workspaceId, change, await this.subjectName(alert.workspaceId, change)) : { text: alert.text }
       if (!(await this.trySend(channel, message))) continue
       await this.store.alertSends.add({ id: randomId('al'), workspaceId: alert.workspaceId, channelId: channel.id, watchId: alert.watchId, subjectId: alert.subjectId ?? alert.watchId, changeId: alert.changeId, at: now, text: alert.text })
     }
@@ -2425,6 +2561,19 @@ export class CloudService {
     for (const group of groups) {
       const change = await this.addChange(workspace.id, 'app', tracked?.id ?? next.id, group.type, group.summary, group.before, group.after, appSeverity(group.type))
       await this.deliver(workspace, change, packageName, null)
+    }
+    if (tracked && endpointDiff.removed.length) await this.noteRemovedEndpoints(workspace, tracked, next, endpointDiff.removed)
+  }
+
+  /** A linked watch whose endpoint the new build no longer calls gets its own change (high), once per analysis. */
+  private async noteRemovedEndpoints(workspace: Workspace, app: TrackedApp, next: Analysis, removed: string[]): Promise<void> {
+    for (const watch of await this.store.watches.list(workspace.id)) {
+      if (watch.appId !== app.id) continue
+      const endpoint = removed.find((item) => watchCallsEndpoint(watch, item))
+      if (!endpoint) continue
+      const summary = `${watch.name}: the new build (${app.packageName} ${next.version}) no longer calls this endpoint`
+      const change = await this.addChange(workspace.id, 'watch', watch.id, 'watch-endpoint-removed', summary, endpoint, null, watchSeverity({ type: 'watch-endpoint-removed' }))
+      await this.deliver(workspace, change, watch.name, watch.id)
     }
   }
 
@@ -2589,6 +2738,21 @@ export function maskedTarget(channel: Pick<AlertChannel, 'kind' | 'target'>): st
   }
 }
 
+/**
+ * Newest first, one page. `before` is the `next` of the page before (`<at>_<id>`), so changes made in the
+ * same millisecond are not skipped. The feed and the app timeline page the same way.
+ */
+function pageOf(changes: ChangeEvent[], input: { before?: string; limit?: number }): { page: ChangeEvent[]; next: string | null } {
+  const limit = Number.isInteger(input.limit) && input.limit! > 0 ? Math.min(input.limit!, 100) : 50
+  const cursor = /^(\d+)_(.+)$/.exec(input.before ?? '')
+  const all = [...changes]
+    .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+    .filter((change) => !cursor || change.at < Number(cursor[1]) || (change.at === Number(cursor[1]) && change.id < cursor[2]))
+  const page = all.slice(0, limit)
+  const last = page.at(-1)
+  return { page, next: last && all.length > limit ? `${last.at}_${last.id}` : null }
+}
+
 function newestFirst<T>(rows: T[], time: (row: T) => number): T[] {
   return rows.map((row, index) => ({ row, index })).sort((a, b) => time(b.row) - time(a.row) || b.index - a.index).map((item) => item.row)
 }
@@ -2617,14 +2781,46 @@ export function acceptDigest(events: { id: string }[], sentences: DigestSentence
   return sentences
 }
 
-function renderDigest(origin: string, sentences: DigestSentence[]): string {
+/** Digest sentences under one app's package, or `null` for watches not linked to an app. */
+export interface DigestGroup {
+  title: string | null
+  sentences: DigestSentence[]
+}
+
+/**
+ * The digest's sentences grouped by app: a sentence goes under the app of its first change. Groups with a
+ * high-severity change come first, and inside a group the sentences about high changes lead. Otherwise the
+ * order the sentences came in is kept.
+ */
+export function groupDigest(events: { id: string; severity: Severity; group: string | null }[], sentences: DigestSentence[]): DigestGroup[] {
+  const byId = new Map(events.map((event) => [event.id, event]))
+  const rank = (sentence: DigestSentence) => Math.max(-1, ...sentence.eventIds.map((id) => SEVERITIES.indexOf(byId.get(id)?.severity ?? 'low')))
+  const groups: (DigestGroup & { rank: number; order: number })[] = []
+  for (const sentence of sentences) {
+    const title = byId.get(sentence.eventIds[0] ?? '')?.group ?? null
+    let group = groups.find((item) => item.title === title)
+    if (!group) groups.push((group = { title, sentences: [], rank: -1, order: groups.length }))
+    group.sentences.push(sentence)
+    group.rank = Math.max(group.rank, rank(sentence))
+  }
+  return groups
+    .sort((a, b) => b.rank - a.rank || a.order - b.order)
+    .map((group) => ({ title: group.title, sentences: group.sentences.map((sentence, index) => ({ sentence, index })).sort((a, b) => rank(b.sentence) - rank(a.sentence) || a.index - b.index).map((item) => item.sentence) }))
+}
+
+function renderDigest(origin: string, groups: DigestGroup[]): string {
+  const sentences = groups.flatMap((group) => group.sentences)
   if (sentences.length === 1 && sentences[0].eventIds.length === 0) return sentences[0].text
-  return sentences
-    .map((sentence) => {
-      const links = sentence.eventIds.map((id) => `${origin}/dashboard/changes/${id}`).join('\n')
-      return `${sentence.text}\n${links}`
-    })
-    .join('\n\n')
+  const render = (list: DigestSentence[]) =>
+    list
+      .map((sentence) => {
+        const links = sentence.eventIds.map((id) => `${origin}/dashboard/changes/${id}`).join('\n')
+        return `${sentence.text}\n${links}`
+      })
+      .join('\n\n')
+  // No app in it: the plain list, as before apps were grouped.
+  if (groups.every((group) => group.title === null)) return render(sentences)
+  return groups.map((group) => `${group.title ?? 'Other watches'}\n\n${render(group.sentences)}`).join('\n\n')
 }
 
 function sealFacts(input: IncomingFacts | undefined): Omit<IncomingFacts, 'secrets'> & { secrets: { kind: string; file: string; masked: string }[] } {

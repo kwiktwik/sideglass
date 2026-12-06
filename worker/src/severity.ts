@@ -17,7 +17,7 @@ export function atLeast(severity: Severity, min: Severity): boolean {
 }
 
 /** Change types a watch records, as stored in `change_events.type`. */
-export const WATCH_TYPES = ['response', 'ignore-suggestion', 'watch-failing', 'watch-recovered', 'watch-paused'] as const
+export const WATCH_TYPES = ['response', 'ignore-suggestion', 'watch-failing', 'watch-recovered', 'watch-paused', 'watch-endpoint-removed'] as const
 
 /** Change types an app records: the listing diff (`diffListing`) and the build diff (`recordVersionDiff`). */
 export const APP_TYPES = ['version', 'updatedAt', 'changelog', 'description', 'rating', 'price', 'screenshots', 'iap', 'endpoints', 'sdks', 'permissions', 'strings', 'secrets'] as const
@@ -56,11 +56,11 @@ function leaf(path: string): string {
 
 /**
  * Watch changes. High: the status moved between 2xx and 4xx/5xx, a field was removed, a price-like
- * path changed, or the watch failed or was paused. Low: every changed path is one we already
+ * path changed, the watch failed or was paused, or a new build no longer calls it. Low: every changed path is one we already
  * suggested ignoring. Anything else is normal.
  */
 export function watchSeverity(change: WatchChange): Severity {
-  if (change.type === 'watch-failing' || change.type === 'watch-paused') return 'high'
+  if (change.type === 'watch-failing' || change.type === 'watch-paused' || change.type === 'watch-endpoint-removed') return 'high'
   if (change.type === 'watch-recovered') return 'normal'
   if (change.type === 'ignore-suggestion') return 'low'
   const before = statusClass(change.statusBefore)

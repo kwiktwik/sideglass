@@ -126,7 +126,9 @@ export interface Store {
   }
   changes: {
     /** Oldest first. `since` is exclusive, `from` and `to` inclusive. */
-    list(workspaceId: string, filter?: { subject?: 'app' | 'watch'; subjectId?: string; since?: number; from?: number; to?: number }): Promise<ChangeEvent[]>
+    list(workspaceId: string, filter?: { subject?: 'app' | 'watch'; subjectId?: string; since?: number; from?: number; to?: number; type?: string }): Promise<ChangeEvent[]>
+    /** An app's own changes and its linked watches' changes, oldest first by time. `from` and `to` inclusive. */
+    forApp(workspaceId: string, appId: string, watchIds: string[], filter?: { from?: number; to?: number }): Promise<ChangeEvent[]>
     /** The named changes of one workspace, in no order. */
     byIds(workspaceId: string, ids: string[]): Promise<ChangeEvent[]>
     add(change: ChangeEvent): Promise<void>
@@ -146,6 +148,8 @@ export interface Store {
     put(watch: Watch): Promise<void>
     /** Moves the baseline without rewriting the rest of the row. Null drops it, so the next response starts a new one. */
     setBaseline(workspaceId: string, id: string, snapshotId: string | null): Promise<void>
+    /** Links the watch to a tracked app (or unlinks it with null) without rewriting the rest of the row. */
+    setApp(workspaceId: string, id: string, appId: string | null): Promise<void>
     remove(workspaceId: string, id: string): Promise<boolean>
   }
   runs: {
@@ -481,10 +485,24 @@ export function d1Store(binding: D1Database): Store {
               filter.since !== undefined ? gt(t.changeEvents.at, filter.since) : undefined,
               filter.from !== undefined ? gte(t.changeEvents.at, filter.from) : undefined,
               filter.to !== undefined ? lte(t.changeEvents.at, filter.to) : undefined,
+              filter.type !== undefined ? eq(t.changeEvents.type, filter.type) : undefined,
             ),
           )
           .orderBy(asc(sql`rowid`))
           .then((rows) => rows.map(toChange)),
+      forApp: async (workspaceId, appId, watchIds, filter = {}) => {
+        const within = [
+          eq(t.changeEvents.workspaceId, workspaceId),
+          filter.from !== undefined ? gte(t.changeEvents.at, filter.from) : undefined,
+          filter.to !== undefined ? lte(t.changeEvents.at, filter.to) : undefined,
+        ]
+        const rows = await db.select().from(t.changeEvents).where(and(...within, eq(t.changeEvents.subject, 'app'), eq(t.changeEvents.subjectId, appId)))
+        // D1 binds at most 100 values a statement, so the watch ids go 90 at a time.
+        for (let i = 0; i < watchIds.length; i += 90) {
+          rows.push(...(await db.select().from(t.changeEvents).where(and(...within, eq(t.changeEvents.subject, 'watch'), inArray(t.changeEvents.subjectId, watchIds.slice(i, i + 90))))))
+        }
+        return rows.sort((a, b) => a.at - b.at).map(toChange)
+      },
       byIds: async (workspaceId, ids) =>
         ids.length ? (await db.select().from(t.changeEvents).where(and(eq(t.changeEvents.workspaceId, workspaceId), inArray(t.changeEvents.id, ids.slice(0, 90))))).map(toChange) : [],
       add: async (change) => {
@@ -505,9 +523,12 @@ export function d1Store(binding: D1Database): Store {
       list: (workspaceId) => db.select().from(t.watches).where(eq(t.watches.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
       get: async (workspaceId, id) => first(await db.select().from(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))),
       due: (now, limit) => db.select().from(t.watches).where(and(eq(t.watches.paused, false), lte(t.watches.nextRunAt, now))).orderBy(asc(sql`rowid`)).limit(limit),
-      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId), ['baselineSnapshotId']),
+      put: (watch) => upsert(t.watches, watch, t.watches.id, eq(t.watches.workspaceId, watch.workspaceId), ['baselineSnapshotId', 'appId']),
       setBaseline: async (workspaceId, id, snapshotId) => {
         await db.update(t.watches).set({ baselineSnapshotId: snapshotId }).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))
+      },
+      setApp: async (workspaceId, id, appId) => {
+        await db.update(t.watches).set({ appId }).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id)))
       },
       remove: async (workspaceId, id) => {
         const gone = await db.delete(t.watches).where(and(eq(t.watches.workspaceId, workspaceId), eq(t.watches.id, id))).returning({ id: t.watches.id })

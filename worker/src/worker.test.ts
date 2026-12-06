@@ -10,7 +10,7 @@ import { app, handle } from './app'
 import { LEGAL } from './legal'
 import { parsePlayListing } from './listing'
 import { d1Store } from './store'
-import { deterministicDigest, CloudService, type CloudDeps, type Mail } from './service'
+import { deterministicDigest, groupDigest, CloudService, type CloudDeps, type Mail } from './service'
 import type { BillingNotice, Watch } from './model'
 import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
@@ -1506,11 +1506,13 @@ test('the dashboard: its shell, the changes feed in pages, masked webhooks, and 
   assert.match(shell.headers.get('content-security-policy') ?? '', /default-src 'self'/)
   const unbuilt = await handle(new Request('https://cloud.test/dashboard', { headers: { cookie } }), cloud)
   assert.equal(unbuilt.status, 503)
-  // The old app page moved to the changes feed filtered to that app.
+  // The app page is a dashboard screen again (KWIK-1292), and the changes feed filtered to an app still opens.
   const tracked = await cloud.addApp(who, 'com.demo.app')
-  const moved = await call(`/dashboard/apps/${tracked.id}`)
-  assert.equal(moved.status, 303)
-  assert.equal(moved.headers.get('location'), `/dashboard/changes?subject=app&id=${tracked.id}`)
+  for (const path of [`/dashboard/apps/${tracked.id}`, '/dashboard/apps', `/dashboard/changes?subject=app&id=${tracked.id}`]) {
+    const page = await call(path)
+    assert.equal(page.status, 200, path)
+    assert.equal(await page.text(), SHELL)
+  }
 
   // Five changes in one millisecond and one older: pages of two never skip or repeat one.
   for (let index = 0; index < 5; index++) {
@@ -2804,7 +2806,6 @@ const ROUTES: Record<string, Isolation> = {
   'DELETE /v1/workspaces/current/phones/:id': 'signed-in',
   'DELETE /v1/workspaces/current/tokens/:id': { byId: 'token' },
   'GET /v1/workspaces/current/apps/:id': { byId: 'app' },
-  'GET /dashboard/apps/:id': { byId: 'app' },
   'GET /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'PATCH /v1/workspaces/current/watches/:id': { byId: 'watch' },
   'DELETE /v1/workspaces/current/watches/:id': { byId: 'watch' },
@@ -2814,6 +2815,8 @@ const ROUTES: Record<string, Isolation> = {
   'GET /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/baseline': { byId: 'watch' },
   'PUT /v1/workspaces/current/watches/:id/country': { byId: 'watch' },
+  // B's own watch with A's app id is refused too (see the app-link test).
+  'PUT /v1/workspaces/current/watches/:id/app': { byId: 'watch' },
   'POST /v1/workspaces/current/watches/:id/compare': { byId: 'watch' },
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
   'DELETE /v1/workspaces/current/rules/:id': { byId: 'rule' },
@@ -2876,7 +2879,9 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     for (const secret of ['alice-watch', 'alice-alerts', 'com.demo.app']) assert.ok(!text.includes(secret), `${path} showed A's ${secret} to B`)
   }
   assert.deepEqual(JSON.parse(await asB(`/v1/workspaces/current/feed?subject=app&id=${ids.app}`)), { changes: [], next: null })
-  assert.equal((await call(`/dashboard/apps/${ids.app}`, { headers: { cookie: cookieB } })).status, 404)
+  // The app page is the dashboard shell; its data is the app read above, which answers B with a 404.
+  assert.equal(await asB(`/dashboard/apps/${ids.app}`), await asB('/dashboard/apps'))
+  assert.equal((await call(`/v1/workspaces/current/apps/${ids.app}`, { headers: { cookie: cookieB } })).status, 404)
 
   assert.equal((await cloud.getWatch(whoA, ids.watch)).name, 'alice-watch')
   assert.ok((await cloud.listTokens(whoA)).some((token) => token.id === ids.token))
@@ -3431,4 +3436,174 @@ test('another workspace cannot refresh or close a phone it did not open (X-01)',
   await assert.rejects(() => cloud.refreshPhone(other, phone.id), /has ended/)
   await assert.rejects(() => cloud.closePhone(other, phone.id), /No such phone session/)
   assert.equal((await cloud.store.phoneSessions.get(who.workspace.id, phone.id))?.endedAt, null)
+})
+
+
+/** A workspace with a tracked app whose listing version the test moves, a watch, and webhook posts kept (KWIK-1292). */
+async function appWatch(email: string) {
+  let version = '1.0.0'
+  let answer = '{}'
+  const posts: Delivered[] = []
+  const env = setup(async (url, init) => {
+    const href = String(url)
+    if (href.includes('play.google.com')) return new Response(listing(version), { status: 200 })
+    if (init?.method === 'POST' && /hooks\./.test(href)) {
+      posts.push({ to: href, body: JSON.parse(String(init.body)) as Record<string, unknown> })
+      return new Response('ok')
+    }
+    return new Response(answer, { status: 200, headers: { 'content-type': 'application/json' } })
+  })
+  const { cloud, mailer, clock } = env
+  const who = await cloud.principalFromToken((await signUp(cloud, mailer, email)).token)
+  const app = await cloud.addApp(who, 'com.shop.app')
+  const watch = await cloud.createWatch(who, { name: 'Cart', packageName: 'com.shop.app', request: { method: 'GET', url: 'https://api.shop.example/v1/cart/12345', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  /** A listing check that finds `next`. */
+  const release = async (next: string) => {
+    version = next
+    await cloud.store.apps.put({ ...(await cloud.store.apps.get(who.workspace.id, app.id))!, lastFetchedAt: 0 })
+    await cloud.fetchDueListings(clock.t)
+  }
+  /** One watch run that gets `body`. */
+  const run = async (body: string) => {
+    answer = body
+    await patchWatch(cloud, who.workspace.id, watch.id, { nextRunAt: clock.t })
+    await cloud.runDue(clock.t)
+  }
+  return { ...env, who, app, watch, release, run, posts }
+}
+
+test('a watch links to an app by packageName, from the dashboard, and only in its own workspace (KWIK-1292)', async () => {
+  const { cloud, mailer, who, app, watch } = await appWatch('link@example.com')
+  assert.equal(watch.appId, app.id)
+  assert.equal((await cloud.getWatch(who, watch.id)).app?.packageName, 'com.shop.app')
+  // A package the workspace does not track, or none (an older desktop), links nothing.
+  const loose = await cloud.createWatch(who, { name: 'Loose', packageName: 'com.not.tracked', request: { method: 'GET', url: 'https://api.shop.example/v1/home', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  assert.equal(loose.appId, null)
+  const old = await cloud.createWatch(who, { name: 'Old desktop', request: { method: 'GET', url: 'https://other.example/x', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  assert.equal(old.appId, null)
+
+  // Suggested by the hosts of the app's latest analysis, never linked by it.
+  assert.deepEqual((await cloud.getWatch(who, loose.id)).suggestedApps, [])
+  await cloud.recordAnalysis(who, { packageName: 'com.shop.app', fileNames: ['base.apk'], confirmedRight: true, facts: { version: '1.0.0', hosts: ['api.shop.example'], paths: ['/v1/cart/{cartId}'], permissions: [], exported: [], packageHits: [], flags: [], strings: [], secrets: [] } })
+  assert.deepEqual((await cloud.getWatch(who, loose.id)).suggestedApps, [{ id: app.id, packageName: 'com.shop.app' }])
+  assert.deepEqual((await cloud.getWatch(who, old.id)).suggestedApps, [])
+  assert.equal((await cloud.getWatch(who, loose.id)).appId, null)
+  const page = await cloud.appTimeline(who, app.id)
+  assert.deepEqual(page.suggestions.map((item) => item.id), [loose.id])
+  assert.deepEqual(page.watches.map((item) => item.id), [watch.id])
+
+  // One click links it; null unlinks. A run that rewrites the row keeps the link.
+  assert.equal((await cloud.setWatchApp(who, loose.id, { appId: app.id })).app?.id, app.id)
+  await patchWatch(cloud, who.workspace.id, loose.id, { nextRunAt: 1 })
+  assert.equal((await watchRow(cloud, who.workspace.id, loose.id)).appId, app.id)
+  assert.deepEqual((await cloud.appTimeline(who, app.id)).suggestions, [])
+  assert.equal((await cloud.setWatchApp(who, loose.id, { appId: null })).appId, null)
+  await assert.rejects(() => cloud.setWatchApp(who, loose.id, { appId: 42 }), (error: Error & { status?: number }) => error.status === 400)
+
+  // Workspace B cannot link its own watch to A's app, or A's watch to anything.
+  const b = await cloud.principalFromToken((await signUp(cloud, mailer, 'link-b@example.com')).token)
+  const own = await cloud.createWatch(b, { name: 'B watch', packageName: 'com.shop.app', request: { method: 'GET', url: 'https://api.shop.example/v1/cart/1', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  assert.equal(own.appId, null, "A's package does not link B's watch")
+  await assert.rejects(() => cloud.setWatchApp(b, own.id, { appId: app.id }), (error: Error & { status?: number }) => error.status === 404)
+  await assert.rejects(() => cloud.setWatchApp(b, watch.id, { appId: null }), (error: Error & { status?: number }) => error.status === 404)
+  const call: Call = (path, init) => handle(new Request(`https://cloud.test${path}`, init), cloud)
+  const tokenB = (await cloud.createToken(b, 'b')).token
+  const res = await call(`/v1/workspaces/current/watches/${own.id}/app`, { method: 'PUT', headers: { authorization: `Bearer ${tokenB}`, 'content-type': 'application/json' }, body: JSON.stringify({ appId: app.id }) })
+  assert.equal(res.status, 404)
+  assert.ok(!(await res.text()).includes('com.shop.app'))
+  assert.equal((await watchRow(cloud, b.workspace.id, own.id)).appId, null)
+  assert.deepEqual((await cloud.getWatch(b, own.id)).suggestedApps, [], "A's analysis suggests nothing to B")
+})
+
+test('a linked watch change within 72 hours of a release carries it in the timeline and the alert (KWIK-1292)', async () => {
+  const { cloud, clock, who, app, watch, release, run, posts } = await appWatch('release@example.com')
+  await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/sideglass' })
+  await run('{"price":"499"}')
+  await release('1.1.0')
+  const shipped = (await cloud.store.changes.list(who.workspace.id, { type: 'version' })).at(-1)!
+  clock.t += 6 * 3600_000 + 60_000
+  await run('{"price":"549"}')
+  const change = (await cloud.store.changes.list(who.workspace.id, { subject: 'watch' })).at(-1)!
+  assert.equal(change.releaseChangeId, shipped.id)
+  const hook = posts.at(-1)!.body as { text: string; event: { release?: unknown } }
+  assert.match(hook.text, /, after com\.shop\.app 1\.1\.0, released 6 h ago$/)
+  assert.deepEqual(hook.event.release, { appId: app.id, version: '1.1.0', at: shipped.at })
+
+  // The timeline: one list of the app's and the watch's changes, newest first, the release marked and not yet analysed.
+  const page = await cloud.appTimeline(who, app.id)
+  assert.deepEqual(page.timeline.entries.map((entry) => entry.type), ['response', 'version'])
+  assert.deepEqual(page.timeline.entries[0].release, { id: shipped.id, version: '1.1.0', at: shipped.at })
+  assert.equal(page.timeline.entries[1].analysed, false)
+  assert.equal(page.timeline.entries[0].severity, 'high')
+  assert.deepEqual((await cloud.appTimeline(who, app.id, { show: 'app' })).timeline.entries.map((entry) => entry.type), ['version'])
+  assert.deepEqual((await cloud.appTimeline(who, app.id, { show: 'api' })).timeline.entries.map((entry) => entry.type), ['response'])
+  // Paged with the feed's cursor.
+  const first = await cloud.appTimeline(who, app.id, { limit: 1 })
+  assert.equal(first.timeline.entries.length, 1)
+  assert.ok(first.timeline.next)
+  const second = await cloud.appTimeline(who, app.id, { limit: 1, before: first.timeline.next! })
+  assert.deepEqual(second.timeline.entries.map((entry) => entry.type), ['version'])
+  assert.equal(second.timeline.next, null)
+  await cloud.recordAnalysis(who, { packageName: 'com.shop.app', fileNames: ['base.apk'], confirmedRight: true, facts: { version: '1.1.0', hosts: [], paths: [], permissions: [], exported: [], packageHits: [], flags: [], strings: [], secrets: [] } })
+  assert.equal((await cloud.appTimeline(who, app.id, { show: 'app' })).timeline.entries[0].analysed, true)
+
+  // The apps list: the version, the linked watch, the week's changes and the newest.
+  const [listed] = await cloud.listApps(who)
+  assert.equal(listed.version, '1.1.0')
+  assert.equal(listed.linkedWatches, 1)
+  assert.equal(listed.changesWeek, 2)
+  assert.equal(listed.newestChange?.id, change.id)
+
+  // Past the window, a change is not put down to the release.
+  clock.t = shipped.at + 72 * 3600_000 + 60_000
+  await run('{"price":"599"}')
+  const late = (await cloud.store.changes.list(who.workspace.id, { subject: 'watch' })).at(-1)!
+  assert.equal(late.releaseChangeId, null)
+  assert.doesNotMatch((posts.at(-1)!.body as { text: string }).text, /released/)
+  // A watch not linked to the app is never put down to its release.
+  await cloud.setWatchApp(who, watch.id, { appId: null })
+  await release('1.2.0')
+  clock.t += 60_000
+  await run('{"price":"649"}')
+  assert.equal((await cloud.store.changes.list(who.workspace.id, { subject: 'watch' })).at(-1)!.releaseChangeId, null)
+})
+
+test('a new build that drops a linked watch endpoint records watch-endpoint-removed (KWIK-1292)', async () => {
+  const { cloud, who, watch } = await appWatch('removed@example.com')
+  const other = await cloud.createWatch(who, { name: 'Home', packageName: 'com.shop.app', request: { method: 'GET', url: 'https://api.shop.example/v1/home', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  const facts = { version: '1.0.0', hosts: ['api.shop.example'], paths: ['/v1/cart/98765', '/v1/home'], permissions: [], exported: [], packageHits: [], flags: [], strings: [], secrets: [] }
+  await cloud.recordAnalysis(who, { packageName: 'com.shop.app', fileNames: ['base.apk'], confirmedRight: true, facts })
+  await cloud.recordAnalysis(who, { packageName: 'com.shop.app', fileNames: ['base.apk'], confirmedRight: true, facts: { ...facts, version: '1.1.0', paths: ['/v1/home', '/v2/cart/{cartId}'] } })
+  const removed = (await cloud.store.changes.list(who.workspace.id, { type: 'watch-endpoint-removed' }))
+  // /v1/cart/12345 and /v1/cart/98765 are the same template; /v1/home is still called.
+  assert.deepEqual(removed.map((change) => change.subjectId), [watch.id])
+  assert.equal(removed[0].severity, 'high')
+  assert.match(removed[0].summary, /no longer calls this endpoint/)
+  assert.ok(!removed.some((change) => change.subjectId === other.id))
+})
+
+test('the weekly digest groups by app and leads with high severity (KWIK-1292)', async () => {
+  const groups = groupDigest(
+    [
+      { id: 'a', severity: 'low', group: null },
+      { id: 'b', severity: 'normal', group: 'com.shop.app' },
+      { id: 'c', severity: 'high', group: 'com.shop.app' },
+    ],
+    [{ text: 'A', eventIds: ['a'] }, { text: 'B', eventIds: ['b'] }, { text: 'C', eventIds: ['c'] }],
+  )
+  assert.deepEqual(groups, [
+    { title: 'com.shop.app', sentences: [{ text: 'C', eventIds: ['c'] }, { text: 'B', eventIds: ['b'] }] },
+    { title: null, sentences: [{ text: 'A', eventIds: ['a'] }] },
+  ])
+  const { cloud, mailer, clock, who, release, run } = await appWatch('digest-group@example.com')
+  await cloud.addChannel(who, { kind: 'email', target: 'digest-group@example.com' })
+  await cloud.createWatch(who, { name: 'Unlinked', request: { method: 'GET', url: 'https://else.example/x', headers: {} }, every: { value: 1, unit: 'hr' }, ignoreKeys: [] })
+  await run('{"a":1}')
+  await release('2.0.0')
+  clock.t += 60_000
+  await run('{"a":2}')
+  await cloud.sendDigests(clock.t)
+  const digest = mailer.sent.filter((mail) => mail.subject === 'Sideglass weekly digest').at(-1)!.text
+  assert.ok(digest.startsWith('com.shop.app\n\n'), digest)
+  assert.ok(digest.indexOf('version changed') < digest.indexOf('Cart:'), 'the high release leads')
 })

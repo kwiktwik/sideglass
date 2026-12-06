@@ -36,12 +36,13 @@ Worker first, which checks the session (no session: `/login?next=…`; no accoun
 | Overview | `/dashboard` | `GET /v1/workspaces/current/overview`, `feed?limit=20`, `board` |
 | Changes | `/dashboard/changes?subject=watch\|app&id=&open=` | `GET /v1/workspaces/current/feed` (cursor `before=<at>_<id>`), `apps/:id` |
 | Watches | `/dashboard/watches?show=all\|changed\|attention\|paused&q=` | `GET /v1/workspaces/current/board` |
-| Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id`, `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline`; "Alerts for this watch": `alerts`, `PUT rules`, `DELETE rules/:id` |
-| Tracked apps | `/dashboard/changes?subject=app` | the feed, app updates only |
+| Watch | `/dashboard/watches/:id?tab=compare\|history\|request&from=&to=` | `watches/:id` (with its app and suggested apps), `watches/:id/runs`, `watches/:id/snapshots`, `GET watches/:id/compare`, `POST watches/:id/baseline`, `PUT watches/:id/app`; "Alerts for this watch": `alerts`, `PUT rules`, `DELETE rules/:id` |
+| Apps | `/dashboard/apps` | `GET /v1/workspaces/current/apps` (each app with its version, last check and error, linked watch count, changes in 7 days, newest change); Track an app posts `apps` |
+| App | `/dashboard/apps/:id?tab=timeline\|watches&show=all\|app\|api\|high&open=` | `GET apps/:id` (`before=<at>_<id>`, `show=`), `PUT watches/:id/app` |
 | Alerts | `/dashboard/alerts` | `GET /v1/workspaces/current/alerts` (channels with webhook URLs masked, rules, the last 50 sends and held alerts with the change each was about), `PUT rules`, `DELETE rules/:id` |
 | Account | `/dashboard/account?billing=` | `/v1/me`, `tokens`; billing buttons post to `/dashboard/billing*` |
 
-The old `/dashboard/apps/:id` redirects to `/dashboard/changes?subject=app&id=:id`. Sign-in, the magic link,
+`/dashboard/changes?subject=app&id=` (the app page before KWIK-1292) still opens that app's updates, with a link to its page. Sign-in, the magic link,
 welcome, policies, device approval, share links and admin stay server-rendered: they work without the bundle and
 keep their CSRF and fragment handling in one place. They take the dashboard's tokens and Geist fonts from
 `/dashboard/static`. Compare picks any two stored responses (baseline against latest by default), shows both
@@ -156,6 +157,31 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 
 Billing flow (P2-05): the dashboard buttons and `POST /v1/workspaces/current/billing/portal` (`{"flow": "plan" | "cancel" | "payment_method" | "invoices"}`) open a fresh hosted page each time. Stripe Checkout returns to `/dashboard/billing/return?session_id=…`, which reads the session back and applies the plan before the webhook arrives (`POST /v1/workspaces/current/billing/confirm` does the same for API clients). A workspace that already pays is sent to the portal's plan change instead of a second checkout. A portal cancel keeps the plan until the period end. Webhook events to enable: `checkout.session.completed`, `customer.subscription.created|updated|deleted|paused`, `invoice.paid`, `invoice.payment_failed`.
 | `SIDEGLASS_BILLING` | `on` enforces Free, Pro, and Team limits. Unset or `off` includes every feature. The same switch is `ENFORCE_PLAN_LIMITS` in `worker/src/billing-flag.ts` |
+
+## Apps and releases (KWIK-1292)
+
+A watch can belong to one tracked app in its workspace (`watches.app_id`). `PUT /v1/workspaces/current/watches/:id/app`
+`{ "appId": "app_…" | null }` links or unlinks it; an app of another workspace is a 404. `POST …/watches` takes an optional
+`packageName`: when the workspace tracks that package the new watch is linked (the desktop app sends the package of the
+captured call when the phone said which app made it; an older cloud ignores the field). A watch with no app whose host is
+one of the `hosts` of an app's latest analysis is offered as "Looks like it belongs to <package>" (`suggestedApps` on
+`GET watches/:id`, `suggestions` on `GET apps/:id`); it is never linked on its own. A run that rewrites the watch row keeps
+the link (it is written on insert and by `setApp` only).
+
+A listing check that records a `version` change is a release. Every change on a watch linked to that app within
+`RELEASE_WINDOW_MS` (72 hours, `src/releases.ts`; a guess, one constant) is stored with `releaseChangeId`
+(`change_events.release_change_id`). Its alert text ends with "after <package> <version>, released N h ago" and
+`event.release` is `{ appId, version, at }`. When an analysis diff removes an endpoint and a linked watch's host and path
+template (`templatePath`, as the desktop compares calls) match it, the watch records `watch-endpoint-removed` (high): the
+build facts carry no HTTP method, so any method matches.
+
+`GET /v1/workspaces/current/apps/:id` returns the app, its listing `snapshots`, its own `changes` (as before), the linked
+`watches` with their last change, `suggestions`, and `timeline: { entries, next }`: the app's and its linked watches'
+changes inside the plan's history, newest first, paged with the feed's cursor (`before=<at>_<id>`, `limit`), narrowed with
+`show=app|api|high`. Each entry is a feed entry plus `release` (the release it came after) and, on a release, `analysed`
+(whether that version was analysed; the dashboard asks for it, since the cloud cannot fetch the APK). The weekly digest
+groups its sentences under each app (a linked watch's under its app, other watches last) and leads with high severity;
+without any app it is the plain list as before.
 
 ## Alerts (KWIK-1289)
 
