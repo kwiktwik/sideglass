@@ -13,6 +13,7 @@ import type {
   Watch,
 } from './model'
 import type { PlanId } from './plans'
+import type { Severity } from './severity'
 
 /**
  * D1 tables. Column keys match the fields in model.ts, so a selected row is the model object.
@@ -138,6 +139,8 @@ export const changeEvents = sqliteTable('change_events', {
   summary: text('summary').notNull(),
   before: json<unknown>('before'),
   after: json<unknown>('after'),
+  severity: text('severity').$type<Severity>(),
+  releaseChangeId: text('release_change_id'),
 }, (t) => [index('change_events_workspace').on(t.workspaceId, t.at), index('change_events_subject').on(t.workspaceId, t.subject, t.subjectId)])
 
 export const analyses = sqliteTable('analyses', {
@@ -176,6 +179,7 @@ export const watches = sqliteTable('watches', {
   pauseReason: text('pause_reason').$type<Watch['pauseReason']>(),
   pauseDetail: text('pause_detail'),
   authFails: integer('auth_fails').notNull(),
+  failStreak: integer('fail_streak').notNull().default(0),
   nextRunAt: integer('next_run_at').notNull(),
   exit: text('exit').notNull().default('cloud'),
   streakPaths: json<string[]>('streak_paths'),
@@ -184,6 +188,7 @@ export const watches = sqliteTable('watches', {
   suggestionSent: bool('suggestion_sent').notNull(),
   lastBodyCipher: text('last_body_cipher'),
   baselineSnapshotId: text('baseline_snapshot_id'),
+  appId: text('app_id'),
 }, (t) => [index('watches_workspace').on(t.workspaceId, t.createdAt), index('watches_due').on(t.paused, t.nextRunAt)])
 
 export const watchRuns = sqliteTable('watch_runs', {
@@ -244,6 +249,9 @@ export const alertRules = sqliteTable('alert_rules', {
   quietStart: integer('quiet_start'),
   quietEnd: integer('quiet_end'),
   maxPerHour: integer('max_per_hour').notNull(),
+  minSeverity: text('min_severity').$type<Severity>(),
+  channelIds: json<string[]>('channel_ids'),
+  highChannelIds: json<string[]>('high_channel_ids'),
 }, (t) => [uniqueIndex('alert_rules_subject').on(t.workspaceId, t.subject, t.subjectId)])
 
 export const alertSends = sqliteTable('alert_sends', {
@@ -252,6 +260,7 @@ export const alertSends = sqliteTable('alert_sends', {
   channelId: text('channel_id').notNull(),
   watchId: text('watch_id'),
   subjectId: text('subject_id'),
+  changeId: text('change_id'),
   at: integer('at').notNull(),
   text: text('text').notNull(),
 }, (t) => [index('alert_sends_workspace').on(t.workspaceId, t.at), index('alert_sends_channel').on(t.workspaceId, t.channelId, t.at)])
@@ -261,6 +270,8 @@ export const heldAlerts = sqliteTable('held_alerts', {
   workspaceId: text('workspace_id').notNull(),
   channelId: text('channel_id').notNull(),
   watchId: text('watch_id'),
+  subjectId: text('subject_id'),
+  changeId: text('change_id'),
   at: integer('at').notNull(),
   notBefore: integer('not_before').notNull(),
   text: text('text').notNull(),
@@ -330,3 +341,31 @@ export const phoneSessions = sqliteTable('phone_sessions', {
   leaseUntil: integer('lease_until').notNull(),
   releasedAt: integer('released_at'),
 }, (t) => [index('phone_sessions_workspace').on(t.workspaceId, t.openedAt), index('phone_sessions_open').on(t.endedAt)])
+
+/** UI snapshots (KWIK-1295): the row only. The body is in R2 at `r2Key`; each screenshot at `ui/<workspaceId>/shots/<sha256>`. */
+export const uiSnapshots = sqliteTable('ui_snapshots', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  packageName: text('package_name').notNull(),
+  appId: text('app_id'),
+  versionName: text('version_name').notNull(),
+  versionCode: integer('version_code'),
+  flowName: text('flow_name').notNull(),
+  flowSha256: text('flow_sha256').notNull(),
+  capturedAt: integer('captured_at').notNull(),
+  receivedAt: integer('received_at').notNull(),
+  screenCount: integer('screen_count').notNull(),
+  complete: bool('complete').notNull(),
+  r2Key: text('r2_key').notNull(),
+  /** Every screenshot hash the body names, so a shared screenshot is found and deleted without reading bodies. */
+  shots: json<string[]>('shots').notNull(),
+}, (t) => [index('ui_snapshots_flow').on(t.workspaceId, t.packageName, t.flowName, t.capturedAt)])
+
+/** Screenshots a workspace has uploaded, once each, so an upload knows which ones it still needs. */
+export const uiShots = sqliteTable('ui_shots', {
+  workspaceId: text('workspace_id').notNull(),
+  sha256: text('sha256').notNull(),
+  bytes: integer('bytes').notNull(),
+  contentType: text('content_type').notNull(),
+  at: integer('at').notNull(),
+}, (t) => [primaryKey({ columns: [t.workspaceId, t.sha256] })])

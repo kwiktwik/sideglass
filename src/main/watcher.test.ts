@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Exchange } from './proxy'
-import { parseWatchOptions, watchRequestOf } from './watcher'
+import { parseWatchOptions, watchPackageOf, watchRequestOf } from './watcher'
 
 const exchange = (patch: Partial<Exchange> = {}): Exchange => ({
   id: '1',
@@ -50,4 +50,10 @@ test('watch options are checked like the cloud checks them', () => {
   assert.throws(() => parseWatchOptions({ name: 'x', every: { value: 31, unit: 'day' } }), /30 days/)
   assert.throws(() => parseWatchOptions({ name: 'x', every: { value: 1.5, unit: 'min' } }), /how often/)
   assert.throws(() => parseWatchOptions({ name: '', every: { value: 1, unit: 'min' } }), /name/)
+})
+
+test('the watch names the app that made the call, when the phone said, so the cloud can link it (KWIK-1292)', () => {
+  assert.equal(watchPackageOf(exchange({ app: 'com.example.shop' })), 'com.example.shop')
+  assert.equal(watchPackageOf(exchange()), undefined)
+  assert.equal(watchPackageOf(exchange({ app: 'uid 10123' })), undefined)
 })

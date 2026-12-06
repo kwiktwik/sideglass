@@ -54,6 +54,11 @@ export interface Difference {
 
 const PRICE_KEY = /price|amount|cost|fee|currency|total|mrp|tax/i
 
+/** True when the last key of a diff path looks like a price. Watch alert severity uses the same test. */
+export function isPriceLike(path: string): boolean {
+  return PRICE_KEY.test(path.split('.').pop()!.replace(/\[\d+\]$/, ''))
+}
+
 function flatten(value: unknown, path: string, out: Map<string, unknown>): void {
   if (Array.isArray(value)) value.forEach((item, index) => flatten(item, `${path}[${index}]`, out))
   else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) flatten(v, path ? `${path}.${k}` : k, out)
@@ -78,7 +83,7 @@ export function compareCountries(results: CountryResult[], ignore: ReadonlySet<s
     if (ignore.has(leaf)) continue
     const values: Record<string, unknown> = {}
     for (const f of flat) values[f.country] = f.map.has(path) ? f.map.get(path) : null
-    if (new Set(Object.values(values).map((v) => JSON.stringify(v))).size > 1) out.push({ path, price: PRICE_KEY.test(leaf), values })
+    if (new Set(Object.values(values).map((v) => JSON.stringify(v))).size > 1) out.push({ path, price: isPriceLike(path), values })
   }
   return out.sort((a, b) => Number(b.price) - Number(a.price))
 }

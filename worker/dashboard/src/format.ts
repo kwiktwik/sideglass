@@ -78,3 +78,32 @@ export function runOutcome(run: { status: number | null; error: string | null } 
 export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`
 }
+
+/** `HH:MM` for a minute of the day. */
+export function clock(minute: number): string {
+  const m = ((minute % 1440) + 1440) % 1440
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+}
+
+/**
+ * Quiet hours are stored as minutes of the UTC day; the screens show them in the browser's zone.
+ * `offset` is `Date#getTimezoneOffset()`: minutes to add to local time to get UTC.
+ */
+export function utcToLocal(minute: number, offset = new Date().getTimezoneOffset()): string {
+  return clock(minute - offset)
+}
+
+/** A local `HH:MM` as the UTC `HH:MM` the rules route stores. */
+export function localToUtc(value: string, offset = new Date().getTimezoneOffset()): string {
+  const [hour, minute] = value.split(':').map(Number)
+  return clock(hour * 60 + minute + offset)
+}
+
+/** The browser's time zone, for "quiet hours in Europe/Berlin". */
+export function zoneName(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'your time zone'
+  } catch {
+    return 'your time zone'
+  }
+}

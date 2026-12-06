@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { api, type Comparison, type Run, type Snapshot, type SnapshotList, type Watch } from '../api'
+import { api, type Comparison, type Run, type Snapshot, type SnapshotList, type Watch, type WatchPage } from '../api'
 import { ago, bytes, interval, runOutcome, stamp } from '../format'
 import { Counts, jsonLines, RunDiffLines } from '../ledger'
 import { Link, navigate, useNow, useQueryParam } from '../router'
-import { changesPath } from '../routes'
+import { appPath, changesPath } from '../routes'
+import { RuleBlock } from '../rules'
 import { ScreenHead } from '../shell'
 import { ConfirmButton, Empty, Notice, Region, Tabs, useAction, useResource } from '../ui'
 import { whenLabel } from './Overview'
@@ -54,7 +55,7 @@ export function WatchDetail({ id }: { id: string }) {
         }
         actions={
           canResume ? (
-            <button type="button" className="btn btn-ink" aria-busy={resume.busy} disabled={resume.busy} onClick={() => resume.run(async () => setWatch(await api.resumeWatch(id)))}>
+            <button type="button" className="btn btn-ink" aria-busy={resume.busy} disabled={resume.busy} onClick={() => resume.run(async () => setWatch({ ...data, ...(await api.resumeWatch(id)) }))}>
               Resume
             </button>
           ) : undefined
@@ -62,6 +63,7 @@ export function WatchDetail({ id }: { id: string }) {
       />
       {resume.error ? <Notice tone="error">{resume.error}</Notice> : null}
       <Facts watch={data} now={now} />
+      <WatchApp watch={data} onChange={setWatch} />
       {data.paused ? (
         <div className="notice notice-bad" role="status">
           <p>{data.pauseDetail ?? 'This watch is paused.'}</p>
@@ -86,7 +88,73 @@ export function WatchDetail({ id }: { id: string }) {
           <RequestTab watch={data} />
         )}
       </div>
+      <WatchAlerts id={id} name={data.name} />
     </>
+  )
+}
+
+/** The app this watch belongs to, or the one it looks like it belongs to: one click links it, never on its own (KWIK-1292). */
+function WatchApp({ watch, onChange }: { watch: WatchPage; onChange: (next: WatchPage) => void }) {
+  const link = useAction()
+  const set = (appId: string | null) => link.run(async () => onChange(await api.setWatchApp(watch.id, appId)))
+  if (watch.app) {
+    return (
+      <div className="status-line">
+        <span>
+          Part of <Link to={appPath(watch.app.id)}>{watch.app.packageName}</Link>: its changes sit on the app's timeline, marked with the release they came after.
+        </span>
+        <button type="button" className="btn btn-quiet" aria-busy={link.busy} disabled={link.busy} onClick={() => set(null)}>
+          Unlink
+        </button>
+        {link.error ? <span className="err">{link.error}</span> : null}
+      </div>
+    )
+  }
+  if (!watch.suggestedApps.length) return null
+  return (
+    <div className="status-line">
+      {watch.suggestedApps.map((app) => (
+        <span key={app.id} className="row">
+          <span>
+            Looks like it belongs to <Link to={appPath(app.id)}>{app.packageName}</Link>.
+          </span>
+          <button type="button" className="btn btn-card" aria-busy={link.busy} disabled={link.busy} onClick={() => set(app.id)}>
+            Link it
+          </button>
+        </span>
+      ))}
+      {link.error ? <span className="err">{link.error}</span> : null}
+    </div>
+  )
+}
+
+/** The same rule editor as the Alerts screen, for this watch only. */
+function WatchAlerts({ id, name }: { id: string; name: string }) {
+  const [view, reload, setView] = useResource(api.alerts, [])
+  const [notice, setNotice] = useState('')
+  const refresh = async (message: string) => {
+    setView(await api.alerts())
+    setNotice(message)
+  }
+  return (
+    <section className="section" aria-labelledby="watch-alerts">
+      <h2 id="watch-alerts">Alerts for this watch</h2>
+      {notice ? <Notice onClose={() => setNotice('')}>{notice}</Notice> : null}
+      <Region resource={view} retry={reload} what="the alert rule for this watch" rows={1} columns={['Rule', '']}>
+        {(data) => {
+          const rule = data.rules.find((item) => item.subject === 'watch' && item.subjectId === id) ?? null
+          const seed = data.rules.find((item) => item.subject === 'watch' && item.subjectId === '*') ?? null
+          return (
+            <div className="rules">
+              <RuleBlock title={name} subject="watch" subjectId={id} rule={rule} seed={seed} view={data} removable onChange={refresh} />
+              <p className="sub">
+                Channels and the default for every watch are on <Link to="/dashboard/alerts">Alerts</Link>.
+              </p>
+            </div>
+          )
+        }}
+      </Region>
+    </section>
   )
 }
 

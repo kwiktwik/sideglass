@@ -1,7 +1,9 @@
 import { useState, type FormEvent } from 'react'
-import { api, type AlertsView, type ChannelView } from '../api'
-import { ago, stamp } from '../format'
-import { useNow, useQueryParam } from '../router'
+import { api, type AlertAbout, type AlertsView, type ChannelView } from '../api'
+import { ago, stamp, zoneName } from '../format'
+import { Link, useNow, useQueryParam } from '../router'
+import { changesPath } from '../routes'
+import { RuleBlock } from '../rules'
 import { ScreenHead } from '../shell'
 import { ConfirmButton, Empty, Notice, Region, useAction, useResource } from '../ui'
 
@@ -25,7 +27,7 @@ export function Alerts() {
 
   return (
     <>
-      <ScreenHead title="Alerts" lede="Where we tell you when a watch finds a change. Changes always show in the dashboard too." />
+      <ScreenHead title="Alerts" lede="Where we tell you when a watch or a tracked app changes, and which changes are worth a message. Changes always show in the dashboard too." />
       {flash ? (
         <Notice
           onClose={() => {
@@ -59,8 +61,15 @@ export function Alerts() {
           )}
         </Region>
       </section>
+      <section className="section" aria-labelledby="rules">
+        <h2 id="rules">Rules</h2>
+        <p className="sub">Which changes send an alert, how important they must be, and where they go. A rule for one watch or app replaces the default for it. Quiet hours are shown in {zoneName()}.</p>
+        <Region resource={view} retry={reload} what="your alert rules" rows={2} columns={['Rule', '']}>
+          {(data) => <Rules data={data} refresh={refresh} />}
+        </Region>
+      </section>
       <section className="section" aria-labelledby="sent">
-        <h2 id="sent">Sent this week</h2>
+        <h2 id="sent">Recent alerts</h2>
         <Region resource={view} retry={reload} what="the alerts sent" rows={3} columns={['When', 'Alert', 'To']}>
           {(data) => <Sends data={data} now={now} />}
         </Region>
@@ -171,24 +180,101 @@ function AddChannel({ onAdded }: { onAdded: () => void }) {
   )
 }
 
+function Rules({ data, refresh }: { data: AlertsView; refresh: (message: string) => Promise<void> }) {
+  const [adding, setAdding] = useState('')
+  const defaults = { watch: data.rules.find((rule) => rule.subject === 'watch' && rule.subjectId === '*') ?? null, app: data.rules.find((rule) => rule.subject === 'app' && rule.subjectId === '*') ?? null }
+  const names = new Map<string, string>([...data.watches.map((watch) => [`watch:${watch.id}`, watch.name] as const), ...data.apps.map((app) => [`app:${app.id}`, app.packageName] as const)])
+  const overrides = data.rules.filter((rule) => rule.subjectId !== '*')
+  const taken = new Set(overrides.map((rule) => `${rule.subject}:${rule.subjectId}`))
+  const choices = [...data.watches.map((watch) => ({ key: `watch:${watch.id}`, label: `Watch: ${watch.name}` })), ...data.apps.map((app) => ({ key: `app:${app.id}`, label: `App: ${app.packageName}` }))].filter((choice) => !taken.has(choice.key))
+  const [addSubject, addId] = adding.split(':') as ['watch' | 'app', string]
+  const done = async (message: string) => {
+    setAdding('')
+    await refresh(message)
+  }
+  return (
+    <div className="rules">
+      <RuleBlock title="Every watch" subject="watch" subjectId="*" rule={defaults.watch} view={data} onChange={done} />
+      <RuleBlock title="Every tracked app" subject="app" subjectId="*" rule={defaults.app} view={data} onChange={done} />
+      {overrides.map((rule) => (
+        <RuleBlock key={rule.id} title={names.get(`${rule.subject}:${rule.subjectId}`) ?? `A removed ${rule.subject}`} subject={rule.subject} subjectId={rule.subjectId} rule={rule} view={data} removable onChange={done} />
+      ))}
+      {adding ? (
+        <RuleBlock key={adding} title={names.get(adding) ?? adding} subject={addSubject} subjectId={addId} rule={null} seed={defaults[addSubject]} view={data} onChange={done} />
+      ) : null}
+      {choices.length ? (
+        <label className="field">
+          Add a rule for one watch or app
+          <select className="select" value={adding} onChange={(event) => setAdding(event.target.value)}>
+            <option value="">Choose…</option>
+            {choices.map((choice) => (
+              <option key={choice.key} value={choice.key}>
+                {choice.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+    </div>
+  )
+}
+
+function AboutLink({ text, change }: { text: string; change: AlertAbout | null }) {
+  const line = text.split('\n')[0]
+  if (!change) return <>{line}</>
+  return (
+    <>
+      <Link to={changesPath(change.subject, change.subjectId, change.id)}>{line.replace(/ \((high|normal|low)\)$/, '')}</Link> <span className={`sev sev-${change.severity}`}>{change.severity}</span>
+    </>
+  )
+}
+
 function Sends({ data, now }: { data: AlertsView; now: number }) {
-  if (!data.sends.length) return <p className="sub">Nothing sent in the last 7 days.</p>
   const label = new Map(data.channels.map((channel) => [channel.id, `${KIND_LABEL[channel.kind]} ${channel.target}`]))
   return (
-    <table className="tbl tbl--ruled tbl--stack">
-      <tbody>
-        {data.sends.map((send) => (
-          <tr key={send.id}>
-            <td className="when col-ago">
-              <time title={stamp(send.at)}>{ago(send.at, now)}</time>
-            </td>
-            <td className="wide">{send.test ? 'Test' : send.text.split('\n')[0]}</td>
-            <td data-label="To">
-              <span className="target">{label.get(send.channelId) ?? 'A removed channel'}</span>
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <>
+      {data.held.length ? (
+        <>
+          <h3>Held for quiet hours</h3>
+          <table className="tbl tbl--ruled tbl--stack">
+            <tbody>
+              {data.held.map((alert) => (
+                <tr key={alert.id}>
+                  <td className="when col-ago">
+                    <time title={stamp(alert.notBefore)}>Goes out {ago(alert.notBefore, now)}</time>
+                  </td>
+                  <td className="wide">
+                    <AboutLink text={alert.text} change={alert.change} />
+                  </td>
+                  <td data-label="To">
+                    <span className="target">{label.get(alert.channelId) ?? 'A removed channel'}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <h3>Sent this week</h3>
+        </>
+      ) : null}
+      {data.sends.length ? (
+        <table className="tbl tbl--ruled tbl--stack">
+          <tbody>
+            {data.sends.map((send) => (
+              <tr key={send.id}>
+                <td className="when col-ago">
+                  <time title={stamp(send.at)}>{ago(send.at, now)}</time>
+                </td>
+                <td className="wide">{send.test ? 'Test' : <AboutLink text={send.text} change={send.change} />}</td>
+                <td data-label="To">
+                  <span className="target">{label.get(send.channelId) ?? 'A removed channel'}</span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="sub">Nothing sent in the last 7 days.</p>
+      )}
+    </>
   )
 }

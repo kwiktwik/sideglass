@@ -3,7 +3,7 @@ import { api, type FeedChange, type WatchSummary } from '../api'
 import { ago, dayHeading, stamp } from '../format'
 import { ChangeDiff } from '../ledger'
 import { Link, useNow } from '../router'
-import { changesPath, watchPath } from '../routes'
+import { appPath, changesPath, watchPath } from '../routes'
 import { ScreenHead } from '../shell'
 import { Empty, Figure, Region, Status, useResource } from '../ui'
 import { attentionOf } from './Watches'
@@ -101,7 +101,7 @@ export function whenLabel(at: number, now: number): string {
   return heading === 'Today' ? new Date(at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : heading
 }
 
-const target = (change: FeedChange) => (change.subject === 'watch' ? watchPath(change.subjectId) : changesPath('app', change.subjectId))
+const target = (change: FeedChange) => (change.subject === 'watch' ? watchPath(change.subjectId) : appPath(change.subjectId))
 
 function RecentTable({ changes, now }: { changes: FeedChange[]; now: number }) {
   return (

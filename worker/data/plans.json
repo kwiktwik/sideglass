@@ -11,6 +11,7 @@
     "alertsPerHour": 5,
     "phones": 0,
     "phoneMinutes": 0,
+    "uiSnapshots": 2,
     "shareLinks": false
   },
   {
@@ -25,6 +26,7 @@
     "alertsPerHour": 30,
     "phones": 1,
     "phoneMinutes": 300,
+    "uiSnapshots": 20,
     "shareLinks": true
   },
   {
@@ -39,6 +41,7 @@
     "alertsPerHour": 120,
     "phones": 5,
     "phoneMinutes": 1500,
+    "uiSnapshots": 100,
     "shareLinks": true
   }
 ]
