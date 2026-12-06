@@ -5,7 +5,7 @@ import { decryptText, encryptText, newWrappedKey, randomId, randomToken, safeEqu
 import { diffBody, diffExact, diffListing, diffObfuscated, diffPaths, maskSecret } from './diff'
 import { CloudError } from './errors'
 import { maskBody, maskChange, maskText, snapshotKey } from './snapshots'
-import { buildAlert, emailMessage, routeChannels, slackMessage, testAlert, type AlertEvent } from './alert'
+import { buildAlert, emailMessage, newSigningSecret, publicChannel, routeChannels, signatureHeaders, slackMessage, testAlert, type AlertEvent, type PublicChannel } from './alert'
 import { APP_TYPES, appSeverity, atLeast, isSeverity, SEVERITIES, WATCH_TYPES, watchSeverity, type Severity } from './severity'
 import { EXIT_IP_HEADER, type GeoExits } from './exits'
 import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from '../../src/shared-geo'
@@ -1715,7 +1715,8 @@ export class CloudService {
 
   // --- alerts ---
 
-  async addChannel(principal: Principal, input: { kind?: unknown; target?: unknown }): Promise<AlertChannel> {
+  /** Adds a channel. A webhook gets a signing secret, returned here once and never again. */
+  async addChannel(principal: Principal, input: { kind?: unknown; target?: unknown }): Promise<PublicChannel & { secret?: string }> {
     this.assertOwner(principal)
     const kind = input.kind === 'email' || input.kind === 'slack' || input.kind === 'webhook' ? input.kind : null
     const target = typeof input.target === 'string' ? input.target.trim() : ''
@@ -1732,14 +1733,29 @@ export class CloudService {
       if (url.protocol !== 'https:') throw new CloudError(400, 'channel', 'The webhook must be an https URL.')
       await assertPublicHost(url.hostname.toLowerCase(), this.resolve)
     }
-    const channel: AlertChannel = { id: randomId('ch'), workspaceId: principal.workspace.id, kind, target, createdAt: this.now() }
+    const secret = kind === 'webhook' ? newSigningSecret() : null
+    const channel: AlertChannel = { id: randomId('ch'), workspaceId: principal.workspace.id, kind, target, createdAt: this.now(), secretCipher: secret ? await encryptText(this.masterKey, principal.workspace.wrappedKey, secret) : null }
     await this.store.channels.put(channel)
-    return channel
+    return secret ? { ...publicChannel(channel), secret } : publicChannel(channel)
   }
 
-  async listChannels(principal: Principal): Promise<AlertChannel[]> {
+  async listChannels(principal: Principal): Promise<PublicChannel[]> {
     this.assertOwner(principal)
-    return this.store.channels.list(principal.workspace.id)
+    return (await this.store.channels.list(principal.workspace.id)).map(publicChannel)
+  }
+
+  /**
+   * A new signing secret for a webhook, returned once. The old one stops working at once: the next
+   * send is signed with the new one. A webhook added before signing gets its first secret this way.
+   */
+  async rotateChannelSecret(principal: Principal, channelId: string): Promise<{ id: string; secret: string }> {
+    const channel = await this.store.channels.get(principal.workspace.id, channelId)
+    if (!channel) throw new CloudError(404, 'channel', 'No such alert channel.')
+    this.assertOwner(principal)
+    if (channel.kind !== 'webhook') throw new CloudError(400, 'channel', 'Only a webhook is signed. Slack and email do not check a signature.')
+    const secret = newSigningSecret()
+    await this.store.channels.setSecret(principal.workspace.id, channel.id, await encryptText(this.masterKey, principal.workspace.wrappedKey, secret))
+    return { id: channel.id, secret }
   }
 
   async removeChannel(principal: Principal, channelId: string): Promise<{ removed: true }> {
@@ -1890,6 +1906,7 @@ export class CloudService {
           id: channel.id,
           kind: channel.kind,
           target: maskedTarget(channel),
+          signed: !!channel.secretCipher,
           createdAt: channel.createdAt,
           lastError: channel.lastError ?? null,
           lastErrorAt: channel.lastErrorAt ?? null,
@@ -1921,9 +1938,7 @@ export class CloudService {
       await this.sendChannel(channel, alert)
     } catch (error) {
       // A failed test shows on the alerts screen like any failed send.
-      channel.lastError = (error as Error).message
-      channel.lastErrorAt = this.now()
-      await this.store.channels.put(channel)
+      await this.store.channels.setError(channel.workspaceId, channel.id, (error as Error).message, this.now())
       throw error
     }
     await this.store.alertSends.add({ id: randomId('al'), workspaceId: principal.workspace.id, channelId: channel.id, watchId: null, subjectId: `test:${channel.id}`, at: this.now(), text })
@@ -2702,14 +2717,22 @@ export class CloudService {
       await this.mailer.send({ to: channel.target, ...mail })
     } else {
       const payload = !alert ? { text: message.text } : channel.kind === 'slack' ? slackMessage(alert) : alert
+      const body = JSON.stringify(payload)
+      const headers: Record<string, string> = { 'content-type': 'application/json' }
+      if (channel.kind === 'webhook' && channel.secretCipher) {
+        const workspace = await this.store.workspaces.byId(channel.workspaceId)
+        if (!workspace) throw new CloudError(404, 'channel', 'No such alert channel.')
+        // Signed over the exact bytes sent, with the time, so the receiver can refuse a forged or replayed post.
+        Object.assign(headers, await signatureHeaders(await decryptText(this.masterKey, workspace.wrappedKey, channel.secretCipher), body, this.now()))
+      }
       // Never follow a redirect: a public webhook must not bounce the post to an internal address.
-      const response = await this.outboundFetch(channel.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), redirect: 'manual' })
+      const response = await this.outboundFetch(channel.target, { method: 'POST', headers, body, redirect: 'manual' })
       if (!response.ok) throw new CloudError(502, 'channel', `The channel answered ${response.status}.`)
     }
     if (channel.lastError || channel.lastErrorAt) {
       channel.lastError = null
       channel.lastErrorAt = null
-      await this.store.channels.put(channel)
+      await this.store.channels.setError(channel.workspaceId, channel.id, null, null)
     }
   }
 
@@ -2721,7 +2744,7 @@ export class CloudService {
     } catch (error) {
       channel.lastError = (error as Error).message
       channel.lastErrorAt = this.now()
-      await this.store.channels.put(channel)
+      await this.store.channels.setError(channel.workspaceId, channel.id, channel.lastError, channel.lastErrorAt)
       return false
     }
   }

@@ -1,0 +1,1 @@
+ALTER TABLE `alert_channels` ADD `secret_cipher` text;

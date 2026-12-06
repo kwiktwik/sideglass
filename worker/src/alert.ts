@@ -1,3 +1,5 @@
+import { hmacHex } from './billing'
+import { randomToken, safeEqual } from './crypto'
 import type { AlertChannel, AlertRule, ChangeEvent, JsonChange } from './model'
 import { releaseNote, type ReleaseRef } from './releases'
 import type { Severity } from './severity'
@@ -167,4 +169,37 @@ export function routeChannels(channels: AlertChannel[], rule: Pick<AlertRule, 'c
   }
   const chosen = rule ? named(rule.channelIds) : []
   return chosen.length ? chosen : channels
+}
+
+/** A channel as a client may see it: everything but the signing secret, and whether it has one. */
+export type PublicChannel = Omit<AlertChannel, 'secretCipher'> & { signed: boolean }
+
+export function publicChannel(channel: AlertChannel): PublicChannel {
+  const { secretCipher, ...rest } = channel
+  return { ...rest, signed: !!secretCipher }
+}
+
+/** How far a receiver should let the timestamp be from its own clock before refusing the post. */
+export const SIGNATURE_TOLERANCE_S = 300
+
+export function newSigningSecret(): string {
+  return `whsec_${randomToken(32)}`
+}
+
+/**
+ * The headers a signed webhook post carries. The signature is HMAC-SHA256 of `<timestamp>.<body>`
+ * with the channel's secret, hex, behind a `v1=` version tag. The timestamp is Unix seconds and is
+ * part of what is signed, so an old post cannot be sent again with a new time.
+ */
+export async function signatureHeaders(secret: string, body: string, now: number): Promise<Record<string, string>> {
+  const timestamp = String(Math.floor(now / 1000))
+  return { 'x-sideglass-timestamp': timestamp, 'x-sideglass-signature': `v1=${await hmacHex(secret, `${timestamp}.${body}`)}` }
+}
+
+/** What a receiver does: the same HMAC over the raw body, compared in constant time, and a timestamp close to now. */
+export async function verifySignature(secret: string, body: string, headers: { timestamp: string | null; signature: string | null }, now: number): Promise<boolean> {
+  const seconds = Number(headers.timestamp)
+  if (!headers.timestamp || !headers.signature || !Number.isFinite(seconds)) return false
+  if (Math.abs(now / 1000 - seconds) > SIGNATURE_TOLERANCE_S) return false
+  return safeEqual(headers.signature, `v1=${await hmacHex(secret, `${headers.timestamp}.${body}`)}`)
 }

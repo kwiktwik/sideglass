@@ -17,6 +17,7 @@ export function Alerts() {
   const [view, reload, setView] = useResource(api.alerts, [])
   const [done, setDone] = useQueryParam('done')
   const [notice, setNotice] = useState('')
+  const [secret, setSecret] = useState<{ secret: string; rotated: boolean } | null>(null)
   const now = useNow()
   const flash = DONE[done] ?? notice
   const refresh = async (message: string) => {
@@ -40,6 +41,25 @@ export function Alerts() {
       ) : null}
       <section className="section" aria-labelledby="where">
         <h2 id="where">Where alerts go</h2>
+        {secret ? (
+          <div className="token-once" role="status">
+            <p>
+              Copy the signing secret for your webhook now. It is shown once.{secret.rotated ? ' The old secret no longer works.' : ''}
+            </p>
+            <code>{secret.secret}</code>
+            <p className="sub">
+              Every post carries the headers x-sideglass-timestamp and x-sideglass-signature. The signature is v1= followed by the HMAC-SHA256, in hex, of the timestamp, a dot and the raw body, keyed with this secret. Check it, and refuse a timestamp more than five minutes old.
+            </p>
+            <div className="actions">
+              <button type="button" className="btn btn-card" onClick={() => navigator.clipboard?.writeText(secret.secret)}>
+                Copy
+              </button>
+              <button type="button" className="btn btn-quiet" onClick={() => setSecret(null)}>
+                Done
+              </button>
+            </div>
+          </div>
+        ) : null}
         <Region resource={view} retry={reload} what="your alert channels" rows={2} columns={['Channel', 'Where', 'Last sent', '']}>
           {(data) => (
             <>
@@ -47,7 +67,7 @@ export function Alerts() {
                 <table className="tbl tbl--ruled tbl--middle tbl--stack">
                   <tbody>
                     {data.channels.map((channel) => (
-                      <ChannelRow key={channel.id} channel={channel} now={now} refresh={refresh} />
+                      <ChannelRow key={channel.id} channel={channel} now={now} refresh={refresh} onSecret={(value) => setSecret({ secret: value, rotated: channel.signed })} />
                     ))}
                   </tbody>
                 </table>
@@ -56,7 +76,12 @@ export function Alerts() {
                   Add an email address, a Slack incoming webhook or your own webhook below. Until then, changes only show in the dashboard.
                 </Empty>
               )}
-              <AddChannel onAdded={() => refresh('Channel added. Send a test to check it.')} />
+              <AddChannel
+                onAdded={(created) => {
+                  setSecret(created ? { secret: created, rotated: false } : null)
+                  return refresh('Channel added. Send a test to check it.')
+                }}
+              />
             </>
           )}
         </Region>
@@ -82,9 +107,10 @@ export function Alerts() {
   )
 }
 
-function ChannelRow({ channel, now, refresh }: { channel: ChannelView; now: number; refresh: (message: string) => Promise<void> }) {
+function ChannelRow({ channel, now, refresh, onSecret }: { channel: ChannelView; now: number; refresh: (message: string) => Promise<void>; onSecret: (secret: string) => void }) {
   const test = useAction()
   const remove = useAction()
+  const sign = useAction()
   const last = channel.lastSentAt ?? channel.lastTestAt
   return (
     <tr>
@@ -93,6 +119,7 @@ function ChannelRow({ channel, now, refresh }: { channel: ChannelView; now: numb
       </td>
       <td data-label="Where">
         <span className="target">{channel.target}</span>
+        {channel.kind === 'webhook' ? <div className="sub">{channel.signed ? 'Signed' : 'Not signed: anyone who knows the URL can post to it'}</div> : null}
       </td>
       <td data-label="Last sent" className={channel.lastError ? 'err' : 'sub'}>
         {channel.lastError ? (
@@ -106,6 +133,7 @@ function ChannelRow({ channel, now, refresh }: { channel: ChannelView; now: numb
         )}
         {test.error ? <div className="err">{test.error}</div> : null}
         {remove.error ? <div className="err">{remove.error}</div> : null}
+        {sign.error ? <div className="err">{sign.error}</div> : null}
       </td>
       <td className="end">
         <button
@@ -126,6 +154,21 @@ function ChannelRow({ channel, now, refresh }: { channel: ChannelView; now: numb
         >
           Send a test
         </button>
+        {channel.kind === 'webhook' ? (
+          <ConfirmButton
+            label={channel.signed ? 'New secret' : 'Sign posts'}
+            question={channel.signed ? `Make a new signing secret for ${channel.target}? The current one stops working at once.` : `Start signing posts to ${channel.target}? You get a secret to check them with.`}
+            confirmLabel={channel.signed ? 'Make a new secret' : 'Sign posts'}
+            busy={sign.busy}
+            onConfirm={() =>
+              sign.run(async () => {
+                const made = await api.rotateChannelSecret(channel.id)
+                onSecret(made.secret)
+                await refresh('')
+              })
+            }
+          />
+        ) : null}
         <ConfirmButton
           label="Remove"
           question={`Stop sending alerts to ${channel.target}?`}
@@ -143,15 +186,16 @@ function ChannelRow({ channel, now, refresh }: { channel: ChannelView; now: numb
   )
 }
 
-function AddChannel({ onAdded }: { onAdded: () => void }) {
+function AddChannel({ onAdded }: { onAdded: (secret?: string) => void }) {
   const [kind, setKind] = useState<ChannelView['kind']>('slack')
   const [target, setTarget] = useState('')
   const add = useAction()
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (await add.run(() => api.addChannel(kind, target.trim()))) {
+    let secret: string | undefined
+    if (await add.run(async () => void (secret = (await api.addChannel(kind, target.trim())).secret))) {
       setTarget('')
-      onAdded()
+      onAdded(secret)
     }
   }
   return (

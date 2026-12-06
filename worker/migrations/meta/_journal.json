@@ -78,6 +78,13 @@
       "when": 1796535128026,
       "tag": "0010_ui_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796546361584,
+      "tag": "0011_webhook_secret",
+      "breakpoints": true
     }
   ]
 }
