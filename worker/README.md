@@ -139,11 +139,12 @@ Pushes to `main` deploy through Cloudflare Workers Builds (`sideglass-worker` â†
 
 | Setting | Value |
 |---|---|
-| Build command | `pnpm install --frozen-lockfile --filter sideglass-worker --filter sideglass-dashboard` |
-| Deploy command | `pnpm --dir worker deploy:prod` (dashboard build, remote D1 migrations, `wrangler deploy`) |
+| Build command | `pnpm install --frozen-lockfile --filter sideglass-worker --filter sideglass-dashboard && pnpm --dir worker build:dashboard` |
+| Deploy command | `cd worker && npx wrangler d1 migrations apply sideglass-worker-db --remote && npx wrangler deploy` (the same steps as `pnpm --dir worker deploy:prod`) |
+| Preview builds | Off |
 | Watch paths | `worker/*`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` |
 
-The build's API token needs D1 edit as well as Workers edit, for the migrations.
+The build's API token (`Workers Builds â€“ 2026-11-14`, shared with `thecurio-auth`) needs D1 edit as well as Workers edit, for the migrations.
 
 It is served at https://sideglass.kwiktwik.com (a Cloudflare custom domain on the worker). The workers.dev address still answers, and the auth worker allows both origins. The desktop app moves an account saved on the workers.dev address to the custom domain when it loads it.
 
