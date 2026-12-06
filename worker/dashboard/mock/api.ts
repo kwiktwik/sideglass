@@ -73,8 +73,10 @@ const comparison = {
 }
 
 const channels = [
-  { id: 'ch_mail', kind: 'email', target: 'alerts@example.com', createdAt: NOW - 10 * DAY, lastError: null, lastErrorAt: null, lastSentAt: NOW - 38 * MIN, lastTestAt: NOW - 10 * DAY, sentLastHour: 1 },
-  { id: 'ch_slack', kind: 'slack', target: 'hooks.slack.com/services/…', createdAt: NOW - 4 * DAY, lastError: 'The channel answered 404.', lastErrorAt: NOW - 38 * MIN, lastSentAt: NOW - 26 * HOUR, lastTestAt: null, sentLastHour: 0 },
+  { id: 'ch_mail', kind: 'email', target: 'alerts@example.com', signed: false, createdAt: NOW - 10 * DAY, lastError: null, lastErrorAt: null, lastSentAt: NOW - 38 * MIN, lastTestAt: NOW - 10 * DAY, sentLastHour: 1 },
+  { id: 'ch_slack', kind: 'slack', target: 'hooks.slack.com/services/…', signed: false, createdAt: NOW - 4 * DAY, lastError: 'The channel answered 404.', lastErrorAt: NOW - 38 * MIN, lastSentAt: NOW - 26 * HOUR, lastTestAt: null, sentLastHour: 0 },
+  { id: 'ch_hook', kind: 'webhook', target: 'hooks.example.com/…', signed: true, createdAt: NOW - 2 * DAY, lastError: null, lastErrorAt: null, lastSentAt: null, lastTestAt: NOW - 2 * DAY, sentLastHour: 0 },
+  { id: 'ch_old', kind: 'webhook', target: 'old.example.com/…', signed: false, createdAt: NOW - 40 * DAY, lastError: null, lastErrorAt: null, lastSentAt: NOW - 5 * DAY, lastTestAt: null, sentLastHour: 0 },
 ]
 
 const sends = [
@@ -270,7 +272,7 @@ export function mockApi(): Plugin {
       return
     }
     const state = stateOf(request)
-    if (request.method !== 'GET') return send(response, 200, { ok: true, sent: true, removed: true, token: 'sg_live_mock_token_shown_once', id: 'mock', legalOutdated: [] })
+    if (request.method !== 'GET') return send(response, 200, { ok: true, sent: true, removed: true, token: 'sg_live_mock_token_shown_once', secret: 'whsec_mock_secret_shown_once', id: 'mock', legalOutdated: [] })
     // The shell's own account read stays full, so each state shows the screens' regions, not a broken shell.
     if (url === '/v1/me') return send(response, 200, me)
     if (state === 'loading') return setTimeout(() => send(response, 200, full(url)), 120_000)

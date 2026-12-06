@@ -258,6 +258,30 @@ value cut to 200 characters and masked as the dashboard compare masks bodies (`m
 change on `/dashboard/changes` under `SIDEGLASS_CLOUD_ORIGIN`. An alert with a raw secret anywhere in it is not sent.
 The Test button sends the same shape with `type: "test"`.
 
+## Signed webhooks
+
+A webhook channel has a signing secret (`whsec_…`), made when the channel is added and shown once: in the `secret` field of `POST /v1/workspaces/current/channels`, and on the Alerts screen. It is kept encrypted with the workspace key (`alert_channels.secret_cipher`) and no route returns it again. `POST /v1/workspaces/current/channels/:id/secret` (New secret on the Alerts screen) makes a new one and returns it once; the old one stops working with the next send. A webhook added before signing has no secret and goes out unsigned until its owner makes one this way (Sign posts). Slack and email are not signed.
+
+Every post to a signed webhook carries:
+
+| Header | Value |
+|---|---|
+| `x-sideglass-timestamp` | Unix seconds when it was sent |
+| `x-sideglass-signature` | `v1=` and the hex HMAC-SHA256 of `<timestamp>.<raw body>`, keyed with the secret |
+
+The receiver computes the same HMAC over the bytes it received (before parsing the JSON), compares in constant time, and refuses a timestamp more than five minutes from its own clock, so a captured post cannot be sent again later. `verifySignature` in `src/alert.ts` is that check. In Node:
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
+function fromSideglass(secret, rawBody, headers) {
+  const timestamp = headers['x-sideglass-timestamp']
+  const given = Buffer.from(headers['x-sideglass-signature'] ?? '')
+  const expected = Buffer.from('v1=' + createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex'))
+  return Math.abs(Date.now() / 1000 - Number(timestamp)) <= 300 && given.length === expected.length && timingSafeEqual(given, expected)
+}
+```
+
 Watches and alert webhooks only call public addresses. A Worker cannot see the address its socket connects to, so the host is resolved over DNS-over-HTTPS (`cloudflare-dns.com`, A and AAAA) when the watch or webhook is saved and again right before every call, and refused when any answer is loopback, private, link-local, CGNAT, unique-local, multicast, documentation or the metadata address (IPv4 inside IPv6 included). Every request goes out with `redirect: 'manual'`. A watch follows up to five redirects, and each hop gets the same rules as the saved host before it is sent: the address check, the block list, that host's backoff and its per-minute cap. A hop to another origin, or from https to http, goes without the body and without credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, `X-Api-Key`, `X-Auth-Token`, `Api-Key`). An alert webhook never follows a redirect.
 
 Sign-up stores the accepted terms, privacy policy, and acceptable-use version (`/legal/terms`, `/legal/privacy`, `/legal/acceptable-use`). Sign-up is refused without the current versions. When a version is bumped in `src/legal.ts`, existing accounts keep working; the dashboard (or `POST /v1/account/legal` from a browser session) records the new acceptance and keeps the earlier one in `legalHistory`, which the export includes. The texts are drafts until legal review (`LEGAL_REVIEWED`). A new account gets a personal workspace.

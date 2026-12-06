@@ -227,6 +227,8 @@ export interface AlertChannel {
   /** The last send that failed. Cleared by the next send that works. */
   lastError?: string | null
   lastErrorAt?: number | null
+  /** Webhooks only: the signing secret, encrypted with the workspace key. Null on a webhook added before signing; never sent to a client. */
+  secretCipher?: string | null
 }
 
 export interface AlertRule {

@@ -453,6 +453,7 @@ app.get(`${ws}/changes`, async (c) => json({ changes: await cloudOf(c).listChang
 app.get(`${ws}/channels`, async (c) => json({ channels: await cloudOf(c).listChannels(who(c)) }))
 app.delete(`${ws}/channels/:id`, async (c) => json(await cloudOf(c).removeChannel(who(c), c.req.param('id'))))
 app.post(`${ws}/channels`, async (c) => json(await cloudOf(c).addChannel(who(c), await body(c, bodies.channel)), 201))
+app.post(`${ws}/channels/:id/secret`, async (c) => json(await cloudOf(c).rotateChannelSecret(who(c), c.req.param('id'))))
 app.post(`${ws}/channels/:id/test`, async (c) => json(await cloudOf(c).testChannel(who(c), c.req.param('id'))))
 app.get(`${ws}/rules`, async (c) => json({ rules: await cloudOf(c).listRules(who(c)) }))
 app.put(`${ws}/rules`, async (c) => json(await cloudOf(c).putRule(who(c), await body(c, bodies.object))))

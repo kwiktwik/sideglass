@@ -15,6 +15,7 @@ import { deterministicDigest, groupDigest, CloudService, type CloudDeps, type Ma
 import type { BillingNotice, Watch } from './model'
 import { SqliteD1, testStore } from '../test/d1-sqlite'
 import { hmacHex } from './billing'
+import { SIGNATURE_TOLERANCE_S, verifySignature } from './alert'
 import { parseStripeWebhook, stripeCancelAtPeriodEnd, stripeCheckout, stripeConfirmCheckout, stripePortal, type StripeConfig } from './stripe'
 import { assertPublicHost, dohResolver, isPublicAddress, makePublicFetch, publicFetch, publicFetcher } from './net'
 import { FakeAuth } from '../test/fake-auth'
@@ -1110,6 +1111,73 @@ test('a webhook redirect is not followed, and the failure is recorded on the cha
   assert.ok((await watchRow(cloud, who.workspace.id, created.id)).nextRunAt > clock.t)
   assert.equal((await cloud.store.runs.list(who.workspace.id, { watchId: created.id })).length, 2)
   assert.match((await cloud.store.channels.get(who.workspace.id, channel.id))?.lastError ?? '', /302/)
+})
+
+test('a webhook is signed with a secret shown once; rotating replaces it; Slack and older webhooks go unsigned', async () => {
+  const posts: { url: string; body: string; headers: Record<string, string> }[] = []
+  const { cloud, mailer, clock } = setup(async (url, init) => {
+    if (init?.method === 'POST') posts.push({ url: String(url), body: String(init.body), headers: Object.fromEntries(new Headers(init.headers)) })
+    return new Response('{}')
+  })
+  const session = await signUp(cloud, mailer, 'signed@example.com')
+  const who = await cloud.principalFromToken(session.token)
+  const signedBy = (post: (typeof posts)[number], secret: string, now = clock.t) =>
+    verifySignature(secret, post.body, { timestamp: post.headers['x-sideglass-timestamp'] ?? null, signature: post.headers['x-sideglass-signature'] ?? null }, now)
+
+  // The secret comes back once, on creation. Nothing else a client can read carries it, sealed or not.
+  const hook = await cloud.addChannel(who, { kind: 'webhook', target: 'https://hooks.example.com/in' })
+  assert.match(hook.secret ?? '', /^whsec_[0-9a-f]{64}$/)
+  assert.equal(hook.signed, true)
+  assert.ok(!('secretCipher' in hook))
+  const stored = await cloud.store.channels.get(who.workspace.id, hook.id)
+  assert.ok(stored?.secretCipher && !stored.secretCipher.includes(hook.secret!))
+  for (const seen of [await cloud.listChannels(who), (await cloud.alertsView(who)).channels, await cloud.exportAccount(who)]) {
+    const text = JSON.stringify(seen)
+    assert.ok(!text.includes(hook.secret!) && !text.includes(stored.secretCipher) && !text.includes('secretCipher'))
+  }
+  assert.equal((await cloud.alertsView(who)).channels[0].signed, true)
+
+  // A send carries the time and an HMAC of "<time>.<body>". A changed body, another secret, or an old time fails.
+  await cloud.testChannel(who, hook.id)
+  const first = posts.at(-1)!
+  assert.equal(first.headers['x-sideglass-timestamp'], String(Math.floor(clock.t / 1000)))
+  assert.match(first.headers['x-sideglass-signature'], /^v1=[0-9a-f]{64}$/)
+  assert.equal(await signedBy(first, hook.secret!), true)
+  assert.equal(await signedBy({ ...first, body: first.body.replace('test', 'tesT') }, hook.secret!), false)
+  assert.equal(await signedBy(first, 'whsec_other'), false)
+  assert.equal(await signedBy(first, hook.secret!, clock.t + (SIGNATURE_TOLERANCE_S + 1) * 1000), false)
+
+  // Rotating: the new secret signs the next send and the old one no longer matches.
+  const rotated = await cloud.rotateChannelSecret(who, hook.id)
+  assert.notEqual(rotated.secret, hook.secret)
+  await cloud.testChannel(who, hook.id)
+  assert.equal(await signedBy(posts.at(-1)!, rotated.secret), true)
+  assert.equal(await signedBy(posts.at(-1)!, hook.secret!), false)
+
+  // A failed send records its error without touching the secret.
+  await cloud.store.channels.setError(who.workspace.id, hook.id, 'The channel answered 500.', clock.t)
+  await cloud.testChannel(who, hook.id)
+  assert.equal(await signedBy(posts.at(-1)!, rotated.secret), true)
+  assert.equal((await cloud.store.channels.get(who.workspace.id, hook.id))?.lastError ?? null, null)
+
+  // Slack takes no signature, and has no secret to rotate.
+  const slack = await cloud.addChannel(who, { kind: 'slack', target: 'https://hooks.slack.example.com/services/T/B/x' })
+  assert.equal(slack.secret, undefined)
+  assert.equal(slack.signed, false)
+  await cloud.testChannel(who, slack.id)
+  assert.equal(posts.at(-1)!.headers['x-sideglass-signature'], undefined)
+  await assert.rejects(() => cloud.rotateChannelSecret(who, slack.id), /Only a webhook is signed/)
+
+  // A webhook from before signing keeps sending unsigned until its owner makes a secret.
+  await cloud.store.channels.put({ id: 'ch_old', workspaceId: who.workspace.id, kind: 'webhook', target: 'https://hooks.example.com/old', createdAt: clock.t })
+  assert.equal((await cloud.listChannels(who)).find((channel) => channel.id === 'ch_old')?.signed, false)
+  await cloud.testChannel(who, 'ch_old')
+  assert.equal(posts.at(-1)!.headers['x-sideglass-signature'], undefined)
+  const viaHttp = await handle(new Request('https://cloud.test/v1/workspaces/current/channels/ch_old/secret', { method: 'POST', headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' }, body: '{}' }), cloud)
+  assert.equal(viaHttp.status, 200)
+  const made = (await viaHttp.json()) as { id: string; secret: string }
+  await cloud.testChannel(who, 'ch_old')
+  assert.equal(await signedBy(posts.at(-1)!, made.secret), true)
 })
 
 test('an API token cannot approve a device, and the pending session is stored sealed', async () => {
@@ -2852,6 +2920,7 @@ const ROUTES: Record<string, Isolation> = {
   'DELETE /v1/workspaces/current/channels/:id': { byId: 'channel' },
   'DELETE /v1/workspaces/current/rules/:id': { byId: 'rule' },
   'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
+  'POST /v1/workspaces/current/channels/:id/secret': { byId: 'channel' },
   // UI snapshots (KWIK-1295). The list filters inside the caller's workspace; compare looks both ids up there (B on A's ids below).
   'POST /v1/workspaces/current/ui-snapshots': 'signed-in',
   'GET /v1/workspaces/current/ui-snapshots': 'signed-in',

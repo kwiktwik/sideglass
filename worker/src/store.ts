@@ -205,6 +205,10 @@ export interface Store {
     list(workspaceId: string): Promise<AlertChannel[]>
     get(workspaceId: string, id: string): Promise<AlertChannel | null>
     put(channel: AlertChannel): Promise<void>
+    /** Records or clears the last failed send without rewriting the rest of the row, so a send that ends late cannot undo a new signing secret. */
+    setError(workspaceId: string, id: string, error: string | null, at: number | null): Promise<void>
+    /** Replaces the signing secret without rewriting the rest of the row. */
+    setSecret(workspaceId: string, id: string, secretCipher: string): Promise<void>
     remove(workspaceId: string, id: string): Promise<boolean>
   }
   rules: {
@@ -663,6 +667,12 @@ export function d1Store(binding: D1Database): Store {
       list: (workspaceId) => db.select().from(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)).orderBy(asc(sql`rowid`)),
       get: async (workspaceId, id) => first(await db.select().from(t.alertChannels).where(and(eq(t.alertChannels.workspaceId, workspaceId), eq(t.alertChannels.id, id)))),
       put: (channel) => upsert(t.alertChannels, channel, t.alertChannels.id, eq(t.alertChannels.workspaceId, channel.workspaceId)),
+      setError: async (workspaceId, id, error, at) => {
+        await db.update(t.alertChannels).set({ lastError: error, lastErrorAt: at }).where(and(eq(t.alertChannels.workspaceId, workspaceId), eq(t.alertChannels.id, id)))
+      },
+      setSecret: async (workspaceId, id, secretCipher) => {
+        await db.update(t.alertChannels).set({ secretCipher }).where(and(eq(t.alertChannels.workspaceId, workspaceId), eq(t.alertChannels.id, id)))
+      },
       remove: async (workspaceId, id) => {
         const gone = await db.delete(t.alertChannels).where(and(eq(t.alertChannels.workspaceId, workspaceId), eq(t.alertChannels.id, id))).returning({ id: t.alertChannels.id })
         return gone.length > 0

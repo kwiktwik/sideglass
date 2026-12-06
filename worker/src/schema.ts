@@ -238,6 +238,7 @@ export const alertChannels = sqliteTable('alert_channels', {
   createdAt: integer('created_at').notNull(),
   lastError: text('last_error'),
   lastErrorAt: integer('last_error_at'),
+  secretCipher: text('secret_cipher'),
 }, (t) => [index('alert_channels_workspace').on(t.workspaceId, t.createdAt)])
 
 export const alertRules = sqliteTable('alert_rules', {

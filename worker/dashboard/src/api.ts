@@ -179,6 +179,8 @@ export interface ChannelView {
   id: string
   kind: 'email' | 'slack' | 'webhook'
   target: string
+  /** A webhook with a signing secret: its posts carry `x-sideglass-signature`. */
+  signed: boolean
   createdAt: number
   lastError: string | null
   lastErrorAt: number | null
@@ -409,7 +411,10 @@ export const api = {
   uiSnapshots: (packageName: string) => request<{ snapshots: UiSnapshotRow[] }>(`${WS}/ui-snapshots?${new URLSearchParams({ package: packageName })}`),
   uiCompare: (from: string, to: string) => request<UiComparison>(`${WS}/ui-snapshots/compare?${new URLSearchParams({ from, to })}`),
   alerts: () => request<AlertsView>(`${WS}/alerts`),
-  addChannel: (kind: string, target: string) => request<{ id: string }>(`${WS}/channels`, { method: 'POST', body: { kind, target } }),
+  /** `secret` comes back for a webhook, this once. */
+  addChannel: (kind: string, target: string) => request<{ id: string; secret?: string }>(`${WS}/channels`, { method: 'POST', body: { kind, target } }),
+  /** A new signing secret for a webhook, shown once. The old one stops working. */
+  rotateChannelSecret: (id: string) => request<{ id: string; secret: string }>(`${WS}/channels/${encodeURIComponent(id)}/secret`, { method: 'POST', body: {} }),
   testChannel: (id: string) => request<{ sent: true }>(`${WS}/channels/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} }),
   putRule: (rule: RuleInput) => request<AlertRule>(`${WS}/rules`, { method: 'PUT', body: rule }),
   removeRule: (id: string) => request<{ removed: true }>(`${WS}/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
