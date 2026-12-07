@@ -24,7 +24,9 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, sideglass-lab]
+    # The lab runner (mumbai-lab) has the one label sideglass-lab and none of GitHub's default
+    # labels, so `self-hosted` here would match no runner and the job would stay queued.
+    runs-on: sideglass-lab
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
