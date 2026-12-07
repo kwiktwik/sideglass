@@ -111,8 +111,8 @@ app.get('/legal/terms', () => html(policyPage(policies()[0])))
 app.get('/legal/privacy', () => html(policyPage(policies()[1])))
 app.get('/legal/acceptable-use', () => html(policyPage(policies()[2])))
 
-app.get('/', (c) => html(signInPage('', c.req.query('next') ?? '', signInOptions(c))))
-app.get('/login', (c) => html(signInPage('', c.req.query('next') ?? '', signInOptions(c))))
+app.get('/', (c) => signInOrOnward(c))
+app.get('/login', (c) => signInOrOnward(c))
 app.post('/login', async (c) => {
   const form = await formOf(c.req.raw)
   const legal = acceptedIn(form)
@@ -482,6 +482,26 @@ async function signedInBrowser(c: C): Promise<{ principal: Principal; cookie: st
     if (isCloudError(error) && error.status === 401) return redirect(`/login?next=${encodeURIComponent(back)}`)
     throw error
   }
+}
+
+/**
+ * The sign-in page, or for a browser that is already signed in, the page it was going to. Without this a
+ * signed-in person who opens the site's address sees the sign-in form and takes it for a sign-out.
+ */
+async function signInOrOnward(c: C): Promise<Response> {
+  const next = c.req.query('next') ?? ''
+  const cookie = sessionOf(c)
+  if (cookie) {
+    try {
+      const session = await cloudOf(c).browserSession(cookie)
+      return redirect(safeNext(next), session.refreshed ? sessionCookie(session.refreshed.token, session.refreshed.expiresAt, isHttps(c)) : undefined)
+    } catch (error) {
+      if (isCloudError(error) && error.code === 'signup') return redirect(`/welcome?next=${encodeURIComponent(safeNext(next))}`)
+      // An ended session, or sign-in is down: the form, which says so itself when it is used.
+      if (!isCloudError(error)) throw error
+    }
+  }
+  return html(signInPage('', next, signInOptions(c)))
 }
 
 function wantsHtml(request: Request, url: URL): boolean {
