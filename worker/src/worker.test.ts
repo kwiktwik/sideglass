@@ -564,6 +564,10 @@ test('HTML sign-in lands on a dashboard that shows the email', async () => {
   assert.equal(early.status, 303)
   assert.equal(early.headers.get('location'), '/welcome?next=%2Fdashboard')
   assert.match(await (await call('/welcome?next=/dashboard')).text(), /Create account/)
+  // The sign-in page sends a session with no account yet to finish it, like /dashboard does.
+  const unfinished = await call('/login', { headers: { cookie } })
+  assert.equal(unfinished.status, 303)
+  assert.equal(unfinished.headers.get('location'), '/welcome?next=%2Fdashboard')
   const welcomed = await call('/welcome', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://cloud.test', cookie }, body: new URLSearchParams({ accept: 'yes', ...legal, next: '/dashboard' }).toString() })
   assert.equal(welcomed.status, 303)
   assert.equal(welcomed.headers.get('location'), '/dashboard')
@@ -572,6 +576,20 @@ test('HTML sign-in lands on a dashboard that shows the email', async () => {
   assert.equal(await dashboard.text(), SHELL)
   const me = (await (await call('/v1/me', { headers: { cookie } })).json()) as { email: string; entitlements: { plan: string } }
   assert.equal(me.email, 'page@example.com')
+  // Signed in already: the site's address and /login go on to the dashboard, or to `next`, not to the form.
+  for (const path of ['/', '/login']) {
+    const onward = await call(path, { headers: { cookie } })
+    assert.equal(onward.status, 303, path)
+    assert.equal(onward.headers.get('location'), '/dashboard', path)
+  }
+  assert.equal((await call('/login?next=/dashboard/watches', { headers: { cookie } })).headers.get('location'), '/dashboard/watches')
+  assert.equal((await call('/login?next=https://evil.example/', { headers: { cookie } })).headers.get('location'), '/dashboard')
+  // No session, or one that auth does not know: the form.
+  for (const headers of [{}, { cookie: '__Host-sg_session=not-a-session' }] as Record<string, string>[]) {
+    const form = await call('/login', { headers })
+    assert.equal(form.status, 200)
+    assert.match(await form.text(), /Sign in/)
+  }
   assert.equal(me.entitlements.plan, 'free')
   const terms = await call('/legal/terms')
   assert.match(await terms.text(), new RegExp(LEGAL.terms))
