@@ -297,6 +297,42 @@ need more than the phone's existing root.
 Taps from an agent go through the same path as the window, so the timeline links them to the
 requests that followed.
 
+## UI snapshots
+
+Run an app through a flow on a device, record every screen it reaches, and compare two versions. Needs a device on adb; no Electron window.
+
+```bash
+pnpm ui-snapshot run  --serial 127.0.0.1:5555 --apk app.apk --flow flow.json --out out/v1
+pnpm ui-snapshot run  --serial 127.0.0.1:5555 --package org.example --flow flow.json --out out/v2
+pnpm ui-snapshot diff out/v1 out/v2 [--md report.md] [--json diff.json]
+```
+
+`run` writes `snapshot.json` and one `<sha256>.png` per distinct screenshot into `--out`; it exits 0 when the flow finished and 1 when a step failed (the snapshot is still written, with `complete: false`). `diff` prints a Markdown report and exits 0 with no changes, 1 with changes, 2 on an error. `--keep-data` skips clearing the app's data first.
+
+Before the flow the app's data is cleared (`pm clear`), animations are set to 0 and font scale to 1; they are put back afterwards, also when a step fails. After each step the runner waits for the screen to stop changing, records it, and looks again a second later: text that changed between the two looks is marked volatile and never counts as a change. A screen from another package (a browser, a system dialog) is not recorded and the runner presses BACK once. Password fields are stored empty.
+
+A flow is JSON; see `scripts/flows/fossify-notes.json`:
+
+```json
+{
+  "name": "onboarding",
+  "package": "org.example",
+  "steps": [
+    { "do": "launch" },
+    { "do": "waitFor", "by": { "text": "Continue" }, "timeoutMs": 10000 },
+    { "do": "tap", "by": { "id": "org.example:id/continue" } },
+    { "do": "text", "value": "hello" },
+    { "do": "text", "env": "FLOW_PASSWORD" },
+    { "do": "key", "value": "BACK" },
+    { "do": "swipe", "dir": "up" },
+    { "do": "wait", "ms": 1500 },
+    { "do": "capture" }
+  ]
+}
+```
+
+`by` takes `id` (full or without the package prefix), `text`, `desc` or `textMatches` (a regular expression), plus `index` when several match; the tap goes to the middle of the element. An element that is not on screen is waited for up to `timeoutMs` (8 s by default), then the step fails and ends the run. `"env"` types an environment variable's value; it is scrubbed from the snapshot, the step list and the logs. Use it only on apps you build or are allowed to test.
+
 ## Lab server
 
 The same engine without Electron, for a shared machine: each phone is a browser tab where people

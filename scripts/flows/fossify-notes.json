@@ -1,0 +1,66 @@
+{
+  "name": "fossify-notes-tour",
+  "package": "org.fossify.notes",
+  "steps": [
+    {
+      "do": "launch"
+    },
+    {
+      "do": "waitFor",
+      "by": {
+        "desc": "Create a new note"
+      },
+      "timeoutMs": 20000
+    },
+    {
+      "do": "tap",
+      "by": {
+        "desc": "More options"
+      }
+    },
+    {
+      "do": "waitFor",
+      "by": {
+        "text": "Lock note"
+      }
+    },
+    {
+      "do": "tap",
+      "by": {
+        "text": "Lock note"
+      }
+    },
+    {
+      "do": "wait",
+      "ms": 1500
+    },
+    {
+      "do": "swipe",
+      "dir": "up"
+    },
+    {
+      "do": "capture"
+    },
+    {
+      "do": "key",
+      "value": "BACK"
+    },
+    {
+      "do": "tap",
+      "by": {
+        "id": "org.fossify.notes:id/open_search"
+      }
+    },
+    {
+      "do": "text",
+      "value": "hello"
+    },
+    {
+      "do": "capture"
+    },
+    {
+      "do": "key",
+      "value": "BACK"
+    }
+  ]
+}
