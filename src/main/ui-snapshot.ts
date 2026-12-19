@@ -26,6 +26,8 @@ export interface UiSnapshotCall {
   method: string
   host: string
   template: string
+  /** The shape of the response body (field names and types, no values), when the run could see it (P4-14). */
+  shape?: string
 }
 
 export interface UiSnapshotScreen {
@@ -134,6 +136,7 @@ function validateScreen(v: unknown, path: string): void {
   arr(s.calls, `${path}.calls`, UI_SNAPSHOT_LIMITS.elements).forEach((c, i) => {
     const call = obj(c, `${path}.calls[${i}]`)
     for (const k of ['method', 'host', 'template']) str(call[k], `${path}.calls[${i}].${k}`)
+    if (call.shape !== undefined) str(call.shape, `${path}.calls[${i}].shape`)
   })
 }
 
@@ -213,6 +216,8 @@ export interface ScreenChange {
   orderChanged: boolean
   callsAdded: string[]
   callsRemoved: string[]
+  /** Calls both sides make whose response shape differs. Empty when a side did not record shapes. */
+  shapesChanged: string[]
 }
 
 export interface UiSnapshotDiff {
@@ -287,6 +292,11 @@ function pairElements(a: UiNode[], b: UiNode[]): { name: string; ai: number; bi:
 const clickableNames = (s: UiSnapshotScreen) => s.elements.filter((e) => e.clickable).map((e) => e.id || e.text || e.desc || e.cls)
 const callKey = (c: UiSnapshotCall) => `${c.method} ${c.host} ${c.template}`
 
+function shapesChanged(before: UiSnapshotCall[], after: UiSnapshotCall[]): string[] {
+  const was = new Map(before.filter((c) => c.shape !== undefined).map((c) => [callKey(c), c.shape]))
+  return [...new Set(after.filter((c) => c.shape !== undefined && was.has(callKey(c)) && was.get(callKey(c)) !== c.shape).map(callKey))]
+}
+
 function compareScreens(before: UiSnapshotScreen, after: UiSnapshotScreen, similarity: number): ScreenChange {
   const volatile = new Set<string>()
   const textChanges: TextChange[] = []
@@ -315,6 +325,7 @@ function compareScreens(before: UiSnapshotScreen, after: UiSnapshotScreen, simil
     orderChanged: before.structure.join('\n') !== after.structure.join('\n'),
     callsAdded: minus(after.calls.map(callKey), before.calls.map(callKey)),
     callsRemoved: minus(before.calls.map(callKey), after.calls.map(callKey)),
+    shapesChanged: shapesChanged(before.calls, after.calls),
   }
 }
 
@@ -326,7 +337,8 @@ const hasChange = (c: ScreenChange) =>
   c.clickableAdded.length > 0 ||
   c.clickableRemoved.length > 0 ||
   c.callsAdded.length > 0 ||
-  c.callsRemoved.length > 0
+  c.callsRemoved.length > 0 ||
+  c.shapesChanged.length > 0
 
 /** The last step a side finished: Infinity for a complete run, the step before the failure otherwise. */
 function lastFinished(s: UiSnapshot): number {
@@ -442,6 +454,7 @@ function summarize(d: UiSnapshotDiff): string[] {
     for (const t of c.textChanges) out.push(`${c.after.label}: ${t.element} text changed from "${t.before}" to "${t.after}".`)
     for (const call of c.callsAdded) out.push(`${c.after.label} now calls ${call}.`)
     for (const call of c.callsRemoved) out.push(`${c.after.label} no longer calls ${call}.`)
+    for (const call of c.shapesChanged) out.push(`${c.after.label}: ${call} changed response shape.`)
   }
   if (d.edges.added.length || d.edges.removed.length) {
     out.push(`Navigation changed: ${plural(d.edges.added.length, 'move')} added, ${plural(d.edges.removed.length, 'move')} removed.`)
@@ -478,6 +491,7 @@ export function renderUiDiff(diff: UiSnapshotDiff): string {
     bullets('Clickable removed', c.clickableRemoved)
     bullets('Calls added', c.callsAdded)
     bullets('Calls removed', c.callsRemoved)
+    bullets('Response shape changed', c.shapesChanged)
     if (c.volatileTexts.length) lines.push(`Volatile text, not counted: ${c.volatileTexts.map((t) => t.element).join(', ')}.`, '')
   }
   list('Navigation added', diff.edges.added)

@@ -111,7 +111,8 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
   const flow: Flow = parseFlow(flowText)
   const pkg = (values.package as string | undefined) ?? flow.package
   if (values.package && values.package !== flow.package) throw new Error(`--package ${values.package} does not match the flow's package ${flow.package}`)
-  secrets = flow.steps.flatMap((s) => (s.do === 'text' && 'env' in s ? [process.env[s.env] ?? ''] : []))
+  const secretValues: Record<string, string> = values.secrets ? JSON.parse(readFileSync(resolve(values.secrets as string), 'utf8')) : {}
+  secrets = flow.steps.flatMap((s) => (s.do === 'text' && 'env' in s ? [process.env[s.env] ?? ''] : s.do === 'text' && 'secret' in s ? [secretValues[s.secret] ?? ''] : []))
   const out = resolve(outArg)
   mkdirSync(out, { recursive: true })
 
@@ -171,7 +172,7 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
   let previousId: string | null = null
 
   /** Look at the phone after step [index] and record the screen. Returns its id. */
-  const record = async (index: number, label: string): Promise<string | undefined> => {
+  const record = async (index: number, label: string, hideShot = false): Promise<string | undefined> => {
     const xml = await settle(adb)
     if (!xml) return undefined
     const activity = await foreground(adb)
@@ -181,7 +182,8 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
       await sleep(800)
       return undefined
     }
-    const png = await adb.execBuffer(['exec-out', 'screencap', '-p'], 30_000).catch(() => Buffer.alloc(0))
+    // After a typed secret no picture is taken: the field may show the text, and a screenshot is shown to other members.
+    const png = hideShot ? Buffer.alloc(0) : await adb.execBuffer(['exec-out', 'screencap', '-p'], 30_000).catch(() => Buffer.alloc(0))
     const seen = map.observe({ at: Date.now(), activity, xml, png: png.length ? png : undefined })
     if (!seen) return undefined
     const id = seen.node.id
@@ -228,6 +230,11 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
         return
       case 'waitFor':
       case 'tap': {
+        // A tap that only knows a point has no target to look for.
+        if (step.do === 'tap' && !('by' in step)) {
+          await adb.shell(`input tap ${step.at.x} ${step.at.y}`)
+          return
+        }
         const deadline = Date.now() + (step.timeoutMs ?? DEFAULT_TIMEOUT_MS)
         for (;;) {
           const xml = await dump(adb)
@@ -244,8 +251,8 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
         }
       }
       case 'text': {
-        const value = 'env' in step ? process.env[step.env] : step.value
-        if (value === undefined) throw new Error(`environment variable ${'env' in step ? step.env : ''} is not set`)
+        const value = 'env' in step ? process.env[step.env] : 'secret' in step ? secretValues[step.secret] : step.value
+        if (value === undefined) throw new Error('env' in step ? `environment variable ${step.env} is not set` : `secret ${'secret' in step ? step.secret : ''} was not given to the run`)
         for (const chunk of inputTextChunks(value)) await adb.shell(`input text ${inputTextArg(chunk)}`)
         return
       }
@@ -283,7 +290,7 @@ async function run(values: Record<string, string | boolean | undefined>): Promis
         row.error = clipString(scrubSecrets((e as Error).message, secrets))
         complete = false
       }
-      const id = await record(index, label).catch(() => undefined)
+      const id = await record(index, label, step.do === 'text' && 'secret' in step).catch(() => undefined)
       if (id) row.screenId = id
       if (!row.ok) {
         say(`  failed: ${row.error}`)
@@ -349,6 +356,7 @@ async function main(): Promise<number> {
       flow: { type: 'string' },
       out: { type: 'string' },
       'keep-data': { type: 'boolean' },
+      secrets: { type: 'string' },
       md: { type: 'string' },
       json: { type: 'string' },
     },

@@ -226,3 +226,15 @@ test('a renamed activity keeps one label in navigation', () => {
   assert.deepEqual(diff.edges, { added: [], removed: [] })
   assert.equal(diff.changed, false)
 })
+
+test('a call whose response shape changed is reported, one that did not record a shape is not', () => {
+  const call = { method: 'GET', host: 'api.example.com', template: '/v1/cart/{id}' }
+  const withShape = (shape?: string) => snapshot([screen(home, SETTINGS, 0, { calls: [{ ...call, ...(shape ? { shape } : {}) }] })])
+  const same = diffUiSnapshots(withShape('{id:number,items:[string]}'), withShape('{id:number,items:[string]}'))
+  assert.equal(same.changed, false)
+  const changed = diffUiSnapshots(withShape('{id:number,items:[string]}'), withShape('{id:string,items:[string]}'))
+  assert.equal(changed.changed, true)
+  assert.deepEqual(changed.screens.changed[0].shapesChanged, ['GET api.example.com /v1/cart/{id}'])
+  assert.match(changed.summary.join('\n'), /GET api\.example\.com \/v1\/cart\/\{id\} changed response shape\./)
+  assert.equal(diffUiSnapshots(withShape(), withShape('{id:number}')).changed, false)
+})

@@ -342,6 +342,14 @@ A flow is JSON; see `scripts/flows/fossify-notes.json`:
 
 `by` takes `id` (full or without the package prefix), `text`, `desc` or `textMatches` (a regular expression), plus `index` when several match; the tap goes to the middle of the element. An element that is not on screen is waited for up to `timeoutMs` (8 s by default), then the step fails and ends the run. `"env"` types an environment variable's value; it is scrubbed from the snapshot, the step list and the logs. Use it only on apps you build or are allowed to test.
 
+`{ "do": "text", "secret": "password" }` types a secret the run is given with `--secrets secrets.json` (`{"password": "..."}`); the flow file never holds the value, and after a secret step no screenshot is taken. `{ "do": "tap", "at": { "x": 540, "y": 1200 } }` taps a point; a tap with both `by` and `at` looks for `by` first and fails with the screen's screenshot when it is not there.
+
+### Saved flows and scheduled replay (P4-11 to P4-15)
+
+`src/main/flows.ts` turns a recorded Timeline into a flow (`timelineToFlow`) and edits it: `deleteStep`, `addWait`, and `markSecret`, which swaps a typed text for a named secret and hands back the value to store. Replaying a flow with `pnpm ui-snapshot run` on the desktop is free.
+
+On Sideglass Cloud (Pro and Team) a flow is saved with `POST /v1/workspaces/current/flows` (`{ flow, secrets }`; the secrets are sealed with the workspace key and are never returned). `PUT .../flows/:id/schedule` sets `{ every: "hourly" | "daily" | "weekly" | minutes (60 to 10080) }`; a schedule whose projected monthly use is over the plan's phone minutes is refused. Each minute a due flow queues one run (`POST .../flows/:id/runs` queues one by hand). A runner holding a workspace API token takes the next run with `POST .../flows/runs/claim`, which returns the flow and its secrets, plays it on a cloud phone, uploads the snapshot, and reports `POST .../flows/runs/:id/finish` (`passed`, `failedStep`, `error`, `failShot`). Runs are billed by the minute with the phone minutes; a run not finished in 30 minutes is failed. A run is compared with the last run of the same flow that finished (a broken run is never the baseline), through the same change events and alert rules as other UI snapshots; a call's `shape` makes a changed response shape a `ui-layout` change.
+
 ## Lab server
 
 The same engine without Electron, for a shared machine: each phone is a browser tab where people

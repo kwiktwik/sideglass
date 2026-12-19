@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1'
 import type { SQLiteTable } from 'drizzle-orm/sqlite-core'
 import type {
@@ -23,6 +23,8 @@ import type {
   Snapshot,
   TrackedApp,
   UiSnapshotRow,
+  FlowRow,
+  FlowRunRow,
   User,
   Watch,
   WatchRun,
@@ -175,6 +177,24 @@ export interface Store {
     olderThan(workspaceId: string, before: number): Promise<WatchSnapshot[]>
     /** How many snapshots of the watch still point at this object, so a shared key is deleted once. */
     countKey(workspaceId: string, watchId: string, r2Key: string): Promise<number>
+  }
+  flows: {
+    list(workspaceId: string): Promise<FlowRow[]>
+    get(workspaceId: string, id: string): Promise<FlowRow | null>
+    put(flow: FlowRow): Promise<void>
+    remove(workspaceId: string, id: string): Promise<void>
+    /** Scheduled, not paused, and due at or before `now`. Everyone's. */
+    due(now: number): Promise<FlowRow[]>
+  }
+  flowRuns: {
+    get(workspaceId: string, id: string): Promise<FlowRunRow | null>
+    /** Newest queued first, for one flow when given. */
+    list(workspaceId: string, flowId?: string, limit?: number): Promise<FlowRunRow[]>
+    /** Runs queued at or after `since`, for the month's meter. */
+    listSince(workspaceId: string, since: number): Promise<FlowRunRow[]>
+    /** Claimed and not finished. Everyone's. */
+    running(): Promise<FlowRunRow[]>
+    put(run: FlowRunRow): Promise<void>
   }
   uiSnapshots: {
     /** Newest captured first, narrowed to one package and one flow when given. */
@@ -609,6 +629,26 @@ export function d1Store(binding: D1Database): Store {
       },
     },
 
+    flows: {
+      list: (workspaceId) => db.select().from(t.flows).where(eq(t.flows.workspaceId, workspaceId)).orderBy(asc(t.flows.name)),
+      get: async (workspaceId, id) => first(await db.select().from(t.flows).where(and(eq(t.flows.workspaceId, workspaceId), eq(t.flows.id, id)))),
+      put: (flow) => upsert(t.flows, flow, t.flows.id, eq(t.flows.workspaceId, flow.workspaceId)),
+      remove: async (workspaceId, id) => {
+        await db.delete(t.flowRuns).where(and(eq(t.flowRuns.workspaceId, workspaceId), eq(t.flowRuns.flowId, id)))
+        await db.delete(t.flows).where(and(eq(t.flows.workspaceId, workspaceId), eq(t.flows.id, id)))
+      },
+      due: (now) => db.select().from(t.flows).where(and(eq(t.flows.paused, false), isNotNull(t.flows.nextRunAt), lte(t.flows.nextRunAt, now))).orderBy(asc(t.flows.nextRunAt)),
+    },
+
+    flowRuns: {
+      get: async (workspaceId, id) => first(await db.select().from(t.flowRuns).where(and(eq(t.flowRuns.workspaceId, workspaceId), eq(t.flowRuns.id, id)))),
+      list: (workspaceId, flowId, limit = 50) =>
+        db.select().from(t.flowRuns).where(and(eq(t.flowRuns.workspaceId, workspaceId), flowId === undefined ? undefined : eq(t.flowRuns.flowId, flowId))).orderBy(desc(t.flowRuns.queuedAt), desc(sql`rowid`)).limit(limit),
+      listSince: (workspaceId, since) => db.select().from(t.flowRuns).where(and(eq(t.flowRuns.workspaceId, workspaceId), gte(t.flowRuns.queuedAt, since))),
+      running: () => db.select().from(t.flowRuns).where(eq(t.flowRuns.status, 'running')),
+      put: (run) => upsert(t.flowRuns, run, t.flowRuns.id, eq(t.flowRuns.workspaceId, run.workspaceId)),
+    },
+
     uiSnapshots: {
       list: (workspaceId, filter = {}) =>
         db.select().from(t.uiSnapshots)
@@ -793,6 +833,8 @@ export function d1Store(binding: D1Database): Store {
         db.delete(t.watches).where(eq(t.watches.workspaceId, workspaceId)),
         db.delete(t.watchRuns).where(eq(t.watchRuns.workspaceId, workspaceId)),
         db.delete(t.watchSnapshots).where(eq(t.watchSnapshots.workspaceId, workspaceId)),
+        db.delete(t.flowRuns).where(eq(t.flowRuns.workspaceId, workspaceId)),
+        db.delete(t.flows).where(eq(t.flows.workspaceId, workspaceId)),
         db.delete(t.uiSnapshots).where(eq(t.uiSnapshots.workspaceId, workspaceId)),
         db.delete(t.uiShots).where(eq(t.uiShots.workspaceId, workspaceId)),
         db.delete(t.alertChannels).where(eq(t.alertChannels.workspaceId, workspaceId)),

@@ -17,6 +17,7 @@ pnpm package, so Hono, Drizzle and wrangler stay out of the desktop app.
 | `src/app.ts` | Routes, cookies, Zod body checks, and the dashboard shell route |
 | `src/pages.ts` | The server-rendered pages: sign-in, magic link, welcome, policies, device approval, share links, admin |
 | `dashboard/` | The dashboard: React + Vite, built to static assets this Worker serves at `/dashboard/*` (below) |
+| `src/flows.ts` | Saved flows and scheduled replay: secret sealing, schedule limits, the run queue and claim (see Flow replay) |
 | `src/service.ts` | Everything the routes do |
 | `src/store.ts` | The `Store` interface and its D1 implementation. Tenant queries always filter on the workspace id |
 | `src/schema.ts` | D1 tables (Drizzle) |
@@ -165,7 +166,7 @@ Secrets are Worker secrets: `pnpm --dir worker exec wrangler secret put NAME`. F
 | `RESEND_API_KEY`, `SIDEGLASS_CLOUD_MAIL_FROM` | Sends sign-in links, alert emails, the digest, and deletion notices through Resend. Without both, email sign-in and email alerts are refused (503) instead of dropped |
 | `SIDEGLASS_CLOUD_ADMIN_TOKEN` | The admin console and `/v1/admin/*` (see below) |
 | `SIDEGLASS_GEO_EXITS`, `SIDEGLASS_GEO_SECRET` | Managed geo exits (P4-27, P4-28). JSON `{ "DE": "https://relay-de.example" }` of relay hosts, and the bearer secret they check. A watch with a `country` (`PUT /v1/workspaces/current/watches/:id/country`, or `country` when created) sends each call as `POST <relay>/fetch` `{ url, method, headers, body }`; the body also carries `addresses`, the public addresses the Worker resolved, and the relay must connect only to those (never resolve the name itself) and refuse any that is not public. The relay must not follow redirects and answers 200 with a JSON envelope `{ status, headers, body, exitIp }`; any other relay answer is a relay failure, never the target's. The Worker checks every address and hop first, and each run records `{ country, ip }` with the IP from the envelope. `POST …/watches/:id/compare` `{ "countries": ["IN","US"] }` calls once per country (2 to 6) and returns the answers with the differing paths, price-like ones first; nothing is stored. Unset, no country is offered. The relay hosts are not part of this repo and need to be set up (and paid for) separately |
-| `SIDEGLASS_PHONE_SIGNING_KEY`, `SIDEGLASS_PHONE_HOSTS` | Cloud phones (P4-01 to P4-07). The secret is an Ed25519 JWK with `d` and `x` (make one with `newPhoneKey()` in `src/shared-phone-token.ts`); labs get only the public half from `/.well-known/sideglass-phone-keys.json`. The hosts are JSON `[{ "id": "https://lab1.example", "slots": [1,2,3,4] }]`. `POST /v1/workspaces/current/phones` checks the plan (`phones` at once, `phoneMinutes` a month, UTC), picks a free slot and returns 15-minute `ui` and `mcp` tokens; `POST …/phones/:id/refresh` renews them; `DELETE …/phones/:id` closes. The lab beats `POST /cloud/heartbeat` every 60 s with the token; minutes are whole, rounded up, at least 1 per session, and a session with no beat for 150 s ends at its last beat. A slot is given to someone else only after the lab reports the phone rebuilt, or the session's newest token has expired (the lab stops the phone by then). Unset, no phone is offered |
+| `SIDEGLASS_PHONE_SIGNING_KEY`, `SIDEGLASS_PHONE_HOSTS` | Cloud phones (P4-01 to P4-07). The secret is an Ed25519 JWK with `d` and `x` (make one with `newPhoneKey()` in `src/shared-phone-token.ts`); labs get only the public half from `/.well-known/sideglass-phone-keys.json`. The hosts are JSON `[{ "id": "https://lab1.example", "slots": [1,2,3,4] }]`. `POST /v1/workspaces/current/phones` checks the plan (`phones` at once, `phoneMinutes` a month, UTC), picks a free slot and returns 15-minute `ui` and `mcp` tokens; `POST …/phones/:id/refresh` renews them; `DELETE …/phones/:id` closes. The lab beats `POST /cloud/heartbeat` every 60 s with the token; minutes are whole, rounded up, at least 1 per session, and a session with no beat for 150 s ends at its last beat. Flow runs (see Flow replay) are billed from the same `phoneMinutes`. A slot is given to someone else only after the lab reports the phone rebuilt, or the session's newest token has expired (the lab stops the phone by then). Unset, no phone is offered |
 | `SIDEGLASS_CLOUD_CRON_SECRET` | `POST /v1/cron/tick` runs every scheduled job at once by hand. Watches stay on their alarms (late ones are set again) |
 | `BILLING_WEBHOOK_SECRET` | HMAC billing notices (`x-sideglass-signature`) |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM` | Stripe Checkout and the customer portal over `fetch`; the webhook signature is checked with Web Crypto HMAC. Plan change, cancel, invoices, and the payment method are the provider's hosted pages. Test keys only until Rajat says otherwise |
@@ -198,6 +199,25 @@ changes inside the plan's history, newest first, paged with the feed's cursor (`
 (whether that version was analysed; the dashboard asks for it, since the cloud cannot fetch the APK). The weekly digest
 groups its sentences under each app (a linked watch's under its app, other watches last) and leads with high severity;
 without any app it is the plain list as before.
+
+## Flow replay (P4-11 to P4-15)
+
+A flow is the JSON file the desktop runner plays (`src/main/ui-flow.ts`); replaying it on the desktop is free. The cloud part is paid: a saved flow can run on a schedule on a cloud phone. D1 keeps `flows` (the flow, `every_minutes`, `next_run_at`, `paused`, `last_run_minutes`) and `flow_runs` (`queued`, `running`, `passed`, `failed`, minutes, snapshot id, failed step, error, failure screenshot hash); migration `0012_flows.sql`. At most 100 flows per workspace. Owner only; creating and updating are refused while suspended.
+
+| Route (under `/v1/workspaces/current`) | What |
+|---|---|
+| `GET flows`, `GET flows/:id` | Flows as members see them: the steps and the secret names, never the values |
+| `POST flows` | `{ name?, flow, secrets? }`. The secret values are sealed in one encrypted object with the workspace key (`secrets_cipher`) and are returned by no route |
+| `PUT flows/:id`, `DELETE flows/:id` | Change or remove a flow (`secrets` with a `null` value removes one) |
+| `PUT flows/:id/schedule` | `{ every: "hourly" \| "daily" \| "weekly" \| minutes (60 to 10080) \| null, paused? }`. Refused when the projected month (runs a month times the last run's minutes, 5 until one is measured) is over the plan's phone minutes |
+| `POST flows/:id/runs`, `GET flows/:id/runs` | Queue a run by hand, list runs |
+| `POST flows/runs/claim` | A runner with a workspace API token takes the next queued run and gets the flow with its secrets (the only place they leave). `POST flows/runs/:id/finish` reports `{ passed, snapshotId, failedStep, error, failShot }`; the stored error has every secret value replaced by `***` |
+
+The minute cron (job `flows`) queues one run for each due flow with none open. If the plan has no phones, they are stopped, or no minutes are left, the run is recorded as `failed` with that reason. Runs count against `phoneMinutes` together with phone sessions, by the minute. A run claimed and not finished in 30 minutes is failed (`The runner stopped answering.`), so a dead runner does not bill forever. No screenshot is taken after a secret step.
+
+A finished run's UI snapshot is compared with the last run of the same flow that finished; a failed run is never the baseline. Changes and alerts are the ones in the next section; a call whose recorded `shape` (response shape) differs makes a `ui-layout` change.
+
+Turn a schedule off with `PUT flows/:id/schedule` `{ "every": null }` (or `paused`). When a flow does not run, read `GET flows/:id/runs` for the status and error, then the plan's phone minutes, then whether a runner is claiming. The lab loop that claims a run, plays it on a cloud phone and uploads is not built yet, and neither are the desktop and dashboard buttons for saving flows; the runner does not record calls or shapes itself yet.
 
 ## UI snapshots (KWIK-1295)
 

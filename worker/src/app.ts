@@ -423,6 +423,17 @@ app.post(`${ws}/analyses`, async (c) => json(await cloudOf(c).recordAnalysis(who
 app.get(`${ws}/analyses`, async (c) => json({ analyses: await cloudOf(c).listAnalyses(who(c)) }))
 app.get(`${ws}/watches`, async (c) => json({ watches: await cloudOf(c).listWatches(who(c)) }))
 // UI snapshots (KWIK-1295). `compare` is registered before `:id` so it is not read as an id.
+// Flow replay (P4-11 to P4-15). Secrets go in on create and update and come out only on a runner's claim.
+app.get(`${ws}/flows`, async (c) => json(await cloudOf(c).listFlows(who(c))))
+app.post(`${ws}/flows`, async (c) => json(await cloudOf(c).createFlow(who(c), await body(c, bodies.object)), 201))
+app.post(`${ws}/flows/runs/claim`, async (c) => json(await cloudOf(c).claimFlowRun(who(c))))
+app.post(`${ws}/flows/runs/:id/finish`, async (c) => json(await cloudOf(c).finishFlowRun(who(c), c.req.param('id'), await body(c, bodies.object))))
+app.get(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).getFlow(who(c), c.req.param('id'))))
+app.put(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).updateFlow(who(c), c.req.param('id'), await body(c, bodies.object))))
+app.put(`${ws}/flows/:id/schedule`, async (c) => json(await cloudOf(c).scheduleFlow(who(c), c.req.param('id'), await body(c, bodies.object))))
+app.post(`${ws}/flows/:id/runs`, async (c) => json(await cloudOf(c).runFlow(who(c), c.req.param('id')), 201))
+app.get(`${ws}/flows/:id/runs`, async (c) => json(await cloudOf(c).flowRuns(who(c), c.req.param('id'))))
+app.delete(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).removeFlow(who(c), c.req.param('id'))))
 app.post(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).uploadUiSnapshot(who(c), await rawBody(c, UI_SNAPSHOT_MAX_BYTES, 'A UI snapshot can be at most 5 MB.')), 201))
 app.get(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).listUiSnapshots(who(c), { packageName: c.req.query('package'), flowName: c.req.query('flow') })))
 app.get(`${ws}/ui-snapshots/compare`, async (c) => json(await cloudOf(c).compareUiSnapshots(who(c), c.req.query('from'), c.req.query('to'))))

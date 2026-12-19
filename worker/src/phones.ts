@@ -80,6 +80,8 @@ export class Phones {
     private readonly now: () => number,
     private readonly secret: string | undefined,
     private readonly hosts: PhoneHost[],
+    /** Minutes other things bill to the same plan allowance this month (flow runs, P4-13). */
+    private readonly extraMinutes: (workspaceId: string) => Promise<number> = async () => 0,
   ) {}
 
   private signing() {
@@ -95,7 +97,7 @@ export class Phones {
 
   async usedMinutes(workspaceId: string): Promise<number> {
     const sessions = await this.store.phoneSessions.listSince(workspaceId, monthStart(this.now()))
-    return sessions.reduce((sum, session) => sum + billedMinutes(session), 0)
+    return sessions.reduce((sum, session) => sum + billedMinutes(session), 0) + (await this.extraMinutes(workspaceId))
   }
 
   /** Sessions of this workspace that have not ended: what the plan's "phones at once" counts. */
