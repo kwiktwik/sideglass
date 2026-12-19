@@ -62,3 +62,10 @@ test('a flow can be edited: delete a step, add a wait, mark a text step as a sec
   assert.throws(() => deleteStep(dropped, 99), /no step 100/)
   assert.throws(() => addWait(dropped, 0, -1), /0 to 120000/)
 })
+
+test('a typed text longer than the Timeline label is saved in full', () => {
+  const long = 'p'.repeat(120)
+  const typed = input(1, 'text', `Type “${long.slice(0, 80)}”`)
+  const flow = timelineToFlow([typed], { name: 'x', package: 'org.example.app', typedText: (i) => (i.id === typed.id ? long : undefined) })
+  assert.deepEqual(flow.steps[1], { do: 'text', value: long })
+})

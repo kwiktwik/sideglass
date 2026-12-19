@@ -244,7 +244,7 @@ export function App() {
             }}
           />
         )}
-        {tab === 'timeline' && <Timeline inputs={inputs} requests={list} notifications={notes} />}
+        {tab === 'timeline' && <Timeline inputs={inputs} requests={list} notifications={notes} focusApp={focusApp} />}
         {tab === 'notifications' && <Notifications list={notes} requests={list} />}
         {tab === 'screens' && <ScreenMap requestCount={list.length} />}
         {tab === 'events' && <SdkEvents requestCount={list.length} />}
