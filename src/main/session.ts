@@ -29,7 +29,7 @@ import { ensureSdk, findAdbOnly } from './sdk'
 import { readAppStorage, type StorageEntry } from './storage'
 import { Decompiler, type CodeIndex, type CodeSearch, type CodeSearchOptions } from './decompile'
 import type { NativeView, ReaStatus } from './rea'
-import { installApks, isPackageName, pullApp } from './store/apk'
+import { installApks, isPackageName, pullApp, uninstallFromPhone } from './store/apk'
 import { cloneApp, type CloneOptions, type CloneResult } from './clone'
 import { hasPlayStore, installedProtections } from './playstore'
 import { detectProtectionsFromDump, launchProtectionNotes, needsPlayStore } from './pairip'
@@ -618,6 +618,22 @@ export class Session extends EventEmitter {
       .map((l) => l.replace('package:', '').trim())
       .filter(Boolean)
       .sort()
+  }
+
+  /**
+   * Uninstall a user-installed app and its data. Omit [serial] for this session's phone (the
+   * Sideglass emulator, or the connected phone). Pass a list_devices serial for another phone.
+   */
+  async uninstallApp(pkg: string, serial?: string): Promise<string> {
+    const result = await uninstallFromPhone(pkg, serial, {
+      capture: this.device,
+      pinSerial: this.pinSerial,
+      adbPath: this.sdk?.adb,
+    })
+    const asked = serial?.trim()
+    const name = pkg.trim()
+    if ((!asked || asked === this.device?.serial) && isPackageName(name)) this.refusals.delete(name)
+    return result
   }
 
   /**

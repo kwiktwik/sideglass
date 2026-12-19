@@ -136,6 +136,25 @@ test('a pinned cloud phone only ever uses its own device, whatever the window or
   const session = new Session(join(home, 'data'), slot.controller.settings(), { slot: 1, pinSerial: '127.0.0.1:5556' })
   assert.throws(() => session.usbApps('127.0.0.1:5557'), /only use its own device/)
   await assert.rejects(() => session.installFromUsb('127.0.0.1:5557', 'com.example.app'), /only use its own device/)
+  await assert.rejects(() => session.uninstallApp('com.example.app', '127.0.0.1:5557'), /only use its own device/)
+  await assert.rejects(() => session.uninstallApp('com.example.app'), /not connected/)
+})
+
+test('uninstallApp removes a user app from the capture phone, including the emulator named by serial', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'sg-uninstall-'))
+  const session = new Session(home, { phone: 'virtual' })
+  const exec: string[][] = []
+  session.device = {
+    serial: 'emulator-5590',
+    shell: async (cmd: string) => (cmd.startsWith('pm list packages -s') ? '' : 'package:com.example.app\n'),
+    exec: async (args: string[]) => (exec.push(args), 'Success\n'),
+  } as never
+  assert.equal(await session.uninstallApp('com.example.app'), 'com.example.app uninstalled from emulator-5590.')
+  assert.equal(await session.uninstallApp('com.example.app', 'emulator-5590'), 'com.example.app uninstalled from emulator-5590.')
+  assert.deepEqual(exec, [
+    ['uninstall', 'com.example.app'],
+    ['uninstall', 'com.example.app'],
+  ])
 })
 
 test('a cloud phone names files only by upload id: no path, not even inside its own folders (P4-09)', () => {
