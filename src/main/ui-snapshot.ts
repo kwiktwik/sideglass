@@ -26,6 +26,8 @@ export interface UiSnapshotCall {
   method: string
   host: string
   template: string
+  /** The shape of the response body (field names and types, no values), when the run could see it (P4-14). */
+  shape?: string
 }
 
 export interface UiSnapshotScreen {
@@ -134,6 +136,7 @@ function validateScreen(v: unknown, path: string): void {
   arr(s.calls, `${path}.calls`, UI_SNAPSHOT_LIMITS.elements).forEach((c, i) => {
     const call = obj(c, `${path}.calls[${i}]`)
     for (const k of ['method', 'host', 'template']) str(call[k], `${path}.calls[${i}].${k}`)
+    if (call.shape !== undefined) str(call.shape, `${path}.calls[${i}].shape`)
   })
 }
 

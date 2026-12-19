@@ -86,6 +86,8 @@ const bodies = {
   link: z.object({ link: text }),
   analysis: z.object({ packageName: anything, fileNames: anything, confirmedRight: anything, facts: anything }),
   baseline: z.object({ snapshotId: anything }),
+  ciBaseline: z.object({ snapshotId: anything }),
+  ciCheck: z.object({ snapshotId: anything, updateBaseline: anything }),
   watchApp: z.object({ appId: anything }),
   channel: z.object({ kind: anything, target: anything }),
   share: z.object({ title: anything, calls: anything }),
@@ -432,6 +434,10 @@ app.put(`${ws}/ui-snapshots/:id/shots/:sha256`, async (c) =>
   json(await cloudOf(c).putUiShot(who(c), c.req.param('id'), c.req.param('sha256'), await rawBody(c, UI_SHOT_MAX_BYTES, 'A screenshot can be at most 1 MB.'))),
 )
 app.get(`${ws}/ui-snapshots/:id/shots/:sha256`, async (c) => cloudOf(c).uiShot(who(c), c.req.param('id'), c.req.param('sha256')))
+// CI regression check (P4-25, P4-26).
+app.get(`${ws}/ci/baseline`, async (c) => json(await cloudOf(c).getCiBaseline(who(c), c.req.query('package'), c.req.query('flow'))))
+app.put(`${ws}/ci/baseline`, async (c) => json(await cloudOf(c).setCiBaselineTo(who(c), (await body(c, bodies.ciBaseline)).snapshotId)))
+app.post(`${ws}/ci/check`, async (c) => json(await cloudOf(c).ciCheck(who(c), await body(c, bodies.ciCheck))))
 app.post(`${ws}/watches`, async (c) => json(await cloudOf(c).createWatch(who(c), await body(c, bodies.any)), 201))
 app.get(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).getWatch(who(c), c.req.param('id'))))
 app.patch(`${ws}/watches/:id`, async (c) => json(await cloudOf(c).setWatchExit(who(c), c.req.param('id'), await body(c, bodies.any))))

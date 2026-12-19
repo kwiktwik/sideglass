@@ -12,8 +12,9 @@ import { compareCountries, geoCountry, GEO_COUNTRIES, type CountryResult } from 
 import { legalMatches, outdatedPolicies, type LegalAcceptance, type PolicyId } from './legal'
 import { fetchPlayListing } from './listing'
 import { RELEASE_WINDOW_MS, releaseVersion, suggestApps, watchCallsEndpoint } from './releases'
+import { checkRun } from '../../src/main/ci-check'
 import { diffUiSnapshots, validateUiSnapshot, type UiSnapshot } from '../../src/main/ui-snapshot'
-import { imageType, uiChanges, uiComparePath, uiShotKey, uiSnapshotKey, uiSummary, watchMatchesCall, type UiCompareRef } from './ui-changes'
+import { ciBaselineKey, imageType, uiChanges, uiComparePath, uiShotKey, uiSnapshotKey, uiSummary, watchMatchesCall, type UiCompareRef } from './ui-changes'
 import { Phones, type Allowance, type HeartbeatReply, type PhoneHost, type PhoneTokens } from './phones'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
@@ -1352,7 +1353,9 @@ export class CloudService {
     const view = foldBilling(await this.store.notices.list(workspace.id), this.now())
     const limit = (await this.limitsOf(view.plan)).uiSnapshots
     const keep = this.enforcePlans ? limit : Math.max(limit, UI_KEEP_UNBILLED)
-    const doomed = flowRows.filter((item) => item.id !== keepId).slice(Math.max(keep - 1, 0))
+    // The CI baseline is never pruned: the check needs it however many newer runs there are.
+    const baselineId = flowRows[0] ? await this.ciBaselineId(workspace.id, flowRows[0].packageName, flowRows[0].flowName) : null
+    const doomed = flowRows.filter((item) => item.id !== keepId && item.id !== baselineId).slice(Math.max(keep - 1, 0))
     if (doomed.length) await this.removeUiSnapshots(workspace.id, doomed)
   }
 
@@ -1451,6 +1454,74 @@ export class CloudService {
       to: { ...publicUiSnapshot(to), steps: after.steps, screens: screens(after) },
       diff,
       watches,
+    }
+  }
+
+  // --- CI regression check (P4-25, P4-26) ---
+
+  private async ciBaselineId(workspaceId: string, packageName: string, flowName: string): Promise<string | null> {
+    const object = await this.uiBucket().get(ciBaselineKey(workspaceId, packageName, flowName))
+    if (!object) return null
+    try {
+      const id = (JSON.parse(await new Response(object.body).text()) as { snapshotId?: unknown }).snapshotId
+      return typeof id === 'string' ? id : null
+    } catch {
+      return null
+    }
+  }
+
+  private async setCiBaseline(row: UiSnapshotRow): Promise<void> {
+    await this.uiBucket().put(ciBaselineKey(row.workspaceId, row.packageName, row.flowName), JSON.stringify({ snapshotId: row.id }), { httpMetadata: { contentType: 'application/json' } })
+  }
+
+  /** The baseline snapshot of one flow, or null when none was set. A baseline whose snapshot was deleted is none. */
+  async getCiBaseline(principal: Principal, packageName: string | undefined, flowName: string | undefined) {
+    this.assertOwner(principal)
+    if (!packageName || !flowName) throw new CloudError(400, 'baseline', 'Name the package and the flow.')
+    const id = await this.ciBaselineId(principal.workspace.id, packageName, flowName)
+    const row = id ? await this.store.uiSnapshots.get(principal.workspace.id, id) : null
+    return { baseline: row ? publicUiSnapshot(row) : null }
+  }
+
+  /** Makes one snapshot the baseline of its package and flow (the dashboard's button, and `--update-baseline`). */
+  async setCiBaselineTo(principal: Principal, snapshotId: unknown) {
+    const row = await this.mustUiSnapshot(principal, typeof snapshotId === 'string' ? snapshotId : '')
+    this.assertLive(principal.workspace)
+    if (!row.complete) throw new CloudError(409, 'baseline', 'A run that stopped early cannot be the baseline.')
+    await this.setCiBaseline(row)
+    return { baseline: publicUiSnapshot(row) }
+  }
+
+  /**
+   * Judges an uploaded run against its flow's baseline (see src/main/ci-check.ts). With no baseline yet, a complete
+   * run becomes it and passes. `updateBaseline` makes this run the baseline after judging it, whatever the verdict.
+   */
+  async ciCheck(principal: Principal, input: { snapshotId?: unknown; updateBaseline?: unknown }) {
+    const run = await this.mustUiSnapshot(principal, typeof input.snapshotId === 'string' ? input.snapshotId : '')
+    this.assertLive(principal.workspace)
+    const workspace = principal.workspace
+    const baselineId = await this.ciBaselineId(workspace.id, run.packageName, run.flowName)
+    const baselineRow = baselineId && baselineId !== run.id ? await this.store.uiSnapshots.get(workspace.id, baselineId) : null
+    const runBody = await this.uiBody(workspace, run)
+    const first = !baselineRow && baselineId !== run.id
+    const check = checkRun(baselineRow ? await this.uiBody(workspace, baselineRow) : runBody, runBody)
+    let baselineUpdated = false
+    if ((input.updateBaseline === true || first) && run.complete) {
+      await this.setCiBaseline(run)
+      baselineUpdated = true
+    }
+    const app = await this.store.apps.byPackage(workspace.id, run.packageName)
+    const ref = { from: baselineRow?.id ?? run.id, to: run.id, flow: run.flowName }
+    return {
+      check,
+      firstRun: first,
+      baselineUpdated,
+      baselineId: baselineRow?.id ?? null,
+      baselineVersion: baselineRow?.versionName ?? null,
+      versionName: run.versionName,
+      packageName: run.packageName,
+      flow: run.flowName,
+      url: app ? `${this.origin}${uiComparePath(app.id, ref)}` : `${this.origin}/dashboard/apps`,
     }
   }
 

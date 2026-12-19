@@ -232,6 +232,20 @@ Plans keep `uiSnapshots` per app and flow (Free 2, Pro 20, Team 100: placeholder
 pruned on upload, never the one just uploaded. With `SIDEGLASS_BILLING` off none is pruned below 100. The export has the
 rows (not the bodies or images); account deletion removes `ui/<workspaceId>/` and the rows.
 
+## CI regression check (KWIK-1145)
+
+`pnpm ci-check` and the GitHub Action (`action.yml`, see the root README) judge an uploaded UI snapshot run against its
+flow's baseline. Owner only, refused while suspended. The baseline is a pointer to a snapshot, kept in R2 at
+`ui/<workspaceId>/baselines/<package>/<flow>` as `{ snapshotId }`; pruning a flow's older runs never removes it, and a pointer
+to a deleted snapshot reads as no baseline. The comparison is `checkRun` in `src/main/ci-check.ts`: a call the baseline made
+and the run lacks, a changed response shape (field names and types) or an incomplete run fails; a new call is only listed.
+
+| Route | What |
+|---|---|
+| `POST /v1/workspaces/current/ci/check` | `{ snapshotId, updateBaseline? }` for a snapshot uploaded first. Returns `{ check, firstRun, baselineUpdated, baselineId, baselineVersion, versionName, packageName, flow, url }`. With no baseline a complete run becomes it (`firstRun`); with `updateBaseline: true` a complete run becomes it after judging |
+| `GET …/ci/baseline?package=&flow=` | `{ baseline }`: the baseline snapshot's row, or null (400 without both) |
+| `PUT …/ci/baseline` | `{ snapshotId }` makes that snapshot the baseline; 409 for a run that stopped early |
+
 ## Alerts (KWIK-1289)
 
 Every change event has a `severity` (`high`, `normal`, `low`), set when it is recorded by `src/severity.ts`; rows from

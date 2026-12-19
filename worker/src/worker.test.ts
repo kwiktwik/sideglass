@@ -2941,6 +2941,10 @@ const ROUTES: Record<string, Isolation> = {
   'POST /v1/workspaces/current/channels/:id/secret': { byId: 'channel' },
   // UI snapshots (KWIK-1295). The list filters inside the caller's workspace; compare looks both ids up there (B on A's ids below).
   'POST /v1/workspaces/current/ui-snapshots': 'signed-in',
+  // CI check (P4-25): the baseline is per workspace, package and flow; the check looks the run id up in the caller's workspace.
+  'GET /v1/workspaces/current/ci/baseline': 'signed-in',
+  'PUT /v1/workspaces/current/ci/baseline': 'signed-in',
+  'POST /v1/workspaces/current/ci/check': 'signed-in',
   'GET /v1/workspaces/current/ui-snapshots': 'signed-in',
   'GET /v1/workspaces/current/ui-snapshots/compare': 'signed-in',
   'GET /v1/workspaces/current/ui-snapshots/:id': { byId: 'uiSnapshot' },
@@ -3962,6 +3966,62 @@ test('UI snapshots: upload, missing screenshots, list, get, a screenshot, compar
   assert.ok(bucket.objects.has(`ui/${who.workspace.id}/shots/${sha(SHOTS.home)}`))
   assert.equal((await call(`${UI}/${second.id}/shots/${sha(SHOTS.home)}`)).status, 200)
   assert.deepEqual(rows(cloud, 'ui_shots').map((row) => row.sha256).sort(), [sha(SHOTS.home), sha(SHOTS.cart2), sha(SHOTS.paylater)].sort())
+})
+
+test('CI check: the first run is the baseline, a missing call or a changed shape fails, the flag updates the baseline, a baseline is never pruned', async () => {
+  const { cloud, who, call } = await uiSetup()
+  const login = { method: 'POST', host: 'api.demo.shop', template: '/v1/login', shape: '{token:string}' }
+  const feed = { method: 'GET', host: 'api.demo.shop', template: '/v1/feed', shape: '{items:array}' }
+  let day = 0
+  const upload = async (version: string, calls: UiSnapshotScreen['calls'], complete = true) =>
+    (await cloud.uploadUiSnapshot(who, uiBody(uiSnap(version, { complete, capturedAt: Date.parse('2026-06-01T00:00:00Z') + ++day * 86_400_000, screens: [uiScreen('home', { calls })] })))).id
+  const check = async (snapshotId: string, updateBaseline?: boolean) => {
+    const res = await call('/v1/workspaces/current/ci/check', { method: 'POST', body: JSON.stringify({ snapshotId, updateBaseline }), headers: { 'content-type': 'application/json' } })
+    assert.equal(res.status, 200)
+    return (await res.json()) as Awaited<ReturnType<typeof cloud.ciCheck>>
+  }
+
+  const v1 = await upload('1', [login, feed])
+  const first = await check(v1)
+  assert.deepEqual([first.firstRun, first.check.ok, first.baselineUpdated], [true, true, true])
+
+  const v2 = await upload('2', [login])
+  const missing = await check(v2)
+  assert.equal(missing.check.ok, false)
+  assert.deepEqual(missing.check.missing, ['GET api.demo.shop /v1/feed'])
+  assert.equal(missing.baselineVersion, '1')
+  assert.equal(missing.baselineUpdated, false)
+
+  const v3 = await upload('3', [login, { ...feed, shape: '{rows:array}' }])
+  const shape = await check(v3)
+  assert.equal(shape.check.ok, false)
+  assert.deepEqual(shape.check.shapeChanged.map((item) => [item.was, item.now]), [['{items:array}', '{rows:array}']])
+
+  // The baseline is still v1 after newer runs; the unbilled limit keeps at least 100, so prune by hand is not reached here.
+  assert.equal(((await (await call('/v1/workspaces/current/ci/baseline?package=com.demo.shop&flow=checkout')).json()) as { baseline: { id: string } }).baseline.id, v1)
+
+  const updated = await check(v3, true)
+  assert.deepEqual([updated.check.ok, updated.baselineUpdated], [false, true])
+  assert.equal((await check(v3)).check.ok, true)
+
+  const broken = await upload('4', [login], false)
+  const stopped = await check(broken, true)
+  assert.equal(stopped.check.ok, false)
+  assert.equal(stopped.baselineUpdated, false)
+  const put = await call('/v1/workspaces/current/ci/baseline', { method: 'PUT', body: JSON.stringify({ snapshotId: broken }), headers: { 'content-type': 'application/json' } })
+  assert.equal(put.status, 409)
+})
+
+test('CI check: the baseline survives the plan keeping only 2 newer runs', async () => {
+  const { cloud, who } = await uiSetup({ enforcePlans: true })
+  const upload = async (version: string, day: number) =>
+    (await cloud.uploadUiSnapshot(who, uiBody(uiSnap(version, { capturedAt: Date.parse('2026-06-01T00:00:00Z') + day * 86_400_000 })))).id
+  const base = await upload('1', 1)
+  assert.equal((await cloud.ciCheck(who, { snapshotId: base })).baselineUpdated, true)
+  for (const day of [2, 3, 4]) await upload(String(day), day)
+  const kept = (await cloud.listUiSnapshots(who, { packageName: 'com.demo.shop', flowName: 'checkout' })).snapshots.map((row) => row.versionName)
+  assert.ok(kept.includes('1'), kept.join())
+  assert.equal((await cloud.getCiBaseline(who, 'com.demo.shop', 'checkout')).baseline?.id, base)
 })
 
 test('UI snapshots are refused without R2, never stored in D1', async () => {
