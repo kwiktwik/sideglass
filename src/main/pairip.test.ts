@@ -253,19 +253,23 @@ test('launchProtectionNotes reports PairIP, Play Integrity and hook state', () =
   assert.deepEqual(launchProtectionNotes(noProtections(), { hooked: false, hooksEnabled: true }), [])
 })
 
-test('installedProtections inspects the base APK and caches it per app version', async () => {
+test('installedProtections inspects the base APK and the ABI split, and caches them per app version', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sg-pairip-'))
   try {
-    const apk = join(dir, 'base.apk')
-    const zip = makeZip({
-      'AndroidManifest.xml': Buffer.from('com.pairip.application.Application'),
-      'classes.dex': fakeDex([
-        { descriptor: 'Lcom/pairip/application/Application;', superclass: 'Lcom/example/Real;' },
-        { descriptor: 'Lcom/pairip/licensecheck/LicenseClient;' },
-      ]),
-      'lib/arm64-v8a/libpairipcore.so': Buffer.from('ELF'),
-    })
-    writeFileSync(apk, zip)
+    const base = join(dir, 'base.apk')
+    const split = join(dir, 'split.apk')
+    writeFileSync(
+      base,
+      makeZip({
+        'AndroidManifest.xml': Buffer.from('com.pairip.application.Application'),
+        'classes.dex': fakeDex([
+          { descriptor: 'Lcom/pairip/application/Application;', superclass: 'Lcom/example/Real;' },
+          { descriptor: 'Lcom/pairip/licensecheck/LicenseClient;' },
+        ]),
+      }),
+    )
+    // The native library is only in the ABI split, which is where a Play install puts it.
+    writeFileSync(split, makeZip({ 'lib/arm64-v8a/libpairipcore.so': Buffer.from('ELF') }))
 
     let version = '7'
     let pulls = 0
@@ -282,7 +286,8 @@ test('installedProtections inspects the base APK and caches it per app version',
       exec: async (args: string[]) => {
         if (args[0] === 'pull') {
           pulls++
-          copyFileSync(apk, args[2])
+          const remote = String(args[1])
+          copyFileSync(remote.endsWith('/split_config.arm64_v8a.apk') ? split : base, args[2])
         }
         return ''
       },
@@ -292,18 +297,74 @@ test('installedProtections inspects the base APK and caches it per app version',
     assert.equal(first.pairipWrapper, true)
     assert.equal(first.pairipLicense, true)
     assert.equal(first.pairipNative, true)
-    assert.equal(pulls, 1)
+    assert.equal(pulls, 2)
 
     const second = await installedProtections(adb, 'com.example', join(dir, 'data'))
     assert.deepEqual(second, first)
-    assert.equal(pulls, 1)
+    assert.equal(pulls, 2)
 
     version = '8'
     const updated = await installedProtections(adb, 'com.example', join(dir, 'data'))
     assert.equal(updated.pairipWrapper, true)
+    assert.equal(updated.pairipNative, true)
+    assert.equal(pulls, 4)
+
+    assert.equal((await detectApkFileProtections(base)).pairipWrapper, true)
+    assert.equal((await detectApkFileProtections(base)).pairipNative, false)
+    assert.equal((await detectApkFileProtections(split)).pairipNative, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('installedProtections does not cache a read that missed a split', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-pairip-miss-'))
+  try {
+    const base = join(dir, 'base.apk')
+    const split = join(dir, 'split.apk')
+    writeFileSync(
+      base,
+      makeZip({
+        'classes.dex': fakeDex([{ descriptor: 'Lcom/pairip/licensecheck/LicenseClient;' }]),
+      }),
+    )
+    writeFileSync(split, makeZip({ 'lib/arm64-v8a/libpairipcore.so': Buffer.from('ELF') }))
+
+    let failSplit = true
+    let pulls = 0
+    const adb = {
+      shell: async (command: string) => {
+        if (command.startsWith('dumpsys package')) {
+          return '  versionCode=1\n  versionName=1\n  lastUpdateTime=2026-01-01\n  codePath=/data/app/x\n'
+        }
+        if (command.startsWith('pm path')) {
+          return 'package:/data/app/x/base.apk\npackage:/data/app/x/split_config.arm64_v8a.apk\n'
+        }
+        return ''
+      },
+      exec: async (args: string[]) => {
+        if (args[0] !== 'pull') return ''
+        pulls++
+        const remote = String(args[1])
+        if (remote.endsWith('/split_config.arm64_v8a.apk')) {
+          if (failSplit) throw new Error('pull failed')
+          copyFileSync(split, args[2])
+        } else {
+          copyFileSync(base, args[2])
+        }
+        return ''
+      },
+    } as unknown as Adb
+
+    const missed = await installedProtections(adb, 'com.example', join(dir, 'data'))
+    assert.equal(missed.pairipLicense, true)
+    assert.equal(missed.pairipNative, false)
     assert.equal(pulls, 2)
 
-    assert.equal((await detectApkFileProtections(apk)).pairipWrapper, true)
+    failSplit = false
+    const recovered = await installedProtections(adb, 'com.example', join(dir, 'data'))
+    assert.equal(recovered.pairipNative, true)
+    assert.equal(pulls, 4)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

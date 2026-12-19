@@ -628,9 +628,10 @@ export class Session extends EventEmitter {
     if (!isPackageName(pkg)) throw new Error(`Invalid package name: ${pkg}`)
     const adb = this.requireAdb()
     const notes: string[] = []
-    // dumpsys lists permissions/components, not dex or bundled libraries: inspect the cached
-    // base APK too so PairIP wrappers and Play Integrity are seen. This needs no root — `pm path`
-    // plus `adb pull` of base.apk works on an unrooted phone — and falls back to the dump on failure.
+    // dumpsys lists permissions/components, not dex or bundled libraries: inspect every
+    // installed APK (base and splits) so PairIP wrappers and Play Integrity are seen.
+    // This needs no root — `pm path` plus `adb pull` works on an unrooted phone — and falls
+    // back to the dump on failure.
     const dump = await adb.shell(`dumpsys package ${pkg}`).catch(() => '')
     const protections = await installedProtections(adb, pkg, this.dataDir, dump).catch(() =>
       detectProtectionsFromDump(dump),

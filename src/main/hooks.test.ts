@@ -136,4 +136,8 @@ test('native PairIP property, path, directory and tracer checks are masked in th
   assert.match(AGENT_SOURCE, /arm\(globalExport\('fstatat'\), ptr\(6\)\)/)
   assert.match(AGENT_SOURCE, /arm\(globalExport\('opendir'\), ptr\(8\)\)/)
   assert.match(AGENT_SOURCE, /arm\(globalExport\('readdir'\), ptr\(7\)\)/)
+  assert.equal(AGENT_SOURCE.includes('VERSION_SPOOF'), false)
+  assert.equal(AGENT_SOURCE.includes('SDK_INT: 35'), false)
+  assert.equal(AGENT_SOURCE.includes('AP4A.250105.002'), false)
+  assert.match(AGENT_SOURCE, /ro\.build\.version\.sdk\\", \\"33\\"/)
 })
