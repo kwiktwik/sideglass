@@ -14,6 +14,7 @@ import { fetchPlayListing } from './listing'
 import { RELEASE_WINDOW_MS, releaseVersion, suggestApps, watchCallsEndpoint } from './releases'
 import { diffUiSnapshots, validateUiSnapshot, type UiSnapshot } from '../../src/main/ui-snapshot'
 import { imageType, uiChanges, uiComparePath, uiShotKey, uiSnapshotKey, uiSummary, watchMatchesCall, type UiCompareRef } from './ui-changes'
+import { AgentRuns } from './runs'
 import { Phones, type Allowance, type HeartbeatReply, type PhoneHost, type PhoneTokens } from './phones'
 import { assertPublicHost, CREDENTIAL_HEADERS, dnsResolve, makePublicFetch, type HopGuard, type PublicFetch, type Resolver } from './net'
 import type {
@@ -197,6 +198,7 @@ export class CloudService {
   readonly deletionQueue: DeletionQueue | null
   readonly bucket: ExportBucket | null
   readonly phones: Phones
+  readonly runs: AgentRuns
 
   constructor(deps: CloudDeps) {
     if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
@@ -215,6 +217,7 @@ export class CloudService {
     this.cronSecret = deps.cronSecret ?? ''
     this.origin = (deps.origin ?? 'http://localhost:8787').replace(/\/+$/, '')
     this.fetch = deps.fetch ?? ((input, init) => fetch(input, init))
+    this.runs = new AgentRuns(this.store, this.bucket, () => this.now(), (input, init) => this.fetch(input, init), this.phones)
     this.resolve = deps.resolve ?? dnsResolve
     this.outboundFetch = makePublicFetch(deps.outboundFetch ?? deps.fetch ?? ((input, init) => fetch(input, init)), (host) => this.resolve(host))
     this.digest = deps.digest ?? null
@@ -600,6 +603,61 @@ export class CloudService {
     return this.phones.publicKeys()
   }
 
+  // --- agent runs (P4-08 to P4-10) ---
+
+  /** The workspace's MCP URL: only its own API token opens it, and `workspaceId` must be that token's workspace. */
+  private agentCaller(principal: Principal, workspaceId: string): Workspace {
+    if (principal.kind !== 'token') throw new CloudError(401, 'auth', 'Use a workspace API token (sg_live_...) for the MCP URL.')
+    if (principal.workspace.id !== workspaceId) throw new CloudError(404, 'workspace', 'No such workspace.')
+    this.assertLive(principal.workspace)
+    return principal.workspace
+  }
+
+  async agentMcp(principal: Principal, workspaceId: string, request: Request): Promise<Response> {
+    const workspace = this.agentCaller(principal, workspaceId)
+    return this.runs.mcp(workspace, await this.phoneAllowance(workspace), request)
+  }
+
+  async agentUpload(principal: Principal, workspaceId: string, request: Request, name: string): Promise<Response> {
+    const workspace = this.agentCaller(principal, workspaceId)
+    return this.runs.upload(workspace, await this.phoneAllowance(workspace), request, name)
+  }
+
+  listAgentRuns(principal: Principal) {
+    this.assertOwner(principal)
+    return this.runs.list(principal.workspace.id, this.origin)
+  }
+
+  getAgentRun(principal: Principal, id: string) {
+    this.assertOwner(principal)
+    return this.runs.get(principal.workspace.id, id, this.origin)
+  }
+
+  /** Turns the run's share link on or off. The link shows the run to anyone who has it. */
+  shareAgentRun(principal: Principal, id: string, on: boolean) {
+    this.assertOwner(principal)
+    return this.runs.share(principal.workspace.id, id, on, this.origin)
+  }
+
+  async agentRunFile(principal: Principal, id: string, fileId: string): Promise<Response> {
+    this.assertOwner(principal)
+    return this.runs.file(await this.runs.runOf(principal.workspace.id, id), fileId)
+  }
+
+  sharedAgentRun(shareId: string) {
+    return this.runs.shared(shareId, this.origin)
+  }
+
+  async sharedAgentRunFile(shareId: string, fileId: string): Promise<Response> {
+    return this.runs.file(await this.runs.runByShare(shareId), fileId, true)
+  }
+
+  /** The lab hands in a run's capture or video as it ends the phone: authorised by the phone token alone. */
+  async phoneRunFile(authorization: string | null, input: { host: unknown; phone: unknown; kind: string; name: string }, bytes: Uint8Array) {
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
+    return this.runs.receiveFile(token, input, bytes)
+  }
+
   async checkout(principal: Principal, plan: unknown): Promise<{ url: string }> {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
@@ -847,6 +905,7 @@ export class CloudService {
       await this.deleteObjects(`exports/${workspace.id}/`)
       await this.deleteObjects(`snapshots/${workspace.id}/`)
       await this.deleteObjects(`ui/${workspace.id}/`)
+      await this.deleteObjects(`runs/${workspace.id}/`)
       await this.store.eraseWorkspace(workspace.id)
     }
     await this.store.sessions.removeForUser(user.id)
@@ -896,6 +955,17 @@ export class CloudService {
         analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
         // The rows only: the bodies and screenshots stay in R2.
         uiSnapshots: (await this.store.uiSnapshots.list(id)).map(publicUiSnapshot),
+        // Agent runs, apart from watch `runs`: the rows, calls and file details; the bytes stay in R2.
+        agentRuns: await Promise.all(
+          (await this.store.agentRuns.list(id)).map(async ({ id: runId, sessionId, startedAt, shareId }) => ({
+            id: runId,
+            sessionId,
+            startedAt,
+            shared: shareId !== null,
+            events: (await this.store.agentRuns.events.list(runId)).map(({ seq, at, tool, args, ok, summary, shotId }) => ({ seq, at, tool, args, ok, summary, shotId })),
+            files: (await this.store.agentRuns.files.list(runId)).map(({ id: fileId, kind, name, contentType, bytes, at }) => ({ id: fileId, kind, name, contentType, bytes, at })),
+          })),
+        ),
         alertChannels: (await this.store.channels.list(id)).map(({ id: channelId, kind, target, createdAt }) => ({ id: channelId, kind, target, createdAt })),
         alertRules: await this.store.rules.list(id),
         apiTokens: (await this.store.tokens.list(id)).map(({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt })),

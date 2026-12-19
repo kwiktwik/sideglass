@@ -375,8 +375,28 @@ export interface UiComparison {
 /** A screenshot, served only to this workspace through the snapshot that names it. */
 export const uiShotUrl = (snapshotId: string, sha256: string) => `${WS}/ui-snapshots/${encodeURIComponent(snapshotId)}/shots/${encodeURIComponent(sha256)}`
 
+export interface AgentRunSummary {
+  id: string
+  startedAt: number
+  status: 'running' | 'ended'
+  endedAt: number | null
+  endReason: string | null
+  minutes: number
+  calls: number
+  failed: number
+  shareUrl: string | null
+}
+
+export interface AgentRunDetail extends AgentRunSummary {
+  events: { seq: number; at: number; tool: string; args?: string; ok: boolean; summary: string; shotId: string | null }[]
+  files: { id: string; kind: 'screenshot' | 'video' | 'capture'; name: string; contentType: string; bytes: number; at: number; url: string }[]
+}
+
 export const api = {
   me: () => request<Me>('/v1/me'),
+  agentRuns: () => request<{ runs: AgentRunSummary[] }>(`${WS}/runs`),
+  agentRun: (id: string) => request<AgentRunDetail>(`${WS}/runs/${encodeURIComponent(id)}`),
+  shareAgentRun: (id: string, on: boolean) => request<AgentRunSummary>(`${WS}/runs/${encodeURIComponent(id)}/share`, { method: on ? 'POST' : 'DELETE' }),
   overview: () => request<Overview>(`${WS}/overview`),
   board: () => request<{ watches: WatchSummary[] }>(`${WS}/board`),
   watch: (id: string) => request<WatchPage>(`${WS}/watches/${encodeURIComponent(id)}`),

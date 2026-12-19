@@ -28,6 +28,11 @@ export interface CloudOptions {
   slots: number[]
   /** Stops the phone's session. */
   stopPhone: (slot: number) => Promise<void>
+  /**
+   * The run's capture and recordings, asked for just before the phone is stopped and wiped, and handed to the worker
+   * (P4-10). Without it nothing is kept. Each file is at most RUN_FILE_MAX bytes.
+   */
+  collect?: (slot: number) => Promise<{ kind: 'capture' | 'video'; name: string; bytes: Uint8Array }[]>
   /** Wipes the phone's lab state and rebuilds its container from the clean image. */
   recycle: (slot: number) => Promise<void>
   log?: (line: string) => void
@@ -107,14 +112,14 @@ export class CloudGate {
   }
 
   /** Is this token allowed to use `slot` for `scope` now? Binds the phone to the session on first use. */
-  async authorize(token: string | null, slot: number, scope: 'ui' | 'mcp'): Promise<Authz> {
+  async authorize(token: string | null, slot: number, scope: 'ui' | 'mcp' | 'any'): Promise<Authz> {
     if (!token) return { ok: false, status: 401, reason: 'no phone token' }
     const check = await verifyPhoneToken(await this.options.publicKeys(), token, this.now())
     if (!check.ok) return { ok: false, status: 401, reason: check.reason }
     const { claims } = check
     if (claims.host !== this.options.hostId) return { ok: false, status: 403, reason: 'token is for another host' }
     if (claims.phone !== slot) return { ok: false, status: 403, reason: 'token is for another phone' }
-    if (claims.scope !== scope) return { ok: false, status: 403, reason: `token does not allow ${scope}` }
+    if (scope !== 'any' && claims.scope !== scope) return { ok: false, status: 403, reason: `token does not allow ${scope}` }
     if (this.isRevoked(claims.jti)) return { ok: false, status: 401, reason: 'revoked' }
     if (this.dirty.has(slot)) return { ok: false, status: 503, reason: 'phone is being reset' }
     const now = this.now()
@@ -183,12 +188,31 @@ export class CloudGate {
     const state = this.bound.get(slot)
     if (!state) return
     this.log(`phone ${slot} ending (${reason})`)
+    // The record of the run goes to the worker while the phone still holds it; a failure here never keeps the phone.
+    await this.handIn(state).catch((error: Error) => this.log(`phone ${slot}: could not hand in the run files: ${error.message}`))
     this.bound.delete(slot)
     // Refused from here on, even though the same token (and cookie) is still valid and the rebuilt phone is free.
     this.revoked.set(state.claims.jti, this.now() + 24 * 3600_000)
     this.dirty.add(slot)
     this.unreported.set(slot, { state, reason })
     await this.rebuild(slot)
+  }
+
+  private async handIn(state: Bound): Promise<void> {
+    if (!this.options.api || !this.options.collect) return
+    const slot = state.claims.phone
+    const files = await this.options.collect(slot)
+    for (const file of files) {
+      const query = new URLSearchParams({ host: this.options.hostId, phone: String(slot), kind: file.kind, name: file.name })
+      const res = await this.doFetch(`${this.options.api.replace(/\/+$/, '')}/cloud/run-file?${query}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${state.token}`, 'content-type': 'application/octet-stream' },
+        body: file.bytes as BodyInit,
+      })
+      // 404: this phone was not an agent run (a person's window); nothing to keep.
+      if (res.status === 404) return
+      if (!res.ok) this.log(`phone ${slot}: the worker refused ${file.name} (${res.status})`)
+    }
   }
 
   /** Slots that are not usable: being rebuilt, or whose rebuild failed. */

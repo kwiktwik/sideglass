@@ -395,3 +395,36 @@ export interface UiSnapshotRow {
   r2Key: string
   shots: string[]
 }
+
+/** One agent run on a cloud phone (P4-10). */
+export interface AgentRun {
+  id: string
+  workspaceId: string
+  sessionId: string
+  startedAt: number
+  shareId: string | null
+}
+
+export interface AgentRunEvent {
+  runId: string
+  seq: number
+  workspaceId: string
+  at: number
+  tool: string
+  args: string
+  ok: boolean
+  summary: string
+  shotId: string | null
+}
+
+export interface AgentRunFile {
+  id: string
+  runId: string
+  workspaceId: string
+  kind: 'screenshot' | 'video' | 'capture'
+  name: string
+  contentType: string
+  bytes: number
+  at: number
+  r2Key: string
+}

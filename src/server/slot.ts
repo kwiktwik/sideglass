@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, extname, join, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type WebSocket from 'ws'
 import { Controller, type Host } from '../main/controller'
+import { toHar } from '../main/har'
 import { summarize } from '../main/proxy'
 import type { ArtifactStore } from '../main/mcp'
 import type { VideoPacket } from '../shared'
@@ -96,6 +97,11 @@ export class Slot implements Host {
     private readonly log: (line: string) => void,
     /** More folders whose files agents may name by path (SIDEGLASS_FILES), besides uploads and downloads. */
     private readonly fileDirs: string[] = [],
+    /**
+     * Cloud phones: an agent names a file only by the id of an upload to this session (P4-09). It can never
+     * name a path, not even inside this phone's own folders, and SIDEGLASS_FILES does not apply.
+     */
+    private readonly uploadsOnly = false,
   ) {
     this.dataDir = join(home, 'slots', String(slot))
     this.uploadsDir = join(this.dataDir, 'uploads')
@@ -263,7 +269,12 @@ export class Slot implements Host {
       await write(target.path)
       return { path: target.name, url: target.url }
     },
-    localFiles: (given) => given.map((item) => (FILE_ID.test(item) ? this.resolveFiles([item])[0] : this.allowedPath(item))),
+    localFiles: (given) =>
+      given.map((item) => {
+        if (FILE_ID.test(item)) return this.resolveFiles([item])[0]
+        if (this.uploadsOnly) throw new Error(`Name a file by the id an upload returned (POST ${this.base}upload?name=<file>), not by a path.`)
+        return this.allowedPath(item)
+      }),
   }
 
   /** A file an agent named by path: only inside this slot's uploads, downloads or SIDEGLASS_FILES. Links are followed first. */
@@ -286,6 +297,44 @@ export class Slot implements Host {
       throw new Error(`The lab only opens uploaded files. Upload it first (POST ${this.base}upload?name=<file>) and pass the id it returns.`)
     }
     return real
+  }
+
+  /**
+   * What an agent run leaves behind, taken just before the phone is wiped (cloud phones): the capture as a HAR file
+   * and any screen recording, a running one stopped first. Each is at most `max` bytes (a bigger one is left out).
+   */
+  async runFiles(max: { capture: number; video: number }): Promise<{ kind: 'capture' | 'video'; name: string; bytes: Buffer }[]> {
+    const files: { kind: 'capture' | 'video'; name: string; bytes: Buffer }[] = []
+    const session = this.controller.session
+    if (session) {
+      try {
+        if (session.recordingState()?.recording) {
+          const extension = session.recordingState()?.extension ?? 'webm'
+          const video = await session.stopRecording()
+          if (statSync(video).size <= max.video) files.push({ kind: 'video', name: `run.${extension}`, bytes: readFileSync(video) })
+          rmSync(video, { force: true })
+        }
+      } catch {
+        // No recording to keep.
+      }
+      if (session.proxy.exchanges.size || session.timeline.inputs.length) {
+        const har = Buffer.from(JSON.stringify(toHar([...session.proxy.exchanges.values()], session.timeline.inputs)))
+        if (har.length <= max.capture) files.push({ kind: 'capture', name: 'capture.har', bytes: har })
+      }
+    }
+    // Recordings an agent already saved with stop_recording.
+    for (const entry of readdirSync(this.downloadsDir)) {
+      try {
+        const dir = join(this.downloadsDir, entry)
+        for (const name of readdirSync(dir)) {
+          if (!/\.(webm|mp4)$/i.test(name) || statSync(join(dir, name)).size > max.video) continue
+          files.push({ kind: 'video', name, bytes: readFileSync(join(dir, name)) })
+        }
+      } catch {
+        // Not a folder, or already gone.
+      }
+    }
+    return files
   }
 
   /** Drop uploads and downloads older than a day. */

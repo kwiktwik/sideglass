@@ -18,9 +18,9 @@ export function Shell({ children }: { children: ReactNode }) {
   const current = section(route, search)
   const [menuOpen, setMenuOpen] = useState(false)
   // A new screen closes the phone menu.
-  const where = `${current}:${route.screen === 'watch' || route.screen === 'app' ? route.id : ''}`
+  const where = `${current}:${route.screen === 'watch' || route.screen === 'app' || route.screen === 'run' ? route.id : ''}`
   useEffect(() => setMenuOpen(false), [where])
-  const label = route.screen === 'watch' ? 'Watch' : route.screen === 'app' ? 'App' : NAV.find((item) => item.section === current)?.label
+  const label = route.screen === 'watch' ? 'Watch' : route.screen === 'app' ? 'App' : route.screen === 'run' ? 'Agent run' : NAV.find((item) => item.section === current)?.label
   useEffect(() => {
     document.title = label ? `${label} · Sideglass Cloud` : 'Sideglass Cloud'
   }, [label])

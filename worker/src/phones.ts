@@ -180,19 +180,28 @@ export class Phones {
   }
 
   /**
-   * The lab's heartbeat. The token is the credential: it must verify and match the host and slot it names.
-   * The reply tells the lab to stop the phone (session ended or revoked, workspace stopped, minutes used up).
+   * Who a phone token says it is, for the lab's calls: it must verify and match the host and slot it names, and name a
+   * session of that workspace. `late` also takes a token that expired (the lab reports an end or hands in files after one).
    */
-  async heartbeat(token: string, input: { host: unknown; phone: unknown; state: unknown; reason: unknown }, workspaceOf: (id: string) => Promise<{ workspace: Workspace; allowance: Allowance } | null>): Promise<HeartbeatReply> {
+  async authenticate(token: string, input: { host: unknown; phone: unknown }, late: boolean): Promise<{ claims: PhoneClaims; session: PhoneSession }> {
     const signing = await this.signing()
-    // Only the report that a phone ended is taken on an expired token: a phone can outlive its token.
-    const reportingEnd = input.state === 'ended'
-    const check = await verifyPhoneToken([signing.publicX], token, reportingEnd ? this.now() - END_REPORT_GRACE_MS : this.now())
+    const check = await verifyPhoneToken([signing.publicX], token, late ? this.now() - END_REPORT_GRACE_MS : this.now())
     if (!check.ok) throw new CloudError(401, 'token', `Phone token refused: ${check.reason}.`)
     const { claims } = check
     if (claims.host !== input.host || claims.phone !== input.phone) throw new CloudError(403, 'token', 'The token is for another phone.')
     const session = await this.store.phoneSessions.byId(claims.jti)
     if (!session || session.workspaceId !== claims.ws) throw new CloudError(401, 'token', 'Unknown phone session.')
+    return { claims, session }
+  }
+
+  /**
+   * The lab's heartbeat. The token is the credential: it must verify and match the host and slot it names.
+   * The reply tells the lab to stop the phone (session ended or revoked, workspace stopped, minutes used up).
+   */
+  async heartbeat(token: string, input: { host: unknown; phone: unknown; state: unknown; reason: unknown }, workspaceOf: (id: string) => Promise<{ workspace: Workspace; allowance: Allowance } | null>): Promise<HeartbeatReply> {
+    // Only the report that a phone ended is taken on an expired token: a phone can outlive its token.
+    const reportingEnd = input.state === 'ended'
+    const { session } = await this.authenticate(token, input, reportingEnd)
     if (reportingEnd) {
       // The lab has rebuilt the phone: the slot can go to someone else now.
       if (session.endedAt === null) await this.end(session, this.now(), typeof input.reason === 'string' ? input.reason.slice(0, 80) : 'ended by the lab')

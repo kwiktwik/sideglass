@@ -84,7 +84,7 @@ function applyPhoneSpec(slot: Slot, n: number): void {
 }
 
 for (let n = 1; n <= slotCount; n++) {
-  const slot = new Slot(n, home, `/d/${n}/`, (line) => log(`[phone ${n}] ${line}`), fileDirs)
+  const slot = new Slot(n, home, `/d/${n}/`, (line) => log(`[phone ${n}] ${line}`), fileDirs, Boolean(cloudKeys))
   applyPhoneSpec(slot, n)
   slot.controller.init()
   slots.set(n, slot)
@@ -120,6 +120,7 @@ if (cloudKeys) {
     hostId,
     api: process.env.SIDEGLASS_CLOUD_API,
     log,
+    collect: (n) => slots.get(n)?.runFiles({ capture: 25 * 1024 * 1024, video: 50 * 1024 * 1024 }) ?? Promise.resolve([]),
     stopPhone: async (n) => {
       const slot = slots.get(n)
       if (!slot) return
@@ -200,7 +201,7 @@ function phoneToken(req: IncomingMessage): string | null {
 }
 
 /** The per-phone token check for /d/<n>/... paths. Admin access is decided by the caller first. */
-async function phoneAccess(req: IncomingMessage, slotNumber: number, scope: 'ui' | 'mcp'): Promise<Authz> {
+async function phoneAccess(req: IncomingMessage, slotNumber: number, scope: 'ui' | 'mcp' | 'any'): Promise<Authz> {
   if (!cloud) return { ok: false, status: 401, reason: 'Missing or wrong token' }
   return cloud.authorize(phoneToken(req), slotNumber, scope)
 }
@@ -318,7 +319,7 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     return void res.end()
   }
   if (!authorized(req) && phonePath && cloud) {
-    const access = await phoneAccess(req, Number(phonePath[1]), phonePath[2] === '/mcp' ? 'mcp' : 'ui')
+    const access = await phoneAccess(req, Number(phonePath[1]), phonePath[2] === '/mcp' ? 'mcp' : phonePath[2] === '/upload' ? 'any' : 'ui')
     if (!access.ok) return void res.writeHead(access.status, { 'Content-Type': 'text/plain' }).end(access.reason)
     if (req.method !== 'GET' && !sameOrigin(req)) return void res.writeHead(403).end('Cross-site request refused')
   } else if (!authorized(req)) {
@@ -369,7 +370,8 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const id = newId()
     const dir = join(slot.uploadsDir, id)
     mkdirSync(dir)
-    await readUpload(req, join(dir, safeName(url.searchParams.get('name') ?? 'upload')), 4 * 1024 ** 3)
+    // A cloud phone's agent uploads through the worker, which takes 100 MB at most; the lab holds the same line.
+    await readUpload(req, join(dir, safeName(url.searchParams.get('name') ?? 'upload')), cloud ? 100 * 1024 ** 2 : 4 * 1024 ** 3)
     return void res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ id }))
   }
   if (rest === '/stop' && req.method === 'POST') {

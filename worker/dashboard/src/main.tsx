@@ -8,6 +8,7 @@ import { AppDetail } from './screens/AppDetail'
 import { Apps } from './screens/Apps'
 import { Changes } from './screens/Changes'
 import { Overview } from './screens/Overview'
+import { RunDetail, Runs } from './screens/Runs'
 import { WatchDetail } from './screens/WatchDetail'
 import { Watches } from './screens/Watches'
 import { Empty } from './ui'
@@ -30,6 +31,10 @@ function Screen() {
       return <AppDetail key={route.id} id={route.id} />
     case 'alerts':
       return <Alerts />
+    case 'runs':
+      return <Runs />
+    case 'run':
+      return <RunDetail key={route.id} id={route.id} />
     case 'account':
       return <Account />
     default:

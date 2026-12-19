@@ -221,3 +221,64 @@ test('the key list comes from a fixed list or the worker, cached ten minutes', a
   await keys()
   assert.equal(calls, 2)
 })
+
+test('as a phone ends, its capture and recordings go to the worker with the session token, and a failure never keeps the phone (P4-10)', async () => {
+  const key = await newPhoneKey()
+  const signer = await importPhoneKey(key.privateKey)
+  const clock = { t: 1_000_000 }
+  const events: string[] = []
+  const uploads: { url: URL; auth: string | null; bytes: number }[] = []
+  let status = 201
+  const gate = new CloudGate({
+    publicKeys: async () => [key.publicX],
+    slots: [1],
+    hostId: HOST,
+    api: 'https://worker.test',
+    now: () => clock.t,
+    stopPhone: async (n) => void events.push(`stop ${n}`),
+    recycle: async (n) => void events.push(`recycle ${n}`),
+    collect: async (n) => {
+      events.push(`collect ${n}`)
+      return [
+        { kind: 'capture', name: 'capture.har', bytes: new Uint8Array(5) },
+        { kind: 'video', name: 'run.webm', bytes: new Uint8Array(7) },
+      ]
+    },
+    fetch: (async (url: string, init: RequestInit) => {
+      const parsed = new URL(url)
+      if (parsed.pathname === '/cloud/run-file') {
+        uploads.push({ url: parsed, auth: (init.headers as Record<string, string>).authorization, bytes: (init.body as Uint8Array).length })
+        return new Response('{}', { status })
+      }
+      return Response.json({ ok: true })
+    }) as typeof fetch,
+  })
+  await gate.start()
+  events.length = 0
+  const token = await signPhoneToken(signer.sign, { ws: 'ws_a', phone: 1, host: HOST, scope: 'mcp', exp: clock.t + 15 * 60_000, jti: 'ph_run' })
+  assert.equal((await gate.authorize(token, 1, 'any')).ok, true)
+  // Idle: the files are collected and handed in before the phone is stopped and rebuilt.
+  clock.t += 6 * 60_000
+  await gate.tick()
+  assert.deepEqual(events.slice(0, 3), ['collect 1', 'stop 1', 'recycle 1'])
+  assert.deepEqual(uploads.map((u) => [u.url.searchParams.get('kind'), u.url.searchParams.get('name'), u.url.searchParams.get('phone'), u.url.searchParams.get('host'), u.bytes]), [
+    ['capture', 'capture.har', '1', HOST, 5],
+    ['video', 'run.webm', '1', HOST, 7],
+  ])
+  assert.ok(uploads.every((u) => u.auth === `Bearer ${token}`))
+  // A worker that refuses, or a phone with nothing to hand in, still ends and rebuilds the phone.
+  const again = await signPhoneToken(signer.sign, { ws: 'ws_a', phone: 1, host: HOST, scope: 'mcp', exp: clock.t + 15 * 60_000, jti: 'ph_run2' })
+  assert.equal((await gate.authorize(again, 1, 'any')).ok, true)
+  status = 500
+  events.length = 0
+  clock.t += 6 * 60_000
+  await gate.tick()
+  assert.deepEqual(events, ['collect 1', 'stop 1', 'recycle 1'])
+  assert.deepEqual(gate.outOfService(), [])
+})
+
+test('a token of either scope may use a phone for an upload (P4-09)', async () => {
+  const { gate, token } = await setup()
+  assert.equal((await gate.authorize(await token({ scope: 'mcp' }), 1, 'any')).ok, true)
+  assert.equal((await gate.authorize(await token({ scope: 'ui' }), 1, 'any')).ok, true)
+})
