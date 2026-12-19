@@ -10,7 +10,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { z } from 'zod'
 import type { Controller } from './controller'
-import { toHar } from './har'
+import { fromHar, toHar } from './har'
+import { mocksFromExchanges } from './mocks'
 import { publicExchange, summarize, type Exchange, type ExchangeSummary } from './proxy'
 import { presentBody } from './protobody'
 import { presentFrames } from './ws-frames'
@@ -27,6 +28,7 @@ import { versionDiffJson, versionDiffMarkdown, versionDiffName } from './version
 import { profileJson, profileMarkdown, profileName } from './app-profile'
 import { reportMarkdown, reportName, reportPdf } from './report-export'
 import { describeMap } from './screen-map'
+import { diffUiSnapshots, renderUiDiff, validateUiSnapshot } from './ui-snapshot'
 import { parseUiDump, type UiNode } from './ui-dump'
 
 /** Where an agent's recordings and HAR files go, and the link to fetch them (lab server only). */
@@ -271,10 +273,15 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
 
   server.registerTool(
     'stop_phone',
-    { description: 'Stop the capture phone and its capture. The next start_phone boots it again.' },
-    () =>
+    {
+      description:
+        'Stop the capture phone and its capture. Refuses while a capture is running, because that restarts capture for every agent on this phone. Pass force true only when Sideglass is stuck.',
+      inputSchema: { force: z.boolean().optional() },
+    },
+    ({ force }) =>
       guarded(async () => {
         const current = controller.session
+        if (current && !force) return fail('Capture is running. Pass force true only when Sideglass is stuck.')
         controller.session = null
         await current?.stop(8_000)
         return text('Stopped.')
@@ -630,6 +637,50 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
   )
 
   server.registerTool(
+    'mocks_from_capture',
+    {
+      description:
+        'Add a proxy mock for each captured read (status, content type, redacted body). Writes are not mocked; the result lists them as handlers. ' +
+        'With no hars, uses the requests in this session. With hars, uses those HAR files.',
+      inputSchema: { hars: z.array(z.string()).optional().describe('HAR files. Omit to use the current session.') },
+    },
+    ({ hars }) =>
+      guarded(() => {
+        const s = session()
+        const exchanges = hars?.length
+          ? hars.flatMap((file) => fromHar(readFileSync(artifacts.localFiles([file])[0], 'utf8')))
+          : [...s.proxy.exchanges.values()]
+        const plan = mocksFromExchanges(exchanges)
+        const have = new Set(s.listRules().map((rule) => rule.pattern))
+        const added = []
+        for (const mock of plan.mocks) {
+          if (have.has(mock.pattern)) continue
+          s.addRule({ kind: 'mock', pattern: mock.pattern, status: mock.status, body: mock.body, contentType: mock.contentType })
+          have.add(mock.pattern)
+          added.push(mock.pattern)
+        }
+        return text({ added, handlers: plan.handlers })
+      }),
+  )
+
+  server.registerTool(
+    'ui_diff',
+    {
+      description: 'Diff two UI snapshot JSON files and return the markdown report. The files are the ones the ui-snapshot runner writes.',
+      inputSchema: {
+        before: z.string().describe('Path of the earlier snapshot JSON'),
+        after: z.string().describe('Path of the later snapshot JSON'),
+      },
+    },
+    ({ before, after }) =>
+      guarded(() => {
+        const [earlier, later] = artifacts.localFiles([before, after])
+        const read = (file: string) => validateUiSnapshot(JSON.parse(readFileSync(file, 'utf8')))
+        return text(renderUiDiff(diffUiSnapshots(read(earlier), read(later))))
+      }),
+  )
+
+  server.registerTool(
     'timeline',
     { description: 'Recent taps, swipes and typing, each with the requests that followed within two seconds.', inputSchema: { limit: z.number().optional() } },
     ({ limit }) =>
@@ -751,14 +802,16 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     'block_quic',
     {
       description:
-        'Reject HTTP/3 (UDP 443) on the rooted phone so apps fall back to HTTP/2 over TCP and their calls are captured. On by default at start; pass block=false to allow QUIC again. Returns the state; "unavailable" means the phone kernel has no iptables filter table.',
+        'Block HTTP/3 (UDP 443) on the rooted phone so apps fall back to HTTP/2 over TCP and their calls are captured. Uses REJECT, or DROP when this iptables has no --reject-with. On by default at start; pass block=false to allow QUIC again. "unavailable" means neither rule could be installed.',
       inputSchema: { block: z.boolean().optional().describe('Default true') },
     },
     ({ block }) => guarded(async () => text(await session().setQuicBlocked(block ?? true))),
   )
 
-  server.registerTool('start_recording', { description: 'Start recording the phone screen to a video.' }, () =>
-    guarded(async () => text(await session().startRecording())),
+  server.registerTool(
+    'start_recording',
+    { description: 'Start recording the phone screen to a video. The result includes limitS: the phone stops the file itself after that many seconds.' },
+    () => guarded(async () => text(await session().startRecording())),
   )
 
   server.registerTool('stop_recording', { description: 'Stop the screen recording and save the video. Returns its path or download link.' }, () =>
@@ -774,7 +827,10 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     }),
   )
 
-  server.registerTool('export_har', { description: 'Save every captured request (and the input timeline) as a HAR file.' }, () =>
+  server.registerTool(
+    'export_har',
+    { description: 'Save every captured request (and the input timeline) as a HAR file. Tokens, emails, and phone numbers in the file are replaced.' },
+    () =>
     guarded(async () => {
       const s = session()
       const har = JSON.stringify(toHar([...s.proxy.exchanges.values()], s.timeline.inputs), null, 2)

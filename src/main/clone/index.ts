@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { webcrypto } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { platform } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { X509CertificateGenerator } from '@peculiar/x509'
 import type { Adb } from '../adb'
@@ -51,18 +51,54 @@ interface BuildTools {
   apksigner: string
 }
 
-function findBuildTools(sdk: Sdk): BuildTools | null {
-  const dir = join(sdk.root, 'build-tools')
-  if (!existsSync(dir)) return null
+/** SDK roots that can hold build-tools, including a version directory that is already on PATH. */
+export function buildToolSearchRoots(sdkRoot: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const roots: string[] = []
+  const add = (root: string | undefined) => {
+    const trimmed = root?.trim()
+    if (trimmed && !roots.includes(trimmed)) roots.push(trimmed)
+  }
+  add(sdkRoot)
+  add(env.ANDROID_HOME)
+  add(env.ANDROID_SDK_ROOT)
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH'
+  for (const dir of (env[pathKey] ?? '').split(delimiter)) {
+    if (basename(dirname(dir)) === 'build-tools') add(dirname(dirname(dir)))
+  }
+  return roots
+}
+
+export function findBuildToolsIn(
+  root: string,
+  exists: (path: string) => boolean = existsSync,
+  list: (path: string) => string[] = (dir) => readdirSync(dir),
+): BuildTools | null {
+  if (!root) return null
+  const dir = join(root, 'build-tools')
+  if (!exists(dir)) return null
   const exe = (n: string) => (platform() === 'win32' ? `${n}.exe` : n)
-  const versions = readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+  let versions: string[]
+  try {
+    versions = list(dir)
+  } catch {
+    return null
+  }
+  versions.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
   for (const v of versions) {
     const tools = {
       aapt2: join(dir, v, exe('aapt2')),
       zipalign: join(dir, v, exe('zipalign')),
       apksigner: join(dir, v, platform() === 'win32' ? 'apksigner.bat' : 'apksigner'),
     }
-    if (Object.values(tools).every((p) => existsSync(p))) return tools
+    if (Object.values(tools).every((p) => exists(p))) return tools
+  }
+  return null
+}
+
+function findBuildTools(sdk: Sdk): BuildTools | null {
+  for (const root of buildToolSearchRoots(sdk.root)) {
+    const tools = findBuildToolsIn(root)
+    if (tools) return tools
   }
   return null
 }

@@ -1,11 +1,12 @@
 import type { Exchange } from './proxy'
+import { redactHeader, redactText, redactUrl } from './redact'
 import type { PhoneInput } from './timeline'
 
 type Headers = Record<string, string | string[] | undefined>
 
 const pairs = (h: Headers | undefined) =>
   Object.entries(h ?? {}).flatMap(([name, v]) =>
-    v === undefined ? [] : (Array.isArray(v) ? v : [v]).map((value) => ({ name, value })),
+    v === undefined ? [] : (Array.isArray(v) ? v : [v]).map((value) => ({ name, value: redactHeader(name, value) })),
   )
 
 /** HAR 1.2, so captures open in Chrome DevTools, Charles, Insomnia and friends. */
@@ -18,13 +19,13 @@ export function toHar(exchanges: Exchange[], inputs: PhoneInput[] = []): object 
         inputs: inputs.map(({ id, at, device, kind, label }) => ({ id, at, device, kind, label })),
       },
       entries: exchanges.map((e) => {
-        const url = new URL(e.url)
+        const url = new URL(redactUrl(e.url))
         return {
           startedDateTime: new Date(e.startedAt).toISOString(),
           time: e.durationMs ?? 0,
           request: {
             method: e.method,
-            url: e.url,
+            url: redactUrl(e.url),
             httpVersion: `HTTP/${e.httpVersion}`,
             headers: pairs(e.requestHeaders),
             queryString: [...url.searchParams].map(([name, value]) => ({ name, value })),
@@ -32,7 +33,7 @@ export function toHar(exchanges: Exchange[], inputs: PhoneInput[] = []): object 
             headersSize: -1,
             bodySize: e.requestBodySize,
             ...(e.requestBody
-              ? { postData: { mimeType: String(e.requestHeaders['content-type'] ?? ''), text: e.requestBody } }
+              ? { postData: { mimeType: String(e.requestHeaders['content-type'] ?? ''), text: redactText(e.requestBody) } }
               : {}),
           },
           response: {
@@ -41,7 +42,7 @@ export function toHar(exchanges: Exchange[], inputs: PhoneInput[] = []): object 
             httpVersion: `HTTP/${e.httpVersion}`,
             headers: pairs(e.responseHeaders),
             cookies: [],
-            content: { size: e.responseBodySize ?? 0, mimeType: e.contentType ?? '', text: e.responseBody ?? '' },
+            content: { size: e.responseBodySize ?? 0, mimeType: e.contentType ?? '', text: redactText(e.responseBody ?? '') },
             redirectURL: '',
             headersSize: -1,
             bodySize: e.responseBodySize ?? -1,
