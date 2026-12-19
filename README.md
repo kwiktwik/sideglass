@@ -352,19 +352,25 @@ On Sideglass Cloud (Pro and Team) a flow is saved with `POST /v1/workspaces/curr
 
 ### CI regression check
 
-`pnpm ci-check --snapshot out/v2/snapshot.json` uploads a run and judges it against the baseline of its package and flow in Sideglass Cloud (token in `SIDEGLASS_API_TOKEN`, a workspace API token; `--server` or `SIDEGLASS_SERVER` for another address). It exits **1** when a call the baseline made is missing, when a call both runs saw has a different response shape (field names and types, never values), or when the flow stopped early; **0** otherwise; **2** when the check could not run (bad token, server down), so an outage is not read as a regression. A call only the new run makes is listed, not failed. The first run of a flow becomes its baseline. `--update-baseline` makes the run the baseline after judging it (do it on `main`), and `PUT /v1/workspaces/current/ci/baseline {snapshotId}` does the same from the dashboard's API; a run that stopped early is never a baseline, and the baseline is kept when the plan prunes older runs.
+`pnpm ci-check --apk app.apk --flow "Sign in"` runs a saved flow on a Sideglass Cloud phone with that build and judges its API calls against the flow's baseline (token in `SIDEGLASS_API_TOKEN`, a workspace API token; `--server` or `SIDEGLASS_SERVER` for another address). It uploads the APK with a run of the flow (`POST /v1/workspaces/current/flows/:id/runs`, the APK as the body, up to 100 MB); a lab's flow runner takes the run on a free cloud phone, installs that build instead of the app from F-Droid, plays the flow and records each step's calls with their response shapes; the job waits for the run (up to 45 minutes, queue included), then judges the snapshot it uploaded. `--flow-file flows/sign-in.json` saves the flow from the repository under that name first (created, or the saved one updated). The run is billed as phone minutes like any flow run, so the workspace needs Pro or Team and minutes left.
 
-On a pull request the verdict is posted as one comment (edited in place on the next run) with the differences and a link to the run. In GitHub Actions, after the job recorded `out/v2/snapshot.json`:
+It exits **1** when a call the baseline made is missing, when a call both runs saw has a different response shape (field names and types, never values), or when the flow stopped early; **0** otherwise; **2** when the check could not run (bad token, server down, no saved flow by that name, a run that recorded nothing, such as a build that did not install), so an outage is not read as a regression. A call only the new run makes is listed, not failed. The first run of a flow becomes its baseline. `--update-baseline` makes the run the baseline after judging it (do it on `main`); the UI tab of the app page shows the flow's baseline and has **Make this run the baseline** for the selected run (`PUT /v1/workspaces/current/ci/baseline {snapshotId}`). A run that stopped early is never a baseline, and the baseline is kept when the plan prunes older runs.
+
+`pnpm ci-check --snapshot out/v2/snapshot.json` judges a run a job already recorded with `pnpm ui-snapshot run` on its own device instead.
+
+On a pull request the verdict is posted as one comment (edited in place on the next run) with the differences and a link to the run. In GitHub Actions, after the job built the APK:
 
 ```yaml
 - uses: kwiktwik/sideglass@main
   with:
-    snapshot: out/v2/snapshot.json
+    apk: app/build/outputs/apk/release/app-release.apk
+    flow: Sign in
+    flow-file: flows/sign-in.json   # optional
     api-token: ${{ secrets.SIDEGLASS_API_TOKEN }}
     update-baseline: ${{ github.ref == 'refs/heads/main' }}
 ```
 
-Shapes come from runs that recorded responses; a call without a shape is compared by its method, host and path only. Building the APK and running the flow on a cloud phone from the same job depends on the flow-replay runner (KWIK-1144) and is not part of this check yet.
+`snapshot:` takes the place of `apk`/`flow` for a run the job recorded itself. Shapes come from runs that saw the responses; a call without a shape is compared by its method, host and path only.
 
 ## Lab server
 

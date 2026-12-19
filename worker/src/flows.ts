@@ -201,10 +201,10 @@ export class Flows {
   }
 
   /** Queues a run now. The caller has already checked the plan and the minutes left. */
-  async queue(workspace: Workspace, id: string, scheduled: boolean): Promise<FlowRunRow> {
+  async queue(workspace: Workspace, id: string, scheduled: boolean, runId = randomId('frn')): Promise<FlowRunRow> {
     const row = await this.must(workspace.id, id)
     const run: FlowRunRow = {
-      id: randomId('frn'),
+      id: runId,
       workspaceId: workspace.id,
       flowId: row.id,
       status: 'queued',
@@ -266,7 +266,7 @@ export class Flows {
   async claim(deps: {
     allowanceOf: (workspaceId: string) => Promise<{ allowed: boolean; reason: string } | null>
     openPhone: (workspace: Workspace) => Promise<PhoneTokens>
-  }): Promise<{ run: ReturnType<typeof publicRun>; flow: Flow; secrets: Record<string, string>; phone: PhoneTokens } | null> {
+  }): Promise<{ run: ReturnType<typeof publicRun>; workspaceId: string; flow: Flow; secrets: Record<string, string>; phone: PhoneTokens } | null> {
     for (const run of await this.store.flowRuns.queued(50)) {
       const now = this.now()
       const workspace = await this.store.workspaces.byId(run.workspaceId)
@@ -298,7 +298,7 @@ export class Flows {
       }
       const playing: FlowRunRow = { ...started, sessionId: phone.id }
       await this.store.flowRuns.put(playing)
-      return { run: publicRun(playing), flow: row.flow as Flow, secrets: await this.openSecrets(workspace, row), phone }
+      return { run: publicRun(playing), workspaceId: workspace.id, flow: row.flow as Flow, secrets: await this.openSecrets(workspace, row), phone }
     }
     return null
   }

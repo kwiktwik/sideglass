@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runCiCheck, type CiRunInput } from './ci-run'
+import { runCiCheck, runCiOnCloudPhone, type CiCloudInput, type CiRunInput } from './ci-run'
 
 const sha = 'a'.repeat(64)
 const snapshot = {
@@ -81,4 +81,82 @@ test('a server refusal exits 2, not 1: the check did not run', async () => {
   const { input } = harness(true)
   const result = await runCiCheck({ ...input, fetch: async () => new Response(JSON.stringify({ error: 'nope' }), { status: 401 }) })
   assert.equal(result.exitCode, 2)
+})
+
+/** A worker with one saved flow; the run queued with the build goes queued -> running -> [end]. */
+function cloudHarness(end: { status: 'passed' | 'failed'; snapshotId: string | null; error?: string }, ok = true, saved = [{ id: 'flw_1', name: 'login', packageName: 'com.demo' }]) {
+  const base = harness(ok)
+  const states = ['running', end.status]
+  const seen: string[] = []
+  const sent: Record<string, { body: unknown; type: string }> = {}
+  const fake: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname.replace('/v1/workspaces/current', '')
+    const method = init?.method ?? 'GET'
+    seen.push(`${method} ${path}`)
+    sent[`${method} ${path}`] = { body: init?.body, type: String((init?.headers as Record<string, string>)['content-type'] ?? '') }
+    const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
+    if (path === '/flows' && method === 'GET') return reply({ flows: saved })
+    if (path === '/flows' && method === 'POST') return reply({ id: 'flw_new', name: 'login', packageName: 'com.demo' }, 201)
+    if (path === '/flows/flw_1' && method === 'PUT') return reply(saved[0])
+    if (/^\/flows\/\w+\/runs$/.test(path)) return reply({ id: 'frn_1', status: 'queued', snapshotId: null, error: null, build: true }, 201)
+    if (path.endsWith('/runs/frn_1')) {
+      const status = states.shift() ?? end.status
+      return reply({ id: 'frn_1', status, snapshotId: status === end.status ? end.snapshotId : null, error: end.error ?? null })
+    }
+    return base.input.fetch(url, init)
+  }
+  const input: CiCloudInput = {
+    server: 'https://cloud.test',
+    token: 'tok',
+    flowName: 'login',
+    apk: new Uint8Array([0x50, 0x4b, 3, 4]),
+    updateBaseline: false,
+    pullRequest: null,
+    fetch: fake,
+    log: () => {},
+    sleep: async () => {},
+  }
+  return { input, seen, sent, ciBody: () => base.bodies['POST /v1/workspaces/current/ci/check'] }
+}
+
+test('cloud phone: the build goes up with a run of the named flow, the job waits for it, then judges the run it captured (P4-25)', async () => {
+  const { input, seen, sent, ciBody } = cloudHarness({ status: 'passed', snapshotId: 'uis_run' }, false)
+  const result = await runCiOnCloudPhone(input)
+  assert.equal(result.exitCode, 1)
+  assert.deepEqual(seen, ['GET /flows', 'POST /flows/flw_1/runs', 'GET /flows/flw_1/runs/frn_1', 'GET /flows/flw_1/runs/frn_1', 'POST /ci/check'])
+  assert.equal(sent['POST /flows/flw_1/runs'].type, 'application/vnd.android.package-archive')
+  assert.deepEqual([...(sent['POST /flows/flw_1/runs'].body as Uint8Array)], [0x50, 0x4b, 3, 4])
+  assert.equal(JSON.parse(ciBody()).snapshotId, 'uis_run')
+  assert.match(result.markdown!, /GET api\.demo\.com \/v1\/feed/)
+})
+
+test('cloud phone: a flow file is saved under the name first, created when there is none', async () => {
+  const flowText = JSON.stringify({ name: 'login', package: 'com.demo', steps: [{ do: 'launch' }] })
+  const update = cloudHarness({ status: 'passed', snapshotId: 'uis_run' })
+  assert.equal((await runCiOnCloudPhone({ ...update.input, flowText })).exitCode, 0)
+  assert.deepEqual(update.seen.slice(0, 3), ['GET /flows', 'PUT /flows/flw_1', 'POST /flows/flw_1/runs'])
+  const create = cloudHarness({ status: 'passed', snapshotId: 'uis_run' }, true, [])
+  assert.equal((await runCiOnCloudPhone({ ...create.input, flowText })).exitCode, 0)
+  assert.deepEqual(create.seen.slice(0, 3), ['GET /flows', 'POST /flows', 'POST /flows/flw_new/runs'])
+})
+
+test('cloud phone: no saved flow, a run that recorded nothing, or a run that never ends exits 2, not 1', async () => {
+  const missing = cloudHarness({ status: 'passed', snapshotId: 'x' }, true, [])
+  const logs: string[] = []
+  assert.equal((await runCiOnCloudPhone({ ...missing.input, log: (line) => logs.push(line) })).exitCode, 2)
+  assert.match(logs.join('\n'), /no saved flow named "login"/)
+
+  const nothing = cloudHarness({ status: 'failed', snapshotId: null, error: 'The build could not be installed: INSTALL_FAILED_OLDER_SDK' })
+  const why: string[] = []
+  assert.equal((await runCiOnCloudPhone({ ...nothing.input, log: (line) => why.push(line) })).exitCode, 2)
+  assert.match(why.join('\n'), /INSTALL_FAILED_OLDER_SDK/)
+
+  const stuck = cloudHarness({ status: 'passed', snapshotId: 'x' })
+  assert.equal((await runCiOnCloudPhone({ ...stuck.input, timeoutMs: -1 })).exitCode, 2)
+})
+
+test('cloud phone: a run that stopped on a step still uploaded its snapshot, so the check judges it', async () => {
+  const { input, ciBody } = cloudHarness({ status: 'failed', snapshotId: 'uis_broken', error: 'step 2 failed' })
+  assert.equal((await runCiOnCloudPhone(input)).exitCode, 0)
+  assert.equal(JSON.parse(ciBody()).snapshotId, 'uis_broken')
 })

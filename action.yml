@@ -1,9 +1,18 @@
 name: Sideglass regression check
-description: Judge a recorded flow run against its baseline in Sideglass Cloud and comment on the pull request.
+description: Run a named flow on a Sideglass Cloud phone with this build, judge its API calls against the baseline, and comment on the pull request.
 inputs:
+  apk:
+    description: Path to the APK the job built. It is installed on a cloud phone and the flow is played on it.
+    default: ''
+  flow:
+    description: The saved flow to run, by name (the Timeline's Save as flow, or `flow-file`).
+    default: ''
+  flow-file:
+    description: A flow JSON in the repository, saved under `flow` before the run (created or updated).
+    default: ''
   snapshot:
-    description: Path to the snapshot.json a `pnpm ui-snapshot run` wrote (its screenshots sit beside it).
-    required: true
+    description: Instead of a cloud phone, the snapshot.json a `pnpm ui-snapshot run` on the job's own device wrote.
+    default: ''
   api-token:
     description: A Sideglass Cloud workspace API token (keep it in a secret).
     required: true
@@ -23,12 +32,23 @@ runs:
       with:
         node-version: 24
     - shell: bash
+      # Every input reaches the script as an environment variable, never pasted into it.
       env:
         SIDEGLASS_API_TOKEN: ${{ inputs.api-token }}
         SIDEGLASS_SERVER: ${{ inputs.server }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        SG_APK: ${{ inputs.apk }}
+        SG_FLOW: ${{ inputs.flow }}
+        SG_FLOW_FILE: ${{ inputs.flow-file }}
+        SG_SNAPSHOT: ${{ inputs.snapshot }}
+        SG_UPDATE_BASELINE: ${{ inputs.update-baseline }}
+        SG_ACTION_PATH: ${{ github.action_path }}
       run: |
-        flags=()
-        [ "${{ inputs.update-baseline }}" = "true" ] && flags+=(--update-baseline)
-        cd "${{ github.action_path }}"
-        npx --yes tsx@4 scripts/ci-check.mts --snapshot "$GITHUB_WORKSPACE/${{ inputs.snapshot }}" "${flags[@]}"
+        args=()
+        [ -n "$SG_APK" ] && args+=(--apk "$GITHUB_WORKSPACE/$SG_APK")
+        [ -n "$SG_FLOW" ] && args+=(--flow "$SG_FLOW")
+        [ -n "$SG_FLOW_FILE" ] && args+=(--flow-file "$GITHUB_WORKSPACE/$SG_FLOW_FILE")
+        [ -n "$SG_SNAPSHOT" ] && args+=(--snapshot "$GITHUB_WORKSPACE/$SG_SNAPSHOT")
+        [ "$SG_UPDATE_BASELINE" = "true" ] && args+=(--update-baseline)
+        cd "$SG_ACTION_PATH"
+        npx --yes tsx@4 scripts/ci-check.mts "${args[@]}"

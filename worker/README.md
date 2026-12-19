@@ -257,8 +257,9 @@ rows (not the bodies or images); account deletion removes `ui/<workspaceId>/` an
 
 ## CI regression check (KWIK-1145)
 
-`pnpm ci-check` and the GitHub Action (`action.yml`, see the root README) judge an uploaded UI snapshot run against its
-flow's baseline. Owner only, refused while suspended. The baseline is a pointer to a snapshot, kept in R2 at
+`pnpm ci-check` and the GitHub Action (`action.yml`, see the root README) judge a UI snapshot run (one a cloud phone
+played with the job's build, or one the job uploaded) against its flow's baseline. The app page's UI tab shows the
+baseline and sets it. Owner only, refused while suspended. The baseline is a pointer to a snapshot, kept in R2 at
 `ui/<workspaceId>/baselines/<package>/<flow>` as `{ snapshotId }`; pruning a flow's older runs never removes it, and a pointer
 to a deleted snapshot reads as no baseline. The comparison is `checkRun` in `src/main/ci-check.ts`: a call the baseline made
 and the run lacks, a changed response shape (field names and types) or an incomplete run fails; a new call is only listed.
@@ -268,6 +269,14 @@ and the run lacks, a changed response shape (field names and types) or an incomp
 | `POST /v1/workspaces/current/ci/check` | `{ snapshotId, updateBaseline? }` for a snapshot uploaded first. Returns `{ check, firstRun, baselineUpdated, baselineId, baselineVersion, versionName, packageName, flow, url }`. With no baseline a complete run becomes it (`firstRun`); with `updateBaseline: true` a complete run becomes it after judging |
 | `GET …/ci/baseline?package=&flow=` | `{ baseline }`: the baseline snapshot's row, or null (400 without both) |
 | `PUT …/ci/baseline` | `{ snapshotId }` makes that snapshot the baseline; 409 for a run that stopped early |
+
+A CI run on a cloud phone is a flow run with a build. `POST …/flows/:id/runs` with an APK body (`content-type:
+application/vnd.android.package-archive`, a `Content-Length` up to 100 MB, else 413) streams it to R2 at
+`builds/<workspaceId>/<runId>.apk` before the run is queued, and returns the run with `build: true`. The lab's claim
+reply then says `build: true`, and the lab fetches it with the run's phone token from `GET /cloud/flow-runs/:id/build`
+and installs it instead of the app from F-Droid. The build is deleted when the run finishes; the hourly cron deletes
+any older than a day (a run still queued then fails on the phone). `GET …/flows/:id/runs/:run` is the one run, for a job
+that waits on it.
 
 ## Alerts (KWIK-1289)
 

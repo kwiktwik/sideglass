@@ -289,6 +289,7 @@ app.post('/cloud/flow-runs/:id/snapshot', async (c) =>
 app.put('/cloud/flow-runs/:id/shots/:sha256', async (c) =>
   json(await cloudOf(c).putFlowRunShot(c.req.header('authorization') ?? null, c.req.param('id'), c.req.param('sha256'), await rawBody(c, UI_SHOT_MAX_BYTES, 'A screenshot can be at most 1 MB.'))),
 )
+app.get('/cloud/flow-runs/:id/build', async (c) => cloudOf(c).flowRunBuild(c.req.header('authorization') ?? null, c.req.param('id')))
 app.post('/cloud/flow-runs/:id/token', async (c) => json(await cloudOf(c).refreshFlowRunToken(c.req.header('authorization') ?? null, c.req.param('id'))))
 app.post('/cloud/flow-runs/:id/finish', async (c) => json(await cloudOf(c).finishFlowRun(c.req.header('authorization') ?? null, c.req.param('id'), await body(c, bodies.object))))
 
@@ -442,7 +443,14 @@ app.post(`${ws}/flows`, async (c) => json(await cloudOf(c).createFlow(who(c), aw
 app.get(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).getFlow(who(c), c.req.param('id'))))
 app.put(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).updateFlow(who(c), c.req.param('id'), await body(c, bodies.object))))
 app.put(`${ws}/flows/:id/schedule`, async (c) => json(await cloudOf(c).scheduleFlow(who(c), c.req.param('id'), await body(c, bodies.object))))
-app.post(`${ws}/flows/:id/runs`, async (c) => json(await cloudOf(c).runFlow(who(c), c.req.param('id')), 201))
+app.post(`${ws}/flows/:id/runs`, async (c) => {
+  // An APK body (the CI check, P4-25) is the build the run installs; it is streamed to R2, never held in memory.
+  const type = c.req.header('content-type') ?? ''
+  const build = type.startsWith('application/vnd.android.package-archive') || type.startsWith('application/octet-stream')
+  const bytes = Number(c.req.header('content-length') ?? 0)
+  return json(await cloudOf(c).runFlow(who(c), c.req.param('id'), build ? { body: c.req.raw.body ?? new Uint8Array(), bytes } : undefined), 201)
+})
+app.get(`${ws}/flows/:id/runs/:run`, async (c) => json(await cloudOf(c).flowRun(who(c), c.req.param('id'), c.req.param('run'))))
 app.get(`${ws}/flows/:id/runs`, async (c) => json(await cloudOf(c).flowRuns(who(c), c.req.param('id'))))
 app.delete(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).removeFlow(who(c), c.req.param('id'))))
 app.post(`${ws}/ui-snapshots`, async (c) => json(await cloudOf(c).uploadUiSnapshot(who(c), await rawBody(c, UI_SNAPSHOT_MAX_BYTES, 'A UI snapshot can be at most 5 MB.')), 201))

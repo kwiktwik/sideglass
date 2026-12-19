@@ -410,6 +410,10 @@ export const api = {
   },
   uiSnapshots: (packageName: string) => request<{ snapshots: UiSnapshotRow[] }>(`${WS}/ui-snapshots?${new URLSearchParams({ package: packageName })}`),
   uiCompare: (from: string, to: string) => request<UiComparison>(`${WS}/ui-snapshots/compare?${new URLSearchParams({ from, to })}`),
+  /** The CI check's baseline of one flow (P4-26), or null before its first run. */
+  ciBaseline: (packageName: string, flow: string) => request<{ baseline: UiSnapshotRow | null }>(`${WS}/ci/baseline?${new URLSearchParams({ package: packageName, flow })}`),
+  /** Makes a run the baseline the CI check compares the next runs with. A run that stopped early is refused. */
+  setCiBaseline: (snapshotId: string) => request<{ baseline: UiSnapshotRow }>(`${WS}/ci/baseline`, { method: 'PUT', body: { snapshotId } }),
   alerts: () => request<AlertsView>(`${WS}/alerts`),
   /** `secret` comes back for a webhook, this once. */
   addChannel: (kind: string, target: string) => request<{ id: string; secret?: string }>(`${WS}/channels`, { method: 'POST', body: { kind, target } }),

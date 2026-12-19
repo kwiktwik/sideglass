@@ -6,7 +6,8 @@ import type { UiComparison } from './api'
 
 // The router listens on window when it loads; the server render needs only a stand-in.
 Object.assign(globalThis, { window: { addEventListener() {} } })
-const { UiSheet } = await import('./screens/AppUi')
+const { BaselineBar, UiSheet } = await import('./screens/AppUi')
+const { api } = await import('./api')
 
 const screen = (id: string, label: string, step: number, shot: string | null, calls: UiComparison['to']['screens'][number]['calls'] = []) => ({ id, activity: `a/.${label}`, label, step, shotSha256: shot, calls })
 const row = (id: string, versionName: string) => ({ id, packageName: 'com.demo.shop', appId: 'app_1', versionName, versionCode: null, flowName: 'checkout', flowSha256: '', capturedAt: 1, receivedAt: 1, screenCount: 2, complete: true, shots: [] })
@@ -48,4 +49,35 @@ test('the UI tab draws both screenshots of a changed screen, its text and call c
   assert.ok(html.includes('No screenshot'))
   assert.ok(html.includes('Cart -&gt; Pay later (tap)') && html.includes('offers: Sale'))
   assert.ok(html.includes('The same (1)'))
+})
+
+test('the UI tab shows the flow\'s CI baseline and offers to make the selected run it, never a run that stopped early (P4-26)', () => {
+  const draw = (baseline: ReturnType<typeof row> | null, run: ReturnType<typeof row>) => renderToStaticMarkup(createElement(BaselineBar, { baseline, run, onSet: () => {} }))
+  const offered = draw(row('uis_1', '4.12.0'), row('uis_2', '4.13.1'))
+  assert.match(offered, /CI baseline: 4\.12\.0/)
+  assert.match(offered, /<button[^>]*>Make this run the baseline<\/button>/)
+  assert.ok(draw(row('uis_2', '4.13.1'), row('uis_2', '4.13.1')).includes('The selected run is the baseline.'))
+  assert.match(draw(null, row('uis_2', '4.13.1')), /none yet/)
+  const broken = draw(null, { ...row('uis_3', '4.14.0'), complete: false })
+  assert.match(broken, /<button[^>]*disabled=""[^>]*>Make this run the baseline<\/button>/)
+  assert.ok(broken.includes('A run that stopped early cannot be the baseline.'))
+})
+
+test('the baseline button calls PUT /ci/baseline with the run, and reads the baseline by package and flow (P4-26)', async () => {
+  const sent: { url: string; method: string; body: unknown }[] = []
+  const saved = globalThis.fetch
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    sent.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined })
+    return new Response(JSON.stringify({ baseline: row('uis_2', '4.13.1') }), { status: 200 })
+  }) as typeof fetch
+  try {
+    assert.equal((await api.setCiBaseline('uis_2')).baseline.id, 'uis_2')
+    await api.ciBaseline('com.demo.shop', 'checkout')
+  } finally {
+    globalThis.fetch = saved
+  }
+  assert.deepEqual(sent, [
+    { url: '/v1/workspaces/current/ci/baseline', method: 'PUT', body: { snapshotId: 'uis_2' } },
+    { url: '/v1/workspaces/current/ci/baseline?package=com.demo.shop&flow=checkout', method: 'GET', body: undefined },
+  ])
 })

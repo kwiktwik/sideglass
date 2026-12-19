@@ -71,6 +71,11 @@ const EXPORT_KEEP_MS = 86_400_000
 /** Largest UI snapshot body (KWIK-1295), and largest screenshot. */
 export const UI_SNAPSHOT_MAX_BYTES = 5 * 1024 * 1024
 export const UI_SHOT_MAX_BYTES = 1024 * 1024
+/** A CI build (P4-25): the APK a run installs on its cloud phone. Workers take request bodies up to 100 MB. */
+export const BUILD_MAX_BYTES = 100 * 1024 * 1024
+/** A build no runner took within a day is deleted; its run then fails on the phone instead of installing it. */
+const BUILD_KEEP_MS = 24 * 60 * 60_000
+const buildKey = (workspaceId: string, runId: string) => `builds/${workspaceId}/${runId}.apk`
 /** With billing off, no flow keeps fewer UI snapshots than this. */
 const UI_KEEP_UNBILLED = 100
 /** An alarm this late is set again by the minute cron, in case setting it failed. */
@@ -169,13 +174,13 @@ export interface DeletionQueue {
 
 /** The slice of an R2 bucket binding the service uses. */
 export interface ExportBucket {
-  put(key: string, value: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>
+  put(key: string, value: string | Uint8Array | ReadableStream, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>
   get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null>
   delete(keys: string | string[]): Promise<void>
   list(options: { prefix: string; cursor?: string }): Promise<{ objects: { key: string; uploaded: Date }[]; truncated: boolean; cursor?: string }>
 }
 
-type Job = 'flows' | 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest' | 'phones'
+type Job = 'builds' | 'flows' | 'billing' | 'purge' | 'listings' | 'watches' | 'alarms' | 'hosts' | 'held alerts' | 'runs' | 'exports' | 'digest' | 'phones'
 
 export class CloudService {
   readonly store: Store
@@ -660,13 +665,47 @@ export class CloudService {
     return { removed: true }
   }
 
-  /** A run on a cloud phone now, billed like a scheduled one. */
-  async runFlow(principal: Principal, id: string) {
+  /**
+   * A run on a cloud phone now, billed like a scheduled one. With [build] (the CI check, P4-25) the run installs that
+   * APK on the phone instead of the app from F-Droid; the build is stored before the run is queued, so a runner never
+   * takes the run without it.
+   */
+  async runFlow(principal: Principal, id: string, build?: { body: ReadableStream | Uint8Array; bytes: number }) {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
     const verdict = await this.flowAllowance(principal.workspace.id)
     if (verdict && !verdict.allowed) throw new CloudError(402, 'minutes', verdict.reason)
-    return publicRun(await this.flows.queue(principal.workspace, id, false))
+    await this.flows.must(principal.workspace.id, id)
+    const runId = randomId('frn')
+    if (build) {
+      if (!this.bucket) throw new CloudError(503, 'storage', 'Builds need R2 storage, which is not set up on this server.')
+      if (!(build.bytes > 0)) throw new CloudError(400, 'build', 'Send the APK as the request body, with its Content-Length.')
+      if (build.bytes > BUILD_MAX_BYTES) throw new CloudError(413, 'size', 'A build can be at most 100 MB.')
+      await this.bucket.put(buildKey(principal.workspace.id, runId), build.body, { httpMetadata: { contentType: 'application/vnd.android.package-archive' } })
+    }
+    return { ...publicRun(await this.flows.queue(principal.workspace, id, false, runId)), build: Boolean(build) }
+  }
+
+  /** One run of a flow, for a CI job that waits on the run it queued. */
+  async flowRun(principal: Principal, flowId: string, runId: string) {
+    this.assertOwner(principal)
+    const run = (await this.flows.runs(principal.workspace.id, flowId)).find((row) => row.id === runId)
+    if (!run) throw new CloudError(404, 'run', 'There is no such run of this flow.')
+    return publicRun(run)
+  }
+
+  /** The build a CI run installs, for the lab that plays the run (with the run's phone token). */
+  async flowRunBuild(authorization: string | null, runId: string): Promise<Response> {
+    const { run } = await this.flowRunOf(authorization, runId)
+    const object = this.bucket ? await this.bucket.get(buildKey(run.workspaceId, run.id)) : null
+    if (!object) throw new CloudError(404, 'build', 'This run has no build, or it was deleted after a day in the queue.')
+    return new Response(object.body, { headers: { 'content-type': 'application/vnd.android.package-archive', 'cache-control': 'private, no-store' } })
+  }
+
+  private async hasBuild(workspaceId: string, runId: string): Promise<boolean> {
+    if (!this.bucket) return false
+    const key = buildKey(workspaceId, runId)
+    return (await this.bucket.list({ prefix: key })).objects.some((object) => object.key === key)
   }
 
   async flowRuns(principal: Principal, flowId: string | undefined) {
@@ -690,7 +729,10 @@ export class CloudService {
       allowanceOf: (workspaceId) => this.flowAllowance(workspaceId),
       openPhone: async (workspace) => this.phones.open(workspace, await this.phoneAllowance(workspace), { host, slots }),
     })
-    return claimed ?? { run: null }
+    if (!claimed) return { run: null }
+    // A CI run (P4-25) installs its build; the lab fetches it with the run's phone token.
+    const { workspaceId, ...reply } = claimed
+    return { ...reply, build: await this.hasBuild(workspaceId, claimed.run.id) }
   }
 
   /** A flow saved on a cloud phone (P4-11): the phone's token says which workspace it goes to, while the phone is open. */
@@ -739,6 +781,7 @@ export class CloudService {
   async finishFlowRun(authorization: string | null, runId: string, input: Record<string, unknown>) {
     const { run, session, principal } = await this.flowRunOf(authorization, runId)
     const { minutes } = await this.phones.close(session.workspaceId, session.id, 'flow run finished')
+    await this.bucket?.delete(buildKey(run.workspaceId, run.id))
     return publicRun(await this.flows.finish(principal.workspace, run, input, minutes))
   }
 
@@ -1503,7 +1546,12 @@ export class CloudService {
     const keep = this.enforcePlans ? limit : Math.max(limit, UI_KEEP_UNBILLED)
     // The CI baseline is never pruned: the check needs it however many newer runs there are.
     const baselineId = flowRows[0] ? await this.ciBaselineId(workspace.id, flowRows[0].packageName, flowRows[0].flowName) : null
-    const doomed = flowRows.filter((item) => item.id !== keepId && item.id !== baselineId).slice(Math.max(keep - 1, 0))
+    // The keep window is counted first; the baseline is then spared from what falls outside it, so a baseline inside
+    // the window does not also keep an older run the plan would drop.
+    const doomed = flowRows
+      .filter((item) => item.id !== keepId)
+      .slice(Math.max(keep - 1, 0))
+      .filter((item) => item.id !== baselineId)
     if (doomed.length) await this.removeUiSnapshots(workspace.id, doomed)
   }
 
@@ -2293,7 +2341,7 @@ export class CloudService {
   async cron(schedule: string, now = this.now()): Promise<{ skipped: boolean }> {
     const jobs: Job[] | undefined = {
       [CRONS.minute]: ['listings', 'held alerts', 'hosts', 'alarms', 'phones', 'flows'] as Job[],
-      [CRONS.hourly]: ['billing', 'purge', 'runs', 'exports'] as Job[],
+      [CRONS.hourly]: ['billing', 'purge', 'runs', 'exports', 'builds'] as Job[],
       [CRONS.weekly]: ['digest'] as Job[],
     }[schedule]
     if (!jobs) {
@@ -2325,6 +2373,7 @@ export class CloudService {
       'held alerts': () => this.flushHeld(now),
       runs: () => this.pruneRuns(now),
       exports: () => this.deleteObjects('exports/', now - EXPORT_KEEP_MS),
+      builds: () => this.deleteObjects('builds/', now - BUILD_KEEP_MS),
       digest: () => (new Date(now).getUTCDay() === 1 ? this.sendDigests(now) : undefined),
     }
     // Each job runs even when an earlier one failed.

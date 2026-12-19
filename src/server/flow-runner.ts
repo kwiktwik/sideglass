@@ -19,6 +19,8 @@ export interface FlowJob {
   runId: string
   flow: Flow
   secrets: Record<string, string>
+  /** A CI run's build (P4-25), downloaded for the run: installed instead of the app from F-Droid. */
+  apk?: Uint8Array
 }
 
 export interface FlowRunnerOptions {
@@ -49,6 +51,8 @@ interface Claim {
   flow?: Flow
   secrets?: Record<string, string>
   phone?: { slot: number; uiToken: string }
+  /** The run installs a build the CI check uploaded (P4-25). */
+  build?: boolean
 }
 
 export class FlowRunner {
@@ -89,7 +93,7 @@ export class FlowRunner {
       }
       const claim = (await res.json()) as Claim
       if (!claim.run || !claim.flow || !claim.phone) return 'idle'
-      await this.runOne({ runId: claim.run.id, flow: claim.flow, secrets: claim.secrets ?? {} }, claim.phone.slot, claim.phone.uiToken)
+      await this.runOne({ runId: claim.run.id, flow: claim.flow, secrets: claim.secrets ?? {} }, claim.phone.slot, claim.phone.uiToken, claim.build === true)
       return 'ran'
     } catch (error) {
       this.log(`flow runs: ${(error as Error).message}`)
@@ -99,7 +103,7 @@ export class FlowRunner {
     }
   }
 
-  private async runOne(job: FlowJob, slot: number, firstToken: string): Promise<void> {
+  private async runOne(job: FlowJob, slot: number, firstToken: string, build = false): Promise<void> {
     const values = Object.values(job.secrets)
     const scrub = (text: string) => scrubSecrets(text, values).slice(0, 500)
     let token = firstToken
@@ -122,6 +126,11 @@ export class FlowRunner {
       })().catch((error: Error) => this.log(`phone ${slot}: keeping the run's phone: ${error.message}`))
     }, this.options.keepAliveMs ?? 60_000)
     try {
+      if (build) {
+        const res = await this.call(path('/build'), token, { method: 'GET' })
+        if (!res.ok) throw new Error(`The run's build could not be fetched (${res.status}).`)
+        job.apk = new Uint8Array(await res.arrayBuffer())
+      }
       const result = await this.options.play(slot, job)
       await this.upload(path, () => token, result)
       const failed = result.failed

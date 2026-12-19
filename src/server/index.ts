@@ -21,9 +21,9 @@
  */
 import { timingSafeEqual } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { WebSocketServer } from 'ws'
@@ -174,7 +174,21 @@ async function playOnSlot(n: number, job: FlowJob): Promise<PlayResult> {
   const adb = session?.device
   if (!session || !adb) throw new Error(`The cloud phone did not start: ${slot.controller.setupLog.at(-1) ?? 'no setup log'}`)
   const pkg = job.flow.package
+  if (job.apk) {
+    // A CI run (P4-25): the build under test, whatever the phone has.
+    const dir = mkdtempSync(join(tmpdir(), 'sg-build-'))
+    try {
+      const file = join(dir, 'build.apk')
+      writeFileSync(file, job.apk)
+      await session.installApk([file]).catch((error: Error) => {
+        throw new Error(`The build could not be installed: ${error.message}`)
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
   const installed = (await adb.shell(`pm list packages ${pkg}`)).split('\n').some((line) => line.trim() === `package:${pkg}`)
+  if (job.apk && !installed) throw new Error(`The build installed, but it is not ${pkg}, the flow's package.`)
   // Cloud phones have no Play Store (P4-04) and start from the clean image, so an app comes from F-Droid or not at all.
   if (!installed) {
     await session.installFromStore(pkg).catch((error: Error) => {

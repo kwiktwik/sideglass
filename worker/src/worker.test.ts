@@ -1771,7 +1771,8 @@ class MemoryBucket implements ExportBucket {
   /** Text objects in `value`; binary ones (screenshots) also keep their `bytes`. */
   objects = new Map<string, { value: string; bytes?: Uint8Array; contentType?: string; uploaded: Date }>()
   constructor(private readonly clock: { now(): number }) {}
-  async put(key: string, value: string | Uint8Array, options?: { httpMetadata?: { contentType?: string } }) {
+  async put(key: string, value: string | Uint8Array | ReadableStream, options?: { httpMetadata?: { contentType?: string } }) {
+    if (value instanceof ReadableStream) value = new Uint8Array(await new Response(value).arrayBuffer())
     const bytes = typeof value === 'string' ? undefined : value
     this.objects.set(key, { value: typeof value === 'string' ? value : '', bytes, contentType: options?.httpMetadata?.contentType, uploaded: new Date(this.clock.now()) })
   }
@@ -2851,6 +2852,7 @@ const ROUTES: Record<string, Isolation> = {
   'POST /cloud/flow-runs/:id/snapshot': 'public',
   'PUT /cloud/flow-runs/:id/shots/:sha256': 'public',
   'POST /cloud/flow-runs/:id/token': 'public',
+  'GET /cloud/flow-runs/:id/build': 'public',
   'POST /cloud/flow-runs/:id/finish': 'public',
   'GET /legal/privacy': 'public',
   'GET /legal/acceptable-use': 'public',
@@ -2954,6 +2956,7 @@ const ROUTES: Record<string, Isolation> = {
   'PUT /v1/workspaces/current/flows/:id/schedule': { byId: 'flow' },
   'POST /v1/workspaces/current/flows/:id/runs': { byId: 'flow' },
   'GET /v1/workspaces/current/flows/:id/runs': { byId: 'flow' },
+  'GET /v1/workspaces/current/flows/:id/runs/:run': { byId: 'flow' },
   'DELETE /v1/workspaces/current/flows/:id': { byId: 'flow' },
   'POST /v1/workspaces/current/ui-snapshots': 'signed-in',
   // CI check (P4-25): the baseline is per workspace, package and flow; the check looks the run id up in the caller's workspace.
@@ -4041,6 +4044,19 @@ test('CI check: the baseline survives the plan keeping only 2 newer runs', async
   assert.equal((await cloud.getCiBaseline(who, 'com.demo.shop', 'checkout')).baseline?.id, base)
 })
 
+test('CI check: a baseline inside the plan\'s keep window does not keep an older run too', async () => {
+  const { cloud, who } = await uiSetup({ enforcePlans: true })
+  const upload = async (version: string, day: number) =>
+    (await cloud.uploadUiSnapshot(who, uiBody(uiSnap(version, { capturedAt: Date.parse('2026-06-01T00:00:00Z') + day * 86_400_000 })))).id
+  await upload('1', 1)
+  const base = await upload('2', 2)
+  await cloud.setCiBaselineTo(who, base)
+  // Free keeps 2: the new run and the baseline, which is the next newest. Run 1 falls out.
+  await upload('3', 3)
+  const kept = (await cloud.listUiSnapshots(who, { packageName: 'com.demo.shop', flowName: 'checkout' })).snapshots.map((row) => row.versionName)
+  assert.deepEqual(kept, ['3', '2'])
+})
+
 test('UI snapshots are refused without R2, never stored in D1', async () => {
   const { cloud, mailer } = setup()
   const who = await cloud.principalFromToken((await signUp(cloud, mailer, 'nobucket@example.com')).token)
@@ -4201,6 +4217,44 @@ test('a due flow queues one run, a lab claims it on its own phone with the secre
   await cloud.phoneHeartbeat(bearer, { host: LAB, phone: 2, state: 'running' })
   assert.equal((await cloud.entitlements(who)).usage.phoneMinutes, 4)
   await assert.rejects(() => cloud.finishFlowRun(bearer, claimed.run.id, { passed: true }), /not running/)
+})
+
+test('a CI run carries its build: stored before the run is queued, fetched by the lab with the run\'s phone token, deleted when it ends (P4-25)', async () => {
+  const { cloud, who } = await runnerSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  const api = await cloud.createToken(who, 'ci')
+  const call = (path: string, init?: RequestInit) => handle(new Request(`https://cloud.test${path}`, { ...init, headers: { authorization: `Bearer ${api.token}`, ...(init?.headers ?? {}) } }), cloud)
+  const apk = new TextEncoder().encode('PK\x03\x04 a test build')
+  const apkHeaders = { 'content-type': 'application/vnd.android.package-archive', 'content-length': String(apk.byteLength) }
+
+  const tooBig = await call(`/v1/workspaces/current/flows/${made.id}/runs`, { method: 'POST', body: apk, headers: { ...apkHeaders, 'content-length': String(101 * 1024 * 1024) } })
+  assert.equal(tooBig.status, 413)
+  assert.equal((await cloud.flowRuns(who, made.id)).runs.length, 0, 'a refused build queues nothing')
+
+  const queued = await call(`/v1/workspaces/current/flows/${made.id}/runs`, { method: 'POST', body: apk, headers: apkHeaders })
+  assert.equal(queued.status, 201)
+  const run = (await queued.json()) as { id: string; status: string; build: boolean }
+  assert.deepEqual([run.status, run.build], ['queued', true])
+
+  const claimed = (await claim(cloud)) as Claimed & { build: boolean }
+  assert.equal(claimed.run.id, run.id)
+  assert.equal(claimed.build, true)
+  const bearer = `Bearer ${claimed.phone.uiToken}`
+  const fetchBuild = () => handle(new Request(`https://cloud.test/cloud/flow-runs/${run.id}/build`, { headers: { authorization: bearer } }), cloud)
+  const got = await fetchBuild()
+  assert.equal(got.status, 200)
+  assert.deepEqual(new Uint8Array(await got.arrayBuffer()), apk)
+  assert.equal((await handle(new Request(`https://cloud.test/cloud/flow-runs/${run.id}/build`, { headers: { authorization: `Bearer ${api.token}` } }), cloud)).status, 401, 'only the run\'s phone token')
+
+  const watching = (await (await call(`/v1/workspaces/current/flows/${made.id}/runs/${run.id}`)).json()) as { status: string }
+  assert.equal(watching.status, 'running')
+  await cloud.finishFlowRun(bearer, run.id, { passed: true })
+  assert.equal((await fetchBuild()).status, 409, 'the run is over')
+  assert.equal([...(cloud.bucket as MemoryBucket).objects.keys()].some((key) => key.startsWith('builds/')), false)
+
+  // A run queued without a body has no build: the lab installs the app as before.
+  await call(`/v1/workspaces/current/flows/${made.id}/runs`, { method: 'POST' })
+  assert.equal(((await claim(cloud)) as { build: boolean }).build, false)
 })
 
 test('a run is taken once, even by two runners at the same time', async () => {

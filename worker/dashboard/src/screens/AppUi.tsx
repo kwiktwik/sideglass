@@ -5,7 +5,7 @@ import { DiffLines, type Line } from '../ledger'
 import { Link, setQuery, useNow, useQueryParam } from '../router'
 import { watchPath } from '../routes'
 import { flowsOf, pickPair, sameScreens, screenCounts } from '../ui-compare'
-import { Empty, Notice, Region, useResource } from '../ui'
+import { ConfirmButton, Empty, Notice, Region, useAction, useResource } from '../ui'
 
 /**
  * The app page's UI tab (KWIK-1295): two runs of one flow side by side, from the UI snapshots the runner
@@ -68,10 +68,53 @@ function UiCompare({ rows }: { rows: UiSnapshotRow[] }) {
         {picker('to', 'with', pair.to)}
       </form>
       {pair.runs.length < 2 ? <p className="sub">Only one run of this flow so far. The next run is compared with it.</p> : null}
+      <CiBaseline packageName={rows[0].packageName} flow={pair.flow} run={pair.runs.find((row) => row.id === pair.to)!} />
       <Region resource={compared} retry={reload} what="the comparison" rows={6} columns={['Screen', 'Before', 'After']}>
         {(comparison) => <UiSheet comparison={comparison} />}
       </Region>
     </>
+  )
+}
+
+/** The CI check's baseline of this flow (P4-26), and a button that makes the selected newer run the baseline. */
+function CiBaseline({ packageName, flow, run }: { packageName: string; flow: string; run: UiSnapshotRow }) {
+  const [current, reload, replace] = useResource(() => api.ciBaseline(packageName, flow), [packageName, flow])
+  const action = useAction()
+  if (current.state === 'loading') return null
+  if (current.state === 'error') return <Notice tone="error">Could not read the CI baseline: {current.error.message}</Notice>
+  return (
+    <BaselineBar
+      baseline={current.data.baseline}
+      run={run}
+      busy={action.busy}
+      error={action.error}
+      onSet={() => void action.run(async () => replace(await api.setCiBaseline(run.id))).then((ok) => ok || reload())}
+    />
+  )
+}
+
+export function BaselineBar({ baseline, run, busy, error, onSet }: { baseline: UiSnapshotRow | null; run: UiSnapshotRow; busy?: boolean; error?: string; onSet: () => void }) {
+  const isBaseline = baseline?.id === run.id
+  return (
+    <div className="add head--section" aria-label="CI baseline">
+      <p className="sub grow">
+        CI baseline: {baseline ? runLabel(baseline) : 'none yet. The first complete run of this flow in the CI check becomes it.'}
+      </p>
+      {isBaseline ? (
+        <span className="sub">The selected run is the baseline.</span>
+      ) : (
+        <ConfirmButton
+          label="Make this run the baseline"
+          question={`The CI check will compare the next runs with ${run.versionName}.`}
+          confirmLabel="Make it the baseline"
+          onConfirm={onSet}
+          busy={busy}
+          disabled={!run.complete}
+        />
+      )}
+      {!run.complete ? <span className="sub">A run that stopped early cannot be the baseline.</span> : null}
+      {error ? <Notice tone="error">{error}</Notice> : null}
+    </div>
   )
 }
 

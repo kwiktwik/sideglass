@@ -15,6 +15,7 @@ function fakeWorker(claim: unknown) {
     if (path.endsWith('/claim')) return Response.json(claim)
     if (path.endsWith('/snapshot')) return Response.json({ id: 'uis_1', missingShots: ['a'.repeat(64)] }, { status: 201 })
     if (path.endsWith('/token')) return Response.json({ uiToken: 'tok-2' })
+    if (path.endsWith('/build')) return new Response(new Uint8Array([0x50, 0x4b, 3, 4]))
     return Response.json({ ok: true })
   }
   return { calls, fetchImpl: fetchImpl as typeof fetch }
@@ -82,4 +83,19 @@ test('a failed run reports its step and a scrubbed error; nothing is claimed wit
   const empty = runner({ run: null }, async () => result(true))
   assert.equal(await empty.r.tick(), 'idle')
   assert.deepEqual(empty.events, [])
+})
+
+test('a CI run fetches its build with the phone token and plays with it; a build that cannot be fetched fails the run (P4-25)', async () => {
+  let played: FlowJob | undefined
+  const { r, worker } = runner({ ...claimed, build: true }, async (_slot, job) => ((played = job), result(true)))
+  await r.tick()
+  assert.deepEqual([...(played?.apk ?? [])], [0x50, 0x4b, 3, 4])
+  assert.deepEqual(worker.calls[1], { path: '/cloud/flow-runs/frn_1/build', auth: 'Bearer tok-1', body: undefined })
+
+  const gone = runner({ ...claimed, build: true }, async () => result(true))
+  const fetchImpl = gone.worker.fetchImpl
+  ;(gone.r as unknown as { doFetch: typeof fetch }).doFetch = (async (url: string | URL | Request, init?: RequestInit) =>
+    String(url).endsWith('/build') ? new Response('gone', { status: 404 }) : fetchImpl(url, init)) as typeof fetch
+  await gone.r.tick()
+  assert.deepEqual(gone.worker.calls.at(-1)!.body, { passed: false, error: "The run's build could not be fetched (404)." })
 })
