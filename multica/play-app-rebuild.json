@@ -1,7 +1,7 @@
 {
   "id": "32bfa1ad-dc8d-4629-921a-31ce1044baf0",
   "name": "Play app rebuild",
-  "description": "Same working app. app_install clones first and sets app.package and the description. Every later step treats the package on the issue as our app without verifying it. flows.md is every end-to-end job. The complaint pass starts on Play app improve after Done.",
+  "description": "Same working app. app_install clones first and sets app.package and description. Every later step treats the package on the issue as our app without verifying it. flows.md is every end-to-end job. The complaint pass starts on Play app improve after Done.",
   "project_ids": [
     "0b8137d5-d5bd-4025-9218-8942c9562563"
   ],
