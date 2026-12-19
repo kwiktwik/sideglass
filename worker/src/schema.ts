@@ -370,3 +370,39 @@ export const uiShots = sqliteTable('ui_shots', {
   contentType: text('content_type').notNull(),
   at: integer('at').notNull(),
 }, (t) => [primaryKey({ columns: [t.workspaceId, t.sha256] })])
+
+/** Agent runs (P4-10): one per cloud phone an agent drove through the workspace's MCP URL. Shared when `shareId` is set. */
+export const agentRuns = sqliteTable('agent_runs', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  /** The phone session it ran on: its end is the run's end. */
+  sessionId: text('session_id').notNull(),
+  startedAt: integer('started_at').notNull(),
+  shareId: text('share_id'),
+}, (t) => [index('agent_runs_workspace').on(t.workspaceId, t.startedAt), index('agent_runs_session').on(t.sessionId), index('agent_runs_share').on(t.shareId)])
+
+/** One tool call of a run, in order. `shotId` is the picture it returned, if any. */
+export const agentRunEvents = sqliteTable('agent_run_events', {
+  runId: text('run_id').notNull(),
+  seq: integer('seq').notNull(),
+  workspaceId: text('workspace_id').notNull(),
+  at: integer('at').notNull(),
+  tool: text('tool').notNull(),
+  args: text('args').notNull(),
+  ok: bool('ok').notNull(),
+  summary: text('summary').notNull(),
+  shotId: text('shot_id'),
+}, (t) => [primaryKey({ columns: [t.runId, t.seq] })])
+
+/** Screenshots, the video and the capture of a run. The bytes are in R2 at `r2Key`. */
+export const agentRunFiles = sqliteTable('agent_run_files', {
+  id: text('id').primaryKey(),
+  runId: text('run_id').notNull(),
+  workspaceId: text('workspace_id').notNull(),
+  kind: text('kind').$type<'screenshot' | 'video' | 'capture'>().notNull(),
+  name: text('name').notNull(),
+  contentType: text('content_type').notNull(),
+  bytes: integer('bytes').notNull(),
+  at: integer('at').notNull(),
+  r2Key: text('r2_key').notNull(),
+}, (t) => [index('agent_run_files_run').on(t.runId)])

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ago, bytes, clock, every, interval, localToUtc, runOutcome, short, utcToLocal } from './format'
-import { appPath, changesPath, matchRoute, NAV, section, watchPath } from './routes'
+import { appPath, changesPath, matchRoute, NAV, runPath, section, watchPath } from './routes'
 import { timelineBlocks } from './timeline'
 import type { TimelineEntry, UiComparison } from './api'
 import { flowsOf, pickPair, sameScreens, screenCounts, uiChangePath } from './ui-compare'
@@ -127,4 +127,13 @@ test('the Same group is the newer run\'s screens that were neither added nor cha
   } as unknown as UiComparison
   assert.deepEqual(sameScreens(comparison).map((item) => item.id), ['home'])
   assert.deepEqual(screenCounts(comparison), { added: 1, removed: 0, changed: 1, same: 1 })
+})
+
+test('agent runs: the list and one run are screens, and a run sits under Agent runs (P4-10)', () => {
+  assert.deepEqual(matchRoute('/dashboard/runs'), { screen: 'runs' })
+  assert.deepEqual(matchRoute('/dashboard/runs/ar_1'), { screen: 'run', id: 'ar_1' })
+  assert.deepEqual(matchRoute('/dashboard/runs/ar_1/x'), { screen: 'missing' })
+  assert.equal(section({ screen: 'run', id: 'ar_1' }), 'runs')
+  assert.equal(runPath('ar 1'), '/dashboard/runs/ar%201')
+  assert.equal(NAV.find((item) => item.section === 'runs')?.to, '/dashboard/runs')
 })

@@ -2848,6 +2848,19 @@ const ROUTES: Record<string, Isolation> = {
   'GET /legal/privacy': 'public',
   'GET /legal/acceptable-use': 'public',
   'GET /s/:id': 'public',
+  // Agent runs (P4-08 to P4-10). The MCP URL takes only a workspace API token for that workspace; the run routes look runs up
+  // inside the caller's workspace (workspace B on A's run is checked in the agent run test).
+  'POST /mcp/:workspace': 'signed-in',
+  'POST /mcp/:workspace/upload': 'signed-in',
+  'GET /v1/workspaces/current/runs': 'signed-in',
+  'GET /v1/workspaces/current/runs/:id': 'signed-in',
+  'POST /v1/workspaces/current/runs/:id/share': 'signed-in',
+  'DELETE /v1/workspaces/current/runs/:id/share': 'signed-in',
+  'GET /v1/workspaces/current/runs/:id/files/:file': 'signed-in',
+  // A shared run is open to whoever holds its link; the lab hands in files with the signed phone token.
+  'GET /r/:id': 'public',
+  'GET /r/:id/files/:file': 'public',
+  'POST /cloud/run-file': 'public',
   'POST /v1/auth/magic-link': 'public',
   'POST /v1/auth/device': 'public',
   'POST /v1/auth/device/token': 'public',
@@ -4013,4 +4026,197 @@ test('UI snapshots follow the workspace: the export has the rows, account deleti
   assert.ok(![...bucket.objects.keys()].some((key) => key.startsWith(`ui/${who.workspace.id}/`)))
   assert.equal(rows(cloud, 'ui_snapshots').length, 0)
   assert.equal(rows(cloud, 'ui_shots').length, 0)
+})
+
+
+// --- agent runs (P4-08 to P4-10) ---
+
+/** A lab that answers MCP calls: tools/call of `screenshot` returns a picture, anything else some text. */
+function fakeLab() {
+  const calls: { url: string; auth: string | null; body: string }[] = []
+  const lab: typeof fetch = async (input, init) => {
+    const url = String(input)
+    const body = typeof init?.body === 'string' ? init.body : init?.body ? await new Response(init.body as BodyInit).text() : ''
+    calls.push({ url, auth: new Headers(init?.headers).get('authorization'), body })
+    if (url.endsWith('/upload') || url.includes('/upload?')) return new Response(JSON.stringify({ id: 'a'.repeat(32) }), { status: 200 })
+    const message = JSON.parse(body) as { id?: number; method: string; params?: { name?: string } }
+    if (message.method !== 'tools/call') return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [] } }), { status: 200 })
+    if (message.params?.name === 'screenshot') {
+      const data = Buffer.from(png('shot')).toString('base64')
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'image', data, mimeType: 'image/png' }] } }), { status: 200 })
+    }
+    if (message.params?.name === 'broken') return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { isError: true, content: [{ type: 'text', text: 'No phone running' }] } }), { status: 200 })
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'Tapped' }] } }), { status: 200 })
+  }
+  return { lab, calls }
+}
+
+async function agentSetup() {
+  const key = await newPhoneKey()
+  const { lab, calls } = fakeLab()
+  const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
+  const bucket = new MemoryBucket(clock)
+  const env = setup(lab, 100, undefined, { phoneKey: key.privateKey, phoneHosts: PHONE_HOSTS, bucket, clock })
+  const session = await signUp(env.cloud, env.mailer, 'agent@example.com')
+  const owner = await env.cloud.principalFromToken(session.token)
+  const bought = { id: 'evt_agent', occurredAt: env.clock.t, type: 'checkout.completed', workspaceId: owner.workspace.id, plan: 'pro', customerId: 'cus' }
+  await env.cloud.ingestWebhook(JSON.stringify(bought), await env.billing.sign(JSON.stringify(bought)))
+  const api = await env.cloud.createToken(owner, 'agent')
+  const url = `https://cloud.test/mcp/${owner.workspace.id}`
+  const mcp = (name: string, extra: Record<string, unknown> = {}, id = 1, authorization = `Bearer ${api.token}`, target = url) =>
+    handle(new Request(target, { method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: extra } }) }), env.cloud)
+  return { ...env, owner, api, url, mcp, calls, bucket, key, session }
+}
+
+test('the first MCP call rents a phone and starts a run; later calls use the same phone (P4-08)', async () => {
+  const { cloud, owner, mcp, calls, api, url, clock } = await agentSetup()
+  const list = await handle(new Request(url, { method: 'POST', headers: { authorization: `Bearer ${api.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }), cloud)
+  assert.equal(list.status, 200)
+  assert.equal((await cloud.store.phoneSessions.open(owner.workspace.id)).length, 1)
+  const hit = await mcp('tap', { x: 1, y: 2 })
+  assert.equal(hit.status, 200)
+  assert.match(await hit.text(), /Tapped/)
+  assert.equal((await cloud.store.phoneSessions.open(owner.workspace.id)).length, 1)
+  assert.equal((await cloud.store.agentRuns.list(owner.workspace.id, 10)).length, 1)
+  // The phone is called with its own MCP token, never the API token.
+  const keys = (await cloud.phoneKeys()).keys.map((k) => k.x)
+  assert.ok(calls.every((c) => c.url.endsWith('/mcp') && c.auth?.startsWith('Bearer sgp1.')))
+  const used = await verifyPhoneToken(keys, calls[0].auth!.slice(7), clock.t)
+  assert.ok(used.ok && used.claims.scope === 'mcp' && used.claims.ws === owner.workspace.id)
+})
+
+test('the MCP URL takes only that workspace\'s API token (P4-08)', async () => {
+  const { cloud, mailer, mcp, url, owner, session } = await agentSetup()
+  const other = await signUp(cloud, mailer, 'other-agent@example.com')
+  const otherWho = await cloud.principalFromToken(other.token)
+  const otherApi = await cloud.createToken(otherWho, 'theirs')
+  assert.equal((await mcp('tap', {}, 1, `Bearer ${otherApi.token}`)).status, 404)
+  assert.equal((await mcp('tap', {}, 1, 'Bearer sg_live_nope')).status, 401)
+  assert.equal((await mcp('tap', {}, 1, '')).status, 401)
+  // A browser or desktop session is not an agent credential.
+  const asSession = await handle(new Request(url, { method: 'POST', headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' }, body: '{}' }), cloud)
+  assert.equal(asSession.status, 401)
+  assert.equal((await cloud.store.phoneSessions.open(owner.workspace.id)).length, 0)
+  assert.equal((await cloud.store.phoneSessions.open(otherWho.workspace.id)).length, 0)
+  const get = await handle(new Request(url, { method: 'GET', headers: { authorization: `Bearer ${(await cloud.createToken(owner, 'x')).token}` } }), cloud)
+  assert.ok(get.status >= 400)
+})
+
+test('a free workspace cannot start a run through the MCP URL (P4-08)', async () => {
+  const key = await newPhoneKey()
+  const { lab } = fakeLab()
+  const env = setup(lab, 100, undefined, { phoneKey: key.privateKey, phoneHosts: PHONE_HOSTS })
+  const session = await signUp(env.cloud, env.mailer, 'free-agent@example.com')
+  const who = await env.cloud.principalFromToken(session.token)
+  const api = await env.cloud.createToken(who, 'agent')
+  const res = await handle(new Request(`https://cloud.test/mcp/${who.workspace.id}`, { method: 'POST', headers: { authorization: `Bearer ${api.token}`, 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }), env.cloud)
+  assert.equal(res.status, 402)
+})
+
+test('every tool call, its answer and its pictures go in the run record (P4-10)', async () => {
+  const { cloud, owner, mcp, bucket } = await agentSetup()
+  await mcp('tap', { x: 3, y: 4 }, 1)
+  await mcp('screenshot', {}, 2)
+  await mcp('broken', {}, 3)
+  const [{ id }] = (await cloud.listAgentRuns(owner)).runs
+  const run = await cloud.getAgentRun(owner, id)
+  assert.equal(run.status, 'running')
+  assert.deepEqual(run.events.map((e) => [e.tool, e.ok, e.summary]), [['tap', true, 'Tapped'], ['screenshot', true, 'Screenshot'], ['broken', false, 'No phone running']])
+  assert.equal(run.events[0].args, '{"x":3,"y":4}')
+  const shot = run.files.find((file) => file.kind === 'screenshot')
+  assert.ok(shot && run.events[1].shotId === shot.id)
+  assert.equal(run.calls, 3)
+  assert.equal(run.failed, 1)
+  assert.equal([...bucket.objects.keys()].filter((key) => key.startsWith(`runs/${owner.workspace.id}/${id}/`)).length, 1)
+  const served = await cloud.agentRunFile(owner, id, shot.id)
+  assert.equal(served.headers.get('content-type'), 'image/png')
+  assert.deepEqual(new Uint8Array(await served.arrayBuffer()), png('shot'))
+})
+
+test('the lab hands in the capture and video as the phone ends, and only for its own session (P4-10)', async () => {
+  const { cloud, owner, mcp, key, clock } = await agentSetup()
+  await mcp('tap', {}, 1)
+  const [{ id }] = (await cloud.listAgentRuns(owner)).runs
+  const run = (await cloud.store.agentRuns.get(owner.workspace.id, id))!
+  const phone = (await cloud.store.phoneSessions.get(owner.workspace.id, run.sessionId))!
+  const tokens = await cloud.refreshPhone(owner, phone.id)
+  const auth = `Bearer ${tokens.mcpToken}`
+  const input = { host: tokens.host, phone: tokens.slot }
+  const har = new TextEncoder().encode('{"log":{"entries":[]}}')
+  assert.equal((await cloud.phoneRunFile(auth, { ...input, kind: 'capture', name: 'capture-1.har' }, har)).stored, true)
+  await cloud.phoneRunFile(auth, { ...input, kind: 'video', name: 'run.webm' }, new Uint8Array([1, 2, 3]))
+  await assert.rejects(() => cloud.phoneRunFile(auth, { ...input, kind: 'capture', name: 'x.html' }, har), /Only a \.har/)
+  await assert.rejects(() => cloud.phoneRunFile(auth, { ...input, kind: 'video', name: 'run.exe' }, har), /Only a \.har/)
+  await assert.rejects(() => cloud.phoneRunFile(auth, { ...input, phone: tokens.slot + 1, kind: 'capture', name: 'a.har' }, har), /another phone/)
+  await assert.rejects(() => cloud.phoneRunFile('Bearer sgp1.x.y', { ...input, kind: 'capture', name: 'a.har' }, har), /refused/)
+  await assert.rejects(() => cloud.phoneRunFile(auth, { ...input, kind: 'capture', name: 'a.har' }, new Uint8Array(26 * 1024 * 1024)), /at most 25 MB/)
+  const detail = await cloud.getAgentRun(owner, id)
+  assert.deepEqual(detail.files.map((file) => file.kind).sort(), ['capture', 'video'])
+  assert.equal((await (await cloud.agentRunFile(owner, id, detail.files.find((f) => f.kind === 'capture')!.id)).text()), new TextDecoder().decode(har))
+  // Once the lab has rebuilt the phone and reported it, no more files are taken for that session.
+  await cloud.phoneHeartbeat(auth, { host: tokens.host, phone: tokens.slot, state: 'ended', reason: 'idle' })
+  await assert.rejects(() => cloud.phoneRunFile(auth, { ...input, kind: 'capture', name: 'late.har' }, har), /is over/)
+  assert.equal((await cloud.getAgentRun(owner, id)).status, 'ended')
+  void key
+  void clock
+})
+
+test('a run is shared through a link that shows steps and files but not arguments or the workspace; the owner can switch it off (P4-10)', async () => {
+  const { cloud, mailer, owner, mcp } = await agentSetup()
+  await mcp('type_text', { text: 'hunter2-secret' }, 1)
+  await mcp('screenshot', {}, 2)
+  const [{ id }] = (await cloud.listAgentRuns(owner)).runs
+  assert.equal((await cloud.getAgentRun(owner, id)).shareUrl, null)
+  const shared = await cloud.shareAgentRun(owner, id, true)
+  assert.match(shared.shareUrl!, /^https:\/\/cloud\.test\/r\/rs_/)
+  const link = new URL(shared.shareUrl!).pathname
+  const page = await handle(new Request(`https://cloud.test${link}`), cloud)
+  assert.equal(page.status, 200)
+  const text = await page.text()
+  assert.match(text, /type_text/)
+  assert.match(text, new RegExp(`${link}/files/rf_`))
+  assert.ok(!text.includes('hunter2-secret') && !text.includes(owner.workspace.id) && !text.includes('agent@example.com'))
+  assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'none'/)
+  const fileUrl = /src="([^"]+)"/.exec(text)![1]
+  const file = await handle(new Request(`https://cloud.test${fileUrl}`), cloud)
+  assert.equal(file.status, 200)
+  assert.equal(file.headers.get('x-content-type-options'), 'nosniff')
+  // Another workspace cannot read, share or open this run.
+  const other = await signUp(cloud, mailer, 'peeker@example.com')
+  const otherWho = await cloud.principalFromToken(other.token)
+  assert.deepEqual((await cloud.listAgentRuns(otherWho)).runs, [])
+  await assert.rejects(() => cloud.getAgentRun(otherWho, id), /No such run/)
+  await assert.rejects(() => cloud.shareAgentRun(otherWho, id, false), /No such run/)
+  const fileId = (await cloud.getAgentRun(owner, id)).files[0].id
+  await assert.rejects(() => cloud.agentRunFile(otherWho, id, fileId), /No such file/)
+  // The link's files are the run's own only.
+  assert.equal((await handle(new Request(`https://cloud.test${link}/files/rf_other`), cloud)).status, 404)
+  await cloud.shareAgentRun(owner, id, false)
+  assert.equal((await handle(new Request(`https://cloud.test${link}`), cloud)).status, 404)
+  assert.equal((await handle(new Request(`https://cloud.test${fileUrl}`), cloud)).status, 404)
+})
+
+test('an agent uploads a file through the workspace URL to its own phone (P4-09)', async () => {
+  const { cloud, owner, api, calls } = await agentSetup()
+  const res = await handle(new Request(`https://cloud.test/mcp/${owner.workspace.id}/upload?name=app.apk`, { method: 'POST', headers: { authorization: `Bearer ${api.token}`, 'content-type': 'application/octet-stream' }, body: new Uint8Array([1, 2, 3]) }), cloud)
+  assert.equal(res.status, 200)
+  assert.deepEqual(await res.json(), { id: 'a'.repeat(32) })
+  const sent = calls.at(-1)!
+  assert.match(sent.url, /\/d\/\d+\/upload\?name=app\.apk$/)
+  assert.ok(sent.auth?.startsWith('Bearer sgp1.'))
+})
+
+test('a deleted account takes its run files with it', async () => {
+  const { cloud, owner, mcp, bucket, clock } = await agentSetup()
+  await mcp('screenshot', {}, 1)
+  assert.ok([...bucket.objects.keys()].some((key) => key.startsWith(`runs/${owner.workspace.id}/`)))
+  const { dueAt } = await cloud.requestDeletion(owner)
+  clock.t = dueAt + 1
+  // No queue here: the hourly cron purges the account inline.
+  await cloud.cron(CRONS.hourly, clock.t)
+  assert.equal(await cloud.store.users.byId(owner.user.id), null)
+  assert.ok(![...bucket.objects.keys()].some((key) => key.startsWith('runs/')))
+  assert.equal(rows(cloud, 'agent_runs').length, 0)
+  assert.equal(rows(cloud, 'agent_run_events').length, 0)
+  assert.equal(rows(cloud, 'agent_run_files').length, 0)
 })

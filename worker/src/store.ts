@@ -17,6 +17,9 @@ import type {
   HeldAlert,
   HostBackoff,
   PhoneSession,
+  AgentRun,
+  AgentRunEvent,
+  AgentRunFile,
   SdkRule,
   Session,
   ShareLink,
@@ -270,6 +273,25 @@ export interface Store {
     /** Slots in use: not released, and either not ended or still inside the lab's token lease. Everyone's. */
     held(now: number): Promise<PhoneSession[]>
     put(session: PhoneSession): Promise<void>
+  }
+  agentRuns: {
+    get(workspaceId: string, id: string): Promise<AgentRun | null>
+    byShare(shareId: string): Promise<AgentRun | null>
+    /** The run on this phone session, if an agent drove it. */
+    bySession(sessionId: string): Promise<AgentRun | null>
+    /** Newest first. */
+    list(workspaceId: string, limit: number): Promise<AgentRun[]>
+    put(run: AgentRun): Promise<void>
+    events: {
+      list(runId: string): Promise<AgentRunEvent[]>
+      /** Adds the call at the next sequence number, whatever calls ran at the same time; returns it. */
+      append(event: Omit<AgentRunEvent, 'seq'>): Promise<number>
+    }
+    files: {
+      list(runId: string): Promise<AgentRunFile[]>
+      get(runId: string, id: string): Promise<AgentRunFile | null>
+      add(file: AgentRunFile): Promise<void>
+    }
   }
   /** The admin audit log. Append-only: there is no update or delete. */
   adminActions: {
@@ -761,6 +783,37 @@ export function d1Store(binding: D1Database): Store {
       },
     },
 
+    agentRuns: {
+      get: async (workspaceId, id) => first(await db.select().from(t.agentRuns).where(and(eq(t.agentRuns.workspaceId, workspaceId), eq(t.agentRuns.id, id)))) ?? null,
+      byShare: async (shareId) => first(await db.select().from(t.agentRuns).where(eq(t.agentRuns.shareId, shareId))) ?? null,
+      bySession: async (sessionId) => first(await db.select().from(t.agentRuns).where(eq(t.agentRuns.sessionId, sessionId))) ?? null,
+      list: (workspaceId, limit) => db.select().from(t.agentRuns).where(eq(t.agentRuns.workspaceId, workspaceId)).orderBy(desc(t.agentRuns.startedAt), desc(sql`rowid`)).limit(limit),
+      put: (run) => upsert(t.agentRuns, run, t.agentRuns.id, eq(t.agentRuns.workspaceId, run.workspaceId)),
+      events: {
+        list: (runId) => db.select().from(t.agentRunEvents).where(eq(t.agentRunEvents.runId, runId)).orderBy(asc(t.agentRunEvents.seq)),
+        append: async (event) => {
+          // Calls of one run can overlap: take the next number, and on a clash take the one after.
+          for (let attempt = 0; ; attempt++) {
+            const last = first(await db.select({ seq: t.agentRunEvents.seq }).from(t.agentRunEvents).where(eq(t.agentRunEvents.runId, event.runId)).orderBy(desc(t.agentRunEvents.seq)).limit(1))
+            const seq = (last?.seq ?? 0) + 1
+            try {
+              await db.insert(t.agentRunEvents).values(rowFor(t.agentRunEvents, { ...event, seq }))
+              return seq
+            } catch (error) {
+              if (attempt >= 5) throw error
+            }
+          }
+        },
+      },
+      files: {
+        list: (runId) => db.select().from(t.agentRunFiles).where(eq(t.agentRunFiles.runId, runId)).orderBy(asc(t.agentRunFiles.at), asc(sql`rowid`)),
+        get: async (runId, id) => first(await db.select().from(t.agentRunFiles).where(and(eq(t.agentRunFiles.runId, runId), eq(t.agentRunFiles.id, id)))) ?? null,
+        add: async (file) => {
+          await db.insert(t.agentRunFiles).values(rowFor(t.agentRunFiles, file))
+        },
+      },
+    },
+
     phoneSessions: {
       byId: async (id) => first(await db.select().from(t.phoneSessions).where(eq(t.phoneSessions.id, id))) ?? null,
       get: async (workspaceId, id) => first(await db.select().from(t.phoneSessions).where(and(eq(t.phoneSessions.workspaceId, workspaceId), eq(t.phoneSessions.id, id)))) ?? null,
@@ -802,6 +855,9 @@ export function d1Store(binding: D1Database): Store {
         db.delete(t.digestMarks).where(eq(t.digestMarks.workspaceId, workspaceId)),
         db.delete(t.shareLinks).where(eq(t.shareLinks.workspaceId, workspaceId)),
         db.delete(t.phoneSessions).where(eq(t.phoneSessions.workspaceId, workspaceId)),
+        db.delete(t.agentRuns).where(eq(t.agentRuns.workspaceId, workspaceId)),
+        db.delete(t.agentRunEvents).where(eq(t.agentRunEvents.workspaceId, workspaceId)),
+        db.delete(t.agentRunFiles).where(eq(t.agentRunFiles.workspaceId, workspaceId)),
         db.delete(t.sessions).where(eq(t.sessions.workspaceId, workspaceId)),
         db.delete(t.workspaces).where(eq(t.workspaces.id, workspaceId)),
       ])

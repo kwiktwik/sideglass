@@ -158,6 +158,26 @@ export function sharePage(title: string, calls: { method: string; host: string; 
   return page(title, `<h1>${escapeHtml(title)}</h1><ul>${rows || '<li class="muted">No calls in this share.</li>'}</ul>`)
 }
 
+type SharedRun = Awaited<ReturnType<CloudService['sharedAgentRun']>>
+
+/** A shared agent run: what the agent did, step by step, with its pictures, video and capture. No arguments, no workspace. */
+export function runSharePage(run: SharedRun): string {
+  const when = (at: number) => new Date(at).toISOString().replace('T', ' ').slice(0, 19)
+  const shots = new Map(run.files.filter((file) => file.kind === 'screenshot').map((file) => [file.id, file]))
+  const steps = run.events
+    .map((event) => {
+      const shot = event.shotId ? shots.get(event.shotId) : undefined
+      return `<li><code>${escapeHtml(event.tool)}</code> ${event.ok ? '' : '<strong>failed</strong> '}<span class="muted">${escapeHtml(when(event.at))}</span><br>${escapeHtml(event.summary)}${shot ? `<br><img src="${escapeHtml(shot.url)}" alt="Screenshot after ${escapeHtml(event.tool)}" width="240">` : ''}</li>`
+    })
+    .join('')
+  const video = run.files.filter((file) => file.kind === 'video').map((file) => `<video controls src="${escapeHtml(file.url)}" width="320"></video>`).join('')
+  const captures = run.files.filter((file) => file.kind === 'capture').map((file) => `<li><a href="${escapeHtml(file.url)}">${escapeHtml(file.name)}</a> (${Math.ceil(file.bytes / 1024)} KB)</li>`).join('')
+  return page(
+    'Agent run',
+    `<h1>Agent run</h1><p class="muted">Started ${escapeHtml(when(run.startedAt))}. ${run.calls} tool call${run.calls === 1 ? '' : 's'}, ${run.minutes} phone minute${run.minutes === 1 ? '' : 's'}${run.status === 'running' ? ', still running' : ''}.</p>${video}<h2>Steps</h2><ol>${steps || '<li class="muted">No tool calls yet.</li>'}</ol>${captures ? `<h2>Capture</h2><ul>${captures}</ul>` : ''}`,
+  )
+}
+
 // --- admin console (P2-12) ---
 
 type AdminWorkspace = Awaited<ReturnType<CloudService['adminLookup']>>

@@ -4,7 +4,8 @@ import { DASHBOARD_CSP } from './csp'
 import { CloudError, isCloudError } from './errors'
 import { LEGAL } from './legal'
 import { AUTH_APP_ID, AUTH_WEB_ORIGIN } from './auth'
-import { adminSignInPage, adminWorkspacePage, checkEmailPage, devicePage, page, policies, policyPage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, welcomePage } from './pages'
+import { adminSignInPage, adminWorkspacePage, checkEmailPage, devicePage, page, policies, policyPage, runSharePage, sharePage, SIGNIN_JS, signInPage, signInFinishPage, welcomePage } from './pages'
+import { RUN_FILE_MAX_BYTES } from './runs'
 import { safeNext, UI_SHOT_MAX_BYTES, UI_SNAPSHOT_MAX_BYTES, type CloudService, type Principal } from './service'
 
 /**
@@ -279,11 +280,32 @@ app.all('/v1/admin/*', () => {
 app.get('/.well-known/sideglass-phone-keys.json', async (c) => json(await cloudOf(c).phoneKeys()))
 app.post('/cloud/heartbeat', async (c) => json(await cloudOf(c).phoneHeartbeat(c.req.header('authorization') ?? null, await body(c, bodies.object))))
 
+// The lab hands in a run's capture or recording as it ends a phone; the phone token is the credential.
+app.post('/cloud/run-file', async (c) => {
+  const kind = c.req.query('kind') ?? ''
+  const max = kind === 'video' ? RUN_FILE_MAX_BYTES.video : RUN_FILE_MAX_BYTES.capture
+  const bytes = await rawBody(c, max, 'That file is too large.')
+  const input = { host: c.req.query('host') ?? '', phone: Number(c.req.query('phone')), kind, name: c.req.query('name') ?? '' }
+  return json(await cloudOf(c).phoneRunFile(c.req.header('authorization') ?? null, input, bytes), 201)
+})
+
+// An agent run's public page, when the owner has shared it.
+const RUN_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'"
+app.get('/r/:id', async (c) => {
+  const run = await cloudOf(c).sharedAgentRun(c.req.param('id'))
+  const response = html(runSharePage(run))
+  response.headers.set('content-security-policy', RUN_PAGE_CSP)
+  response.headers.set('referrer-policy', 'no-referrer')
+  response.headers.set('x-robots-tag', 'noindex')
+  return response
+})
+app.get('/r/:id/files/:file', async (c) => cloudOf(c).sharedAgentRunFile(c.req.param('id'), c.req.param('file')))
+
 // --- everything under /v1, /dashboard and /account needs a signed-in principal ---
 
 app.use('*', async (c, next) => {
   const path = c.req.path
-  const needs = path.startsWith('/v1/') || path.startsWith('/dashboard') || path.startsWith('/account')
+  const needs = path.startsWith('/v1/') || path.startsWith('/dashboard') || path.startsWith('/account') || path.startsWith('/mcp/')
   const cookie = sessionOf(c)
   if (!needs || bearer(c) || !cookie) {
     c.set('principal', needs ? await cloudOf(c).principalFromAuthorization(c.req.header('authorization') ?? null, cookie) : null)
@@ -393,6 +415,10 @@ app.post('/account/delete/cancel', async (c) => {
 
 // --- workspace API ---
 
+// The workspace's stable MCP URL (P4-08): its API token is the credential, the first call rents a phone.
+app.post('/mcp/:workspace', async (c) => cloudOf(c).agentMcp(who(c), c.req.param('workspace'), c.req.raw))
+app.post('/mcp/:workspace/upload', async (c) => cloudOf(c).agentUpload(who(c), c.req.param('workspace'), c.req.raw, c.req.query('name') ?? 'upload'))
+
 const ws = '/v1/workspaces/current'
 app.post('/v1/auth/web-link', async (c) => json(await cloudOf(c).webLink(who(c), (await body(c, bodies.next)).next)))
 app.get(`${ws}/entitlements`, async (c) => json(await cloudOf(c).entitlements(who(c))))
@@ -405,6 +431,11 @@ app.post(`${ws}/billing/confirm`, async (c) => json(await cloudOf(c).confirmChec
 app.post(`${ws}/phones`, async (c) => json(await cloudOf(c).openPhone(who(c)), 201))
 app.post(`${ws}/phones/:id/refresh`, async (c) => json(await cloudOf(c).refreshPhone(who(c), c.req.param('id'))))
 app.delete(`${ws}/phones/:id`, async (c) => json(await cloudOf(c).closePhone(who(c), c.req.param('id'))))
+app.get(`${ws}/runs`, async (c) => json(await cloudOf(c).listAgentRuns(who(c))))
+app.get(`${ws}/runs/:id`, async (c) => json(await cloudOf(c).getAgentRun(who(c), c.req.param('id'))))
+app.post(`${ws}/runs/:id/share`, async (c) => json(await cloudOf(c).shareAgentRun(who(c), c.req.param('id'), true)))
+app.delete(`${ws}/runs/:id/share`, async (c) => json(await cloudOf(c).shareAgentRun(who(c), c.req.param('id'), false)))
+app.get(`${ws}/runs/:id/files/:file`, async (c) => cloudOf(c).agentRunFile(who(c), c.req.param('id'), c.req.param('file')))
 app.get(`${ws}/capacity`, async (c) => json(await cloudOf(c).capacity(who(c))))
 app.post(`${ws}/capacity`, async (c) => json(await cloudOf(c).setCapacity(who(c), await body(c, bodies.capacity))))
 app.post('/v1/account/deletion', async (c) => json(await cloudOf(c).requestDeletion(who(c))))

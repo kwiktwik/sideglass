@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, realpathSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -137,3 +137,36 @@ test('a pinned cloud phone only ever uses its own device, whatever the window or
   assert.throws(() => session.usbApps('127.0.0.1:5557'), /only use its own device/)
   await assert.rejects(() => session.installFromUsb('127.0.0.1:5557', 'com.example.app'), /only use its own device/)
 })
+
+test('a cloud phone names files only by upload id: no path, not even inside its own folders (P4-09)', () => {
+  const home = mkdtempSync(join(tmpdir(), 'sg-lab-'))
+  const outside = mkdtempSync(join(tmpdir(), 'sg-outside-'))
+  writeFileSync(join(outside, 'secret.txt'), 'host file')
+  const cloud = new Slot(1, home, '/d/1/', () => undefined, [outside], true)
+  const lab = new Slot(2, home, '/d/2/', () => undefined, [outside])
+  const id = 'b'.repeat(32)
+  mkdirSync(join(cloud.uploadsDir, id))
+  writeFileSync(join(cloud.uploadsDir, id, 'app.apk'), 'apk')
+  writeFileSync(join(cloud.downloadsDir, 'mine.txt'), 'x')
+  assert.deepEqual(cloud.artifacts.localFiles([id]), [join(cloud.uploadsDir, id, 'app.apk')])
+  for (const path of [join(outside, 'secret.txt'), join(cloud.uploadsDir, id, 'app.apk'), join(cloud.downloadsDir, 'mine.txt'), '/etc/passwd', '../../etc/passwd']) {
+    assert.throws(() => cloud.artifacts.localFiles([path]), /by the id an upload returned/, path)
+  }
+  // Another phone's upload id is not found here: ids resolve inside this phone's own uploads.
+  assert.throws(() => cloud.artifacts.localFiles(['c'.repeat(32)]), /expired/)
+  // A lab with SIDEGLASS_FILES still opens its folders by path.
+  assert.deepEqual(lab.artifacts.localFiles([join(outside, 'secret.txt')]), [join(outside, 'secret.txt')].map((p) => realpathSyncSafe(p)))
+})
+
+test('runFiles hands over saved recordings and nothing else from the downloads (P4-10)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'sg-lab-'))
+  const slot = new Slot(1, home, '/d/1/', () => undefined, [], true)
+  mkdirSync(join(slot.downloadsDir, 'd1'))
+  writeFileSync(join(slot.downloadsDir, 'd1', 'rec.webm'), 'video')
+  writeFileSync(join(slot.downloadsDir, 'd1', 'capture.har'), 'not taken here')
+  writeFileSync(join(slot.downloadsDir, 'd1', 'huge.mp4'), 'x'.repeat(20))
+  const files = await slot.runFiles({ capture: 10, video: 10 })
+  assert.deepEqual(files.map((f) => [f.kind, f.name, f.bytes.toString()]), [['video', 'rec.webm', 'video']])
+})
+
+const realpathSyncSafe = (path: string) => realpathSync(path)
