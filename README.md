@@ -136,8 +136,8 @@ left; the phone is on the right, and you click and drag on it to use it.
 - **Launch hooks** (the **Hooks** switch on a rooted phone, on by default): Sideglass watches
   zygote, so an app gets the [Frida](https://frida.re) agent whether it is opened from the list or by
   tapping its icon. The agent trusts the Sideglass CA, drops certificate pinning (Java TLS and native
-  BoringSSL), hides common root, emulator and injection checks (the app sees one consistent device,
-  a Pixel 8a on Android 15, in both `android.os.Build` and system properties), skips PairIP's Java signature and
+  BoringSSL), hides common root, emulator and injection checks (the app sees one device name,
+  a Pixel 8a, in both `android.os.Build` and system properties; the Android version stays the phone's own), skips PairIP's Java signature and
   licence checks, masks common native `libpairipcore.so` checks (system properties, process maps and
   status, root/Frida paths and directory entries), and rewrites Play Integrity or SafetyNet verdicts
   the app reads locally. The Frida client runs under system Node, because Electron cannot load
@@ -160,8 +160,8 @@ left; the phone is on the right, and you click and drag on it to use it.
   a clone. Push notifications (FCM) need the new package added to the app's Firebase project.
 - **Apps that check their Google Play licence** (PairIP, LVL): the capture phone is a Play Store
   image, so they run there. Sign in to Google Play once with the account that has the app. Sideglass
-  inspects the installed base APK for PairIP (wrapper, licence classes, `libpairipcore.so`), Play
-  Integrity and LVL markers and notes what a launch still needs. This scan pulls the APK with `adb`
+  inspects the installed APKs (base and splits) for PairIP (wrapper, licence classes, `libpairipcore.so`), Play
+  Integrity and LVL markers and notes what a launch still needs. This scan pulls the APKs with `adb`
   and needs no root, so it also runs on an unrooted USB phone.
 - **Logs:** logcat, filtered to the launched app.
 - **Test SMS:** send an SMS from any sender to the phone.

@@ -245,20 +245,15 @@ static int prop_rewrite(const char *key, char *out, int outsz) {
   else if (same(key, "ro.boot.verifiedbootstate")) v = "green";
   else if (same(key, "ro.boot.flash.locked")) v = "1";
   else if (same(key, "ro.hardware")) v = "akita";
-  else if (same(key, "ro.build.fingerprint")) v = "google/akita/akita:15/AP4A.250105.002/12739263:user/release-keys";
   else if (same(key, "ro.product.model")) v = "Pixel 8a";
   else if (same(key, "ro.product.brand")) v = "google";
   else if (same(key, "ro.product.manufacturer")) v = "Google";
   else if (same(key, "ro.product.name")) v = "akita";
   else if (same(key, "ro.product.device")) v = "akita";
-  else if (same(key, "ro.build.id") || same(key, "ro.build.display.id")) v = "AP4A.250105.002";
-  else if (same(key, "ro.build.version.incremental")) v = "12739263";
-  else if (same(key, "ro.build.version.release")) v = "15";
-  else if (same(key, "ro.build.version.sdk")) v = "35";
-  else if (same(key, "ro.build.version.security_patch")) v = "2025-01-05";
   else if (same(key, "ro.build.flavor")) v = "akita-user";
   else if (same(key, "ro.build.product")) v = "akita";
-  else if (same(key, "ro.build.description")) v = "akita-user 15 AP4A.250105.002 12739263 release-keys";
+  /* Version, fingerprint, id and description stay the phone's own. A hardcoded Android 15
+   * build disagrees with the runtime on any other version, and with Build.VERSION. */
   if (v == 0) return -1;
   {
     int i;
@@ -491,6 +486,10 @@ int sg_scrub_ok(void) {
   if (prop_sanitize("ro.kernel.qemu", "1", out, PROP_OUT) != 0) return 0;
   if (prop_sanitize("ro.hardware", "ranchu", out, PROP_OUT) < 0) return 0;
   if (same(out, "akita") == 0) return 0;
+  if (prop_sanitize("ro.build.version.sdk", "33", out, PROP_OUT) != -1) return 0;
+  if (prop_sanitize("ro.build.version.release", "13", out, PROP_OUT) != -1) return 0;
+  if (prop_sanitize("ro.build.version.security_patch", "2022-12-05", out, PROP_OUT) != -1) return 0;
+  if (prop_sanitize("ro.build.id", "TQ3A.230805.001", out, PROP_OUT) != -1) return 0;
   return 1;
 }
 `
@@ -509,29 +508,22 @@ function pin(cb) { pinned.push(cb); return cb }
 
 /* --- what a normal phone looks like --- */
 
-// One real device — Pixel 8a (akita), Android 15 AP4A.250105.002 — kept identical to prop_rewrite
-// in the CModule so the Java Build fields and __system_property_get agree. VERSION is spoofed
-// separately below because those fields live on android.os.Build$VERSION, not android.os.Build.
+// Device name only — Pixel 8a (akita) — kept identical to prop_rewrite in the CModule.
+// Build.VERSION, fingerprint, ID and DISPLAY stay the phone's own so they match the runtime.
 var BUILD_SPOOF = {
-  FINGERPRINT: 'google/akita/akita:15/AP4A.250105.002/12739263:user/release-keys',
   MODEL: 'Pixel 8a',
   BRAND: 'google',
   MANUFACTURER: 'Google',
   PRODUCT: 'akita',
   DEVICE: 'akita',
   HARDWARE: 'akita',
-  ID: 'AP4A.250105.002',
-  DISPLAY: 'AP4A.250105.002',
   TAGS: 'release-keys',
   TYPE: 'user',
 }
 
-var VERSION_SPOOF = {
-  RELEASE: '15',
-  SDK_INT: 35,
-  INCREMENTAL: '12739263',
-  SECURITY_PATCH: '2025-01-05',
-}
+// Same value list as EMU_VALUES in the CModule. An emulator fingerprint is cleared, not
+// replaced with another Android version, so Build.FINGERPRINT agrees with the native read.
+var EMU_VALUE = /sdk_gphone|generic_x86|generic_arm|goldfish|ranchu|qemu|emulator|vbox|genymotion|android sdk built for/i
 
 var PROP_REWRITES = {
   'ro.debuggable': '0',
@@ -541,7 +533,18 @@ var PROP_REWRITES = {
   'ro.boot.vbmeta.device_state': 'locked',
   'ro.boot.verifiedbootstate': 'green',
   'ro.boot.flash.locked': '1',
+  'ro.hardware': 'akita',
+  'ro.product.model': 'Pixel 8a',
+  'ro.product.brand': 'google',
+  'ro.product.manufacturer': 'Google',
+  'ro.product.name': 'akita',
+  'ro.product.device': 'akita',
+  'ro.build.flavor': 'akita-user',
+  'ro.build.product': 'akita',
 }
+
+// Same prefixes as identity_key in the CModule.
+var IDENTITY_KEY = /^ro\.(build|product|boot|vendor\.build|system\.build|odm\.build|system_ext\.build|bootimage)\./
 
 // Kept in step with the native HIDE_WORDS / path_hidden list in the CModule so the Java
 // File.exists layer hides the same paths (/data/adb, riru, sgsys, daemonsu) the native layer does.
@@ -558,6 +561,9 @@ function sanitizeProp(key, value) {
   var k = String(key)
   if (/qemu|goldfish|ranchu|vbox|genymotion|gmo/i.test(k)) return ''
   if (PROP_REWRITES[k] !== undefined) return PROP_REWRITES[k]
+  // Same as prop_sanitize: an emulator identity value is cleared, so SystemProperties.get
+  // agrees with Build and __system_property_get.
+  if (IDENTITY_KEY.test(k) && value && EMU_VALUE.test(String(value))) return ''
   return value
 }
 
@@ -1007,13 +1013,11 @@ function installJavaHooks(hint, attempt) {
   sgTry('Build spoof', function () {
       var Build = Java.use('android.os.Build')
       for (var field in BUILD_SPOOF) Build[field].value = BUILD_SPOOF[field]
-    })
-
-    sgTry('Build.VERSION spoof', function () {
-      var V = Java.use('android.os.Build$VERSION')
-      for (var field in VERSION_SPOOF) {
-        try { V[field].value = VERSION_SPOOF[field] } catch (e) { sgLog('debug', 'VERSION.' + field + ' skipped (' + e + ')') }
-      }
+      ;['FINGERPRINT', 'ID', 'DISPLAY'].forEach(function (field) {
+        try {
+          if (EMU_VALUE.test(String(Build[field].value))) Build[field].value = ''
+        } catch (e) {}
+      })
     })
 
     sgTry('SystemProperties sanitize', function () {
