@@ -61,6 +61,7 @@ export function publicFlow(row: FlowRow) {
     nextRunAt: row.nextRunAt,
     paused: row.paused,
     lastRunMinutes: row.lastRunMinutes,
+    rightsConfirmedAt: row.rightsConfirmedAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   }
@@ -98,6 +99,13 @@ function validSecrets(input: unknown): Record<string, string | null> {
   return out
 }
 
+export const RIGHTS_MESSAGE = 'Confirm you have the right to run and record this app (confirmedRight: true) before it runs on a cloud phone.'
+
+/** A cloud run records the app and stores the recording, so a person must have confirmed they may (as for UI snapshots). */
+export function assertRights(row: Pick<FlowRow, 'rightsConfirmedAt'>): void {
+  if (row.rightsConfirmedAt === null) throw new CloudError(400, 'rights', RIGHTS_MESSAGE)
+}
+
 export class Flows {
   constructor(
     private readonly store: Store,
@@ -120,7 +128,7 @@ export class Flows {
     return row
   }
 
-  async create(workspace: Workspace, input: { name?: unknown; flow?: unknown; secrets?: unknown }): Promise<FlowRow> {
+  async create(workspace: Workspace, input: { name?: unknown; flow?: unknown; secrets?: unknown; confirmedRight?: unknown }): Promise<FlowRow> {
     const flow = validFlow(input.flow)
     const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 80) : flow.name
     if ((await this.store.flows.list(workspace.id)).length >= MAX_FLOWS) throw new CloudError(409, 'limit', `A workspace can keep ${MAX_FLOWS} flows.`)
@@ -135,6 +143,7 @@ export class Flows {
       nextRunAt: null,
       paused: false,
       lastRunMinutes: null,
+      rightsConfirmedAt: input.confirmedRight === true ? this.now() : null,
       createdAt: this.now(),
       updatedAt: this.now(),
     }
@@ -156,7 +165,7 @@ export class Flows {
     return this.sealSecrets(workspace, kept)
   }
 
-  async update(workspace: Workspace, id: string, input: { name?: unknown; flow?: unknown; secrets?: unknown }): Promise<FlowRow> {
+  async update(workspace: Workspace, id: string, input: { name?: unknown; flow?: unknown; secrets?: unknown; confirmedRight?: unknown }): Promise<FlowRow> {
     const row = await this.must(workspace.id, id)
     const flow = input.flow === undefined ? (row.flow as Flow) : validFlow(input.flow)
     const next: FlowRow = {
@@ -164,6 +173,8 @@ export class Flows {
       name: typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 80) : row.name,
       packageName: flow.package,
       flow,
+      // Another app is another permission: a changed package needs a new confirmation.
+      rightsConfirmedAt: input.confirmedRight === true ? this.now() : flow.package === row.packageName ? row.rightsConfirmedAt : null,
       updatedAt: this.now(),
     }
     next.secretsCipher = await this.mergeSecrets(workspace, row, flow, validSecrets(input.secrets))
@@ -175,9 +186,9 @@ export class Flows {
    * Sets or clears the cloud schedule. [minutes] is the plan's phone minutes a month. A schedule whose projected use
    * is over them is refused, so a plan's minutes limit how often a flow can run.
    */
-  async schedule(workspace: Workspace, id: string, input: { every?: unknown; paused?: unknown }, allowance: { phones: number; minutes: number }): Promise<FlowRow> {
+  async schedule(workspace: Workspace, id: string, input: { every?: unknown; paused?: unknown; confirmedRight?: unknown }, allowance: { phones: number; minutes: number }): Promise<FlowRow> {
     const row = await this.must(workspace.id, id)
-    const next: FlowRow = { ...row, updatedAt: this.now() }
+    const next: FlowRow = { ...row, updatedAt: this.now(), ...(input.confirmedRight === true ? { rightsConfirmedAt: this.now() } : {}) }
     if (input.every !== undefined) {
       next.everyMinutes = parseEvery(input.every)
       next.nextRunAt = next.everyMinutes === null ? null : this.now() + next.everyMinutes * 60_000
@@ -185,6 +196,7 @@ export class Flows {
     if (typeof input.paused === 'boolean') next.paused = input.paused
     if (next.everyMinutes !== null && !next.paused) {
       if (allowance.phones < 1) throw new CloudError(402, 'plan', 'Scheduled replay runs on cloud phones. Upgrade to Pro or Team.')
+      assertRights(next)
       const others = (await this.store.flows.list(workspace.id)).filter((flow) => flow.id !== id)
       const projected = projectedMinutes([...others, next])
       if (projected > allowance.minutes) {
@@ -203,6 +215,7 @@ export class Flows {
   /** Queues a run now. The caller has already checked the plan and the minutes left. */
   async queue(workspace: Workspace, id: string, scheduled: boolean): Promise<FlowRunRow> {
     const row = await this.must(workspace.id, id)
+    assertRights(row)
     const run: FlowRunRow = {
       id: randomId('frn'),
       workspaceId: workspace.id,
@@ -242,6 +255,7 @@ export class Flows {
       if (!workspace || !verdict) continue
       const open = (await this.store.flowRuns.list(row.workspaceId, row.id, 5)).some((run) => run.status === 'queued' || run.status === 'running')
       if (open) continue
+      if (row.rightsConfirmedAt === null) continue
       const run = await this.queue(workspace, row.id, true)
       if (!verdict.allowed) await this.store.flowRuns.put({ ...run, status: 'failed', endedAt: now, error: verdict.reason })
     }
@@ -266,13 +280,17 @@ export class Flows {
   async claim(deps: {
     allowanceOf: (workspaceId: string) => Promise<{ allowed: boolean; reason: string } | null>
     openPhone: (workspace: Workspace) => Promise<PhoneTokens>
-  }): Promise<{ run: ReturnType<typeof publicRun>; flow: Flow; secrets: Record<string, string>; phone: PhoneTokens } | null> {
+  }): Promise<{ run: ReturnType<typeof publicRun>; flow: Flow; secrets: Record<string, string>; phone: PhoneTokens; confirmedRight: true } | null> {
     for (const run of await this.store.flowRuns.queued(50)) {
       const now = this.now()
       const workspace = await this.store.workspaces.byId(run.workspaceId)
       const row = workspace ? await this.store.flows.get(run.workspaceId, run.flowId) : null
       if (!workspace || !row) {
         await this.store.flowRuns.move({ ...run, status: 'failed', endedAt: now, error: 'The flow was deleted.' }, 'queued')
+        continue
+      }
+      if (row.rightsConfirmedAt === null) {
+        await this.store.flowRuns.move({ ...run, status: 'failed', endedAt: now, error: RIGHTS_MESSAGE }, 'queued')
         continue
       }
       const verdict = await deps.allowanceOf(run.workspaceId)
@@ -298,7 +316,8 @@ export class Flows {
       }
       const playing: FlowRunRow = { ...started, sessionId: phone.id }
       await this.store.flowRuns.put(playing)
-      return { run: publicRun(playing), flow: row.flow as Flow, secrets: await this.openSecrets(workspace, row), phone }
+      // Only a flow a person confirmed reaches here; the lab passes that confirmation on with the snapshot.
+      return { run: publicRun(playing), flow: row.flow as Flow, secrets: await this.openSecrets(workspace, row), phone, confirmedRight: true }
     }
     return null
   }

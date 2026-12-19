@@ -1162,6 +1162,13 @@
           "notNull": false,
           "autoincrement": false
         },
+        "rights_confirmed_at": {
+          "name": "rights_confirmed_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "integer",

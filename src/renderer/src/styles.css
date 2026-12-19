@@ -477,3 +477,4 @@ details.advanced > .settings-section:first-of-type { border-top: 0; padding-top:
 .flow-steps li { display: flex; gap: var(--space-sm); align-items: center; justify-content: space-between; }
 .flow-step-label { font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
 .flow-step-actions { display: flex; gap: var(--space-xs); flex: none; }
+.flow-rights { display: flex; gap: var(--space-xs); align-items: flex-start; }

@@ -28,9 +28,13 @@ test('a step gets the calls its app started in its window, once each, with a sha
   ])
 })
 
-test('a screen that still shows a typed secret is not photographed, escaped or not', () => {
+test('a screen that may still show a typed secret is not photographed: its text, escaped or not, or a password field', () => {
   assert.equal(showsSecret('<node text="hunter2" />', ['hunter2']), true)
   assert.equal(showsSecret('<node text="a&amp;b&lt;c" />', ['a&b<c']), true)
-  assert.equal(showsSecret('<node text="" password="true" />', ['hunter2']), false)
+  // The dump blanks password text, but the field's pixels can still show it.
+  assert.equal(showsSecret('<node text="" password="true" />', ['hunter2']), true)
+  assert.equal(showsSecret('<node text="Welcome" password="false" />', ['hunter2']), false)
+  // Before any secret is typed, a login screen is photographed as usual.
+  assert.equal(showsSecret('<node text="" password="true" />', []), false)
   assert.equal(showsSecret('<node text="anything" />', ['']), false)
 })

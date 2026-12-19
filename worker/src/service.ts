@@ -629,7 +629,7 @@ export class CloudService {
     return { flows: (await this.store.flows.list(principal.workspace.id)).map(publicFlow) }
   }
 
-  async createFlow(principal: Principal, input: { name?: unknown; flow?: unknown; secrets?: unknown }) {
+  async createFlow(principal: Principal, input: { name?: unknown; flow?: unknown; secrets?: unknown; confirmedRight?: unknown }) {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
     return publicFlow(await this.flows.create(principal.workspace, input))
@@ -640,13 +640,13 @@ export class CloudService {
     return publicFlow(await this.flows.must(principal.workspace.id, id))
   }
 
-  async updateFlow(principal: Principal, id: string, input: { name?: unknown; flow?: unknown; secrets?: unknown }) {
+  async updateFlow(principal: Principal, id: string, input: { name?: unknown; flow?: unknown; secrets?: unknown; confirmedRight?: unknown }) {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
     return publicFlow(await this.flows.update(principal.workspace, id, input))
   }
 
-  async scheduleFlow(principal: Principal, id: string, input: { every?: unknown; paused?: unknown }) {
+  async scheduleFlow(principal: Principal, id: string, input: { every?: unknown; paused?: unknown; confirmedRight?: unknown }) {
     this.assertOwner(principal)
     this.assertLive(principal.workspace)
     const allowance = await this.phoneAllowance(principal.workspace)

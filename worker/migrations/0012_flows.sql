@@ -29,6 +29,7 @@ CREATE TABLE `flows` (
 	`next_run_at` integer,
 	`paused` integer NOT NULL,
 	`last_run_minutes` integer,
+	`rights_confirmed_at` integer,
 	`created_at` integer NOT NULL,
 	`updated_at` integer NOT NULL
 );

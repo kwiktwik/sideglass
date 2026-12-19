@@ -44,13 +44,13 @@ function runner(claim: unknown, play: (slot: number, job: FlowJob) => Promise<Pl
   return { r, worker, events }
 }
 
-const claimed = { run: { id: 'frn_1' }, flow: FLOW, secrets: { password: 'hunter2' }, phone: { slot: 2, uiToken: 'tok-1' } }
+const claimed = { run: { id: 'frn_1' }, flow: FLOW, secrets: { password: 'hunter2' }, phone: { slot: 2, uiToken: 'tok-1' }, confirmedRight: true }
 
 test('the lab claims a run for its free phone, binds it, plays it, uploads the snapshot and shots, then finishes and frees the phone (P4-13)', async () => {
   let played: FlowJob | undefined
   const { r, worker, events } = runner(claimed, async (_slot, job) => ((played = job), result(true)))
   assert.equal(await r.tick(), 'ran')
-  assert.deepEqual(played, { runId: 'frn_1', flow: FLOW, secrets: { password: 'hunter2' } })
+  assert.deepEqual(played, { runId: 'frn_1', flow: FLOW, secrets: { password: 'hunter2' }, confirmedRight: true })
   assert.deepEqual(worker.calls.map((c) => [c.path, c.auth]), [
     ['/cloud/flow-runs/claim', 'Bearer runner-key'],
     ['/cloud/flow-runs/frn_1/snapshot', 'Bearer tok-1'],
@@ -82,4 +82,11 @@ test('a failed run reports its step and a scrubbed error; nothing is claimed wit
   const empty = runner({ run: null }, async () => result(true))
   assert.equal(await empty.r.tick(), 'idle')
   assert.deepEqual(empty.events, [])
+})
+
+test('the lab passes on a rights confirmation only when the worker reports one', async () => {
+  const { r, worker } = runner({ ...claimed, confirmedRight: undefined }, async () => result(true))
+  await r.tick()
+  const upload = worker.calls.find((c) => c.path.endsWith('/snapshot'))!.body as Record<string, unknown>
+  assert.equal('confirmedRight' in upload, false)
 })

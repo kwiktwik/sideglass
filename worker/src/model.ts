@@ -408,6 +408,8 @@ export interface FlowRow {
   nextRunAt: number | null
   paused: boolean
   lastRunMinutes: number | null
+  /** When a person confirmed they may run and record the app; a cloud run sends that confirmation with its snapshot. */
+  rightsConfirmedAt: number | null
   createdAt: number
   updatedAt: number
 }

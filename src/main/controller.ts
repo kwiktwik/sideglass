@@ -125,7 +125,7 @@ export interface Host {
    * Save a flow to the workspace (P4-11). A cloud phone's lab sends it with the phone's own token; without this the
    * desktop's signed-in account is used.
    */
-  saveFlow?(input: { name: string; flow: Flow; secrets: Record<string, string> }): Promise<{ id: string; name: string }>
+  saveFlow?(input: { name: string; flow: Flow; secrets: Record<string, string>; confirmedRight?: true }): Promise<{ id: string; name: string }>
   /** Opt-in analytics. The desktop app has it; the lab server does not. */
   readonly analytics?: Pick<Analytics, 'track' | 'trackOnce' | 'hasSent'>
 }
@@ -716,14 +716,15 @@ export class Controller {
         return timelineToFlow(timeline.inputs, { name: pkg, package: pkg, typedText: (input) => timeline.typed.get(input.id) })
       },
       'flow:save': async (input: unknown) => {
-        const given = (input ?? {}) as { name?: unknown; flow?: unknown; secrets?: unknown }
+        const given = (input ?? {}) as { name?: unknown; flow?: unknown; secrets?: unknown; confirmedRight?: unknown }
         const flow = parseFlow(JSON.stringify(given.flow ?? null))
         const name = typeof given.name === 'string' && given.name.trim() ? given.name.trim().slice(0, 80) : flow.name
         const secrets: Record<string, string> = {}
         if (given.secrets && typeof given.secrets === 'object') {
           for (const [key, value] of Object.entries(given.secrets)) if (typeof value === 'string') secrets[key] = value
         }
-        const body = { name, flow: { ...flow, name }, secrets }
+        // Asked in Save as flow: a cloud run records the app, so it runs only when the person confirmed they may.
+        const body = { name, flow: { ...flow, name }, secrets, ...(given.confirmedRight === true ? { confirmedRight: true as const } : {}) }
         return host.saveFlow ? host.saveFlow(body) : saveCloudFlow(this.accountFile, host.tokenCipher, body)
       },
       'cloud:analyse': async (pkg: unknown, confirmed: unknown) => {

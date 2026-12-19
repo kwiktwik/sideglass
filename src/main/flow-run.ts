@@ -110,9 +110,15 @@ export function callsFrom(seen: Iterable<CallSeen>, pkg: string, from: number, t
 
 const xmlEscape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
 
-/** True when a typed secret is still readable in the screen's dump: the screen is not photographed then. */
-export function showsSecret(xml: string, secrets: readonly string[]): boolean {
-  return secrets.some((s) => s.length > 0 && (xml.includes(s) || xml.includes(xmlEscape(s))))
+/**
+ * True when a secret already typed may still be on screen: its text is in the dump, or a password field is (the dump
+ * blanks password text, but the pixels can still show the dots' last letter or a revealed password). The screen is not
+ * photographed then. [typed] holds only secrets typed so far in this run.
+ */
+export function showsSecret(xml: string, typed: readonly string[]): boolean {
+  const live = typed.filter((s) => s.length > 0)
+  if (!live.length) return false
+  return /\bpassword="true"/.test(xml) || live.some((s) => xml.includes(s) || xml.includes(xmlEscape(s)))
 }
 
 async function dump(adb: Adb): Promise<string> {
@@ -184,6 +190,8 @@ export async function playFlow(adb: Adb, flow: Flow, options: PlayOptions): Prom
   const secretValues = options.secretValues ?? {}
   const secrets = flow.steps.flatMap((s) => (s.do === 'text' && 'env' in s ? [env[s.env] ?? ''] : s.do === 'text' && 'secret' in s ? [secretValues[s.secret] ?? ''] : []))
   const say = (line: string) => options.say?.(scrubSecrets(line, secrets))
+  /** Secret values typed so far: after one, a screen that may still show it is not photographed. */
+  const typedSecrets: string[] = []
   const started = Date.now()
 
   const size = await adb.screenSize()
@@ -230,7 +238,7 @@ export async function playFlow(adb: Adb, flow: Flow, options: PlayOptions): Prom
       return { shot: null }
     }
     // No picture right after a typed secret, nor while the screen still shows one: a screenshot is shown to other members.
-    const hide = typedSecret || showsSecret(xml, secrets)
+    const hide = typedSecret || showsSecret(xml, typedSecrets)
     const png = hide ? Buffer.alloc(0) : await adb.execBuffer(['exec-out', 'screencap', '-p'], 30_000).catch(() => Buffer.alloc(0))
     const shot = png.length ? sha256(png) : null
     if (shot) shots.set(shot, png)
@@ -299,6 +307,7 @@ export async function playFlow(adb: Adb, flow: Flow, options: PlayOptions): Prom
       case 'text': {
         const value = 'env' in step ? env[step.env] : 'secret' in step ? secretValues[step.secret] : step.value
         if (value === undefined) throw new Error('env' in step ? `environment variable ${step.env} is not set` : `secret ${'secret' in step ? step.secret : ''} was not given to the run`)
+        if (!('value' in step)) typedSecrets.push(value)
         for (const chunk of inputTextChunks(value)) await adb.shell(`input text ${inputTextArg(chunk)}`)
         return
       }

@@ -3007,7 +3007,7 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     flow: '',
   }
   ids.rule = (await cloud.putRule(whoA, { subject: 'watch', subjectId: ids.watch, minSeverity: 'high' })).id
-  ids.flow = (await cloud.createFlow(whoA, { flow: FLOW })).id
+  ids.flow = (await cloud.createFlow(whoA, { flow: FLOW, confirmedRight: true })).id
   const shotA = png('alice-home')
   ids.uiSnapshot = (await cloud.uploadUiSnapshot(whoA, uiBody(uiSnap('1.0.0', { packageName: 'com.demo.app', screens: [uiScreen('home', { shot: shotA })] })))).id
   await cloud.putUiShot(whoA, ids.uiSnapshot, sha(shotA), shotA)
@@ -4066,7 +4066,7 @@ test('scheduled replay is paid and limited by plan minutes (P4-13)', async () =>
   await assert.rejects(() => free.cloud.scheduleFlow(free.who, freeFlow.id, { every: 'daily' }), /Upgrade to Pro/)
 
   const { cloud, who } = await phoneSetup('pro')
-  const made = await cloud.createFlow(who, { flow: FLOW })
+  const made = await cloud.createFlow(who, { flow: FLOW, confirmedRight: true })
   await assert.rejects(() => cloud.scheduleFlow(who, made.id, { every: 30 }), /hourly to weekly/)
   await assert.rejects(() => cloud.scheduleFlow(who, made.id, { every: 'weekly-ish' }), /hourly to weekly/)
   // Hourly is 720 runs of about 5 minutes a month: over Pro's 300.
@@ -4101,7 +4101,7 @@ const claim = (cloud: CloudService, slots = [1, 2], key = RUNNER_KEY) => cloud.c
 
 test('a due flow queues one run, a lab claims it on its own phone with the secrets, and it is billed once as phone minutes (P4-13, P4-15)', async () => {
   const { cloud, clock, who } = await runnerSetup('pro')
-  const made = await cloud.createFlow(who, { flow: FLOW, secrets: { password: 'hunter2-very-secret' } })
+  const made = await cloud.createFlow(who, { flow: FLOW, confirmedRight: true, secrets: { password: 'hunter2-very-secret' } })
   await cloud.scheduleFlow(who, made.id, { every: 'daily' })
   await cloud.cron('* * * * *')
   assert.equal((await cloud.flowRuns(who, made.id)).runs.length, 0)
@@ -4145,7 +4145,7 @@ test('a due flow queues one run, a lab claims it on its own phone with the secre
 
 test('a run is taken once, even by two runners at the same time', async () => {
   const { cloud, who } = await runnerSetup('team')
-  const made = await cloud.createFlow(who, { flow: FLOW })
+  const made = await cloud.createFlow(who, { flow: FLOW, confirmedRight: true })
   await cloud.runFlow(who, made.id)
   const [a, b] = await Promise.all([claim(cloud, [1]), claim(cloud, [2])])
   const got = [a, b].filter((c) => (c as { run: unknown }).run !== null)
@@ -4155,9 +4155,9 @@ test('a run is taken once, even by two runners at the same time', async () => {
 
 test('a phone token only reaches its own run: another run or workspace is refused (P4-13)', async () => {
   const { cloud, who } = await runnerSetup('team')
-  const made = await cloud.createFlow(who, { flow: FLOW })
+  const made = await cloud.createFlow(who, { flow: FLOW, confirmedRight: true })
   await cloud.runFlow(who, made.id)
-  await cloud.runFlow(who, (await cloud.createFlow(who, { flow: { ...FLOW, name: 'Other' } })).id)
+  await cloud.runFlow(who, (await cloud.createFlow(who, { flow: { ...FLOW, name: 'Other' }, confirmedRight: true })).id)
   const first = (await claim(cloud, [1])) as Claimed
   const second = (await claim(cloud, [2])) as Claimed
   await assert.rejects(() => cloud.finishFlowRun(`Bearer ${first.phone.uiToken}`, second.run.id, { passed: true }), /no such run on this phone/)
@@ -4167,7 +4167,7 @@ test('a phone token only reaches its own run: another run or workspace is refuse
 
 test('a scheduled run with no minutes left is recorded as failed, not started (P4-13)', async () => {
   const { cloud, clock, who } = await runnerSetup('pro')
-  const made = await cloud.createFlow(who, { flow: FLOW })
+  const made = await cloud.createFlow(who, { flow: FLOW, confirmedRight: true })
   await cloud.scheduleFlow(who, made.id, { every: 'weekly' })
   // Use up the plan's 300 minutes with one long run.
   await cloud.runFlow(who, made.id)
@@ -4189,7 +4189,7 @@ test('a scheduled run with no minutes left is recorded as failed, not started (P
 
 test('a runner that stops answering has its run failed and its phone closed, so it stops billing', async () => {
   const { cloud, clock, who } = await runnerSetup('pro')
-  const made = await cloud.createFlow(who, { flow: FLOW })
+  const made = await cloud.createFlow(who, { flow: FLOW, confirmedRight: true })
   await cloud.runFlow(who, made.id)
   const claimed = (await claim(cloud)) as Claimed
   clock.t += 31 * 60_000
@@ -4207,7 +4207,7 @@ test('a scheduled run uploads its snapshot and screenshots with the phone token,
   const [good] = shopRuns()
   await cloud.addApp(who, good.packageName)
   const base = await cloud.uploadUiSnapshot(who, uiBody(good))
-  const made = await cloud.createFlow(who, { flow: { ...FLOW, package: good.packageName, name: good.flow.name } })
+  const made = await cloud.createFlow(who, { flow: { ...FLOW, package: good.packageName, name: good.flow.name }, confirmedRight: true })
   await cloud.runFlow(who, made.id)
   const claimed = (await claim(cloud)) as Claimed
   const bearer = `Bearer ${claimed.phone.uiToken}`
@@ -4241,4 +4241,21 @@ test('a flow saved on a cloud phone goes to the workspace that holds the phone, 
   await assert.rejects(() => cloud.createFlowFromPhone('Bearer forged', { flow: FLOW }), /Phone token refused/)
   await cloud.closePhone(who, phone.id)
   await assert.rejects(() => cloud.createFlowFromPhone(`Bearer ${phone.uiToken}`, { flow: FLOW }), /session has ended/)
+})
+
+test('a cloud run needs a person to have confirmed the right to run and record the app; the lab is told so (P4-13)', async () => {
+  const { cloud, clock, who } = await runnerSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  assert.equal(made.rightsConfirmedAt, null)
+  await assert.rejects(() => cloud.scheduleFlow(who, made.id, { every: 'daily' }), /right to run and record/)
+  await assert.rejects(() => cloud.runFlow(who, made.id), /right to run and record/)
+  // Confirming on the schedule records it, and the claim passes it on.
+  const scheduled = await cloud.scheduleFlow(who, made.id, { every: 'daily', confirmedRight: true })
+  assert.equal(scheduled.rightsConfirmedAt, clock.t)
+  await cloud.runFlow(who, made.id)
+  const claimed = (await claim(cloud)) as Claimed & { confirmedRight?: boolean }
+  assert.equal(claimed.confirmedRight, true)
+  // Changing the flow to another app drops the confirmation.
+  const moved = await cloud.updateFlow(who, made.id, { flow: { ...FLOW, package: 'com.other.app' } })
+  assert.equal(moved.rightsConfirmedAt, null)
 })

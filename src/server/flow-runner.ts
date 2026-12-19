@@ -19,6 +19,8 @@ export interface FlowJob {
   runId: string
   flow: Flow
   secrets: Record<string, string>
+  /** The worker says a person confirmed they may run and record this app; only then does the lab pass it on. */
+  confirmedRight: boolean
 }
 
 export interface FlowRunnerOptions {
@@ -49,6 +51,7 @@ interface Claim {
   flow?: Flow
   secrets?: Record<string, string>
   phone?: { slot: number; uiToken: string }
+  confirmedRight?: boolean
 }
 
 export class FlowRunner {
@@ -89,7 +92,7 @@ export class FlowRunner {
       }
       const claim = (await res.json()) as Claim
       if (!claim.run || !claim.flow || !claim.phone) return 'idle'
-      await this.runOne({ runId: claim.run.id, flow: claim.flow, secrets: claim.secrets ?? {} }, claim.phone.slot, claim.phone.uiToken)
+      await this.runOne({ runId: claim.run.id, flow: claim.flow, secrets: claim.secrets ?? {}, confirmedRight: claim.confirmedRight === true }, claim.phone.slot, claim.phone.uiToken)
       return 'ran'
     } catch (error) {
       this.log(`flow runs: ${(error as Error).message}`)
@@ -123,7 +126,7 @@ export class FlowRunner {
     }, this.options.keepAliveMs ?? 60_000)
     try {
       const result = await this.options.play(slot, job)
-      await this.upload(path, () => token, result)
+      await this.upload(path, () => token, result, job.confirmedRight)
       const failed = result.failed
       const res = await finish(result.complete ? { passed: true } : { passed: false, failedStep: failed?.index, error: scrub(failed?.error ?? 'The run stopped early.'), failShot: failed?.shotSha256 ?? undefined })
       this.log(`phone ${slot}: flow run ${job.runId} ${result.complete ? 'passed' : 'failed'} (${res.status})`)
@@ -138,9 +141,9 @@ export class FlowRunner {
   }
 
   /** The snapshot, then the screenshots the worker does not have yet. */
-  private async upload(path: (tail: string) => string, token: () => string, result: PlayResult): Promise<void> {
-    // The workspace's owner confirmed they may run the app when they saved and scheduled the flow.
-    const body = JSON.stringify({ ...result.snapshot, confirmedRight: true })
+  private async upload(path: (tail: string) => string, token: () => string, result: PlayResult, confirmedRight: boolean): Promise<void> {
+    // The confirmation a person gave on the flow (Save as flow, or confirmedRight on its schedule), as the worker reported it.
+    const body = JSON.stringify(confirmedRight ? { ...result.snapshot, confirmedRight: true } : result.snapshot)
     const res = await this.call(path('/snapshot'), token(), { method: 'POST', body })
     if (!res.ok) throw new Error(`the snapshot upload was refused (${res.status}): ${(await res.text()).slice(0, 200)}`)
     const { missingShots = [] } = (await res.json()) as { missingShots?: string[] }

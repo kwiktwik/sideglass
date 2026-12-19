@@ -389,6 +389,8 @@ export const flows = sqliteTable('flows', {
   paused: bool('paused').notNull(),
   /** Minutes the last run took, to project what a schedule will use. */
   lastRunMinutes: integer('last_run_minutes'),
+  /** When a person confirmed they have the right to run and record the flow's app. Cloud runs need it. */
+  rightsConfirmedAt: integer('rights_confirmed_at'),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
 }, (t) => [index('flows_workspace').on(t.workspaceId, t.name), index('flows_due').on(t.nextRunAt)])

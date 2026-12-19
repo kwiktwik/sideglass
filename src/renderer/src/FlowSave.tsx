@@ -12,6 +12,7 @@ export function FlowSave({ pkg, onClose }: { pkg: string; onClose: () => void })
   const [secrets, setSecrets] = useState<Record<string, string>>({})
   const [naming, setNaming] = useState<{ index: number; name: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [rights, setRights] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -51,8 +52,12 @@ export function FlowSave({ pkg, onClose }: { pkg: string; onClose: () => void })
     setBusy(true)
     setError(null)
     try {
-      const saved = await window.api.saveFlow({ name: name.trim() || flow.name, flow, secrets })
-      setMessage(`Saved “${saved.name}” to your workspace. Schedule it from the dashboard to replay it on a cloud phone.`)
+      const saved = await window.api.saveFlow({ name: name.trim() || flow.name, flow, secrets, confirmedRight: rights })
+      setMessage(
+        rights
+          ? `Saved “${saved.name}” to your workspace. Schedule it from the dashboard to replay it on a cloud phone.`
+          : `Saved “${saved.name}” to your workspace. It runs on a cloud phone once you confirm you may run and record ${pkg}.`,
+      )
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -85,6 +90,10 @@ export function FlowSave({ pkg, onClose }: { pkg: string; onClose: () => void })
         </button>
         <button onClick={onClose}>{message ? 'Close' : 'Cancel'}</button>
       </div>
+      <label className="flow-rights">
+        <input type="checkbox" checked={rights} disabled={!!message} onChange={(e) => setRights(e.target.checked)} />
+        I have the right to run and record {pkg}. Scheduled runs on a cloud phone store its screens and API calls in the workspace.
+      </label>
       {message && <div className="muted">{message}</div>}
       {error && <div className="error">{error}</div>}
       <ol className="flow-steps">
