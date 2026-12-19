@@ -52,6 +52,31 @@ export async function usbPhones(adbPath: string): Promise<UsbPhone[]> {
   return list.sort((a, b) => Number(b.root) - Number(a.root) || Number(a.emulator) - Number(b.emulator))
 }
 
+/**
+ * Which device an uninstall runs on. Omit [asked] for the capture phone (the Sideglass emulator,
+ * or the connected phone this session is using). Otherwise it must be that phone or one of
+ * [connected] (what list_devices shows). A pinned lab phone can only name itself.
+ */
+export function uninstallTarget(
+  asked: string | undefined,
+  options: { capture: string | null; connected: readonly string[]; pinSerial?: string; hidden?: ReadonlySet<string> },
+): string {
+  const serial = asked?.trim() || undefined
+  if (options.pinSerial && serial && serial !== options.pinSerial) throw new Error('This phone can only use its own device.')
+  if (!serial) {
+    if (!options.capture) {
+      throw new Error(
+        'The phone is not connected yet. Call status, or start_phone. Pass serial from list_devices to uninstall from a connected phone.',
+      )
+    }
+    return options.capture
+  }
+  if (options.hidden?.has(serial)) throw new Error(`${serial} is not a device Sideglass can use.`)
+  if (serial === options.capture) return serial
+  if (!options.connected.includes(serial)) throw new Error(`${serial} is not connected. Call list_devices for phones Sideglass can reach.`)
+  return serial
+}
+
 /** Apps the user installed on that phone (not system apps). */
 export async function userApps(adb: Adb): Promise<string[]> {
   const out = await adb.shell('pm list packages -3')

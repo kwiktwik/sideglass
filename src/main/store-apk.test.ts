@@ -4,18 +4,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Adb } from './adb'
-import { installApks, pullApp } from './store/apk'
+import { installApks, pullApp, uninstallFromPhone, uninstallUserApp } from './store/apk'
 import { PlayHelper } from './store/play'
 
 /** A phone that answers adb calls from a script and remembers what it was asked. */
-function fakeAdb(shell: (cmd: string) => string, exec: (args: string[]) => string = () => 'Success') {
+function fakeAdb(shell: (cmd: string) => string, exec: (args: string[]) => string = () => 'Success', serial = 'fake-1') {
   const calls: { shell: string[]; exec: string[][] } = { shell: [], exec: [] }
   const adb = {
-    serial: 'fake-1',
+    serial,
     shell: async (cmd: string) => (calls.shell.push(cmd), shell(cmd)),
     exec: async (args: string[]) => (calls.exec.push(args), exec(args)),
   } as unknown as Adb
   return { adb, calls }
+}
+
+/** A user-installed app: not in the system list, present in the third-party list. */
+function userPackage(pkg: string) {
+  return (cmd: string) => (cmd.startsWith('pm list packages -s') ? '' : `package:${pkg}\n`)
 }
 
 // What `pm path` prints for an app Play installed as a base plus ABI, density and language splits.
@@ -76,6 +81,63 @@ test('installApks replaces a user copy signed with another key, never a system a
   assert.ok(!system.calls.shell.includes('pm uninstall org.foo'))
 
   await assert.rejects(installApks(fakeAdb(() => '', mismatch).adb, ['a.apk'], undefined, false), /signed with another key/)
+})
+
+test('uninstallUserApp removes a user app and refuses a system app, a missing app and a bad name', async () => {
+  const user = fakeAdb(userPackage('org.foo'), () => 'Success\n')
+  assert.equal(await uninstallUserApp(user.adb, ' org.foo '), 'org.foo uninstalled from fake-1.')
+  assert.deepEqual(user.calls.exec, [['uninstall', 'org.foo']])
+
+  const sibling = fakeAdb(() => 'package:org.foo.extra\n')
+  await assert.rejects(uninstallUserApp(sibling.adb, 'org.foo'), /org\.foo is not installed on fake-1/)
+  assert.deepEqual(sibling.calls.exec, [])
+
+  const system = fakeAdb(() => 'package:com.android.vending\n')
+  await assert.rejects(uninstallUserApp(system.adb, 'com.android.vending'), /preinstalled system app/)
+  assert.deepEqual(system.calls.exec, [])
+
+  const bad = fakeAdb(() => '')
+  await assert.rejects(uninstallUserApp(bad.adb, 'org.foo;reboot'), /Invalid package name/)
+  assert.deepEqual(bad.calls.shell, [])
+
+  const denied = fakeAdb(userPackage('org.foo'), () => {
+    throw Object.assign(new Error('Command failed'), { stdout: 'Failure [DELETE_FAILED_DEVICE_POLICY_MANAGER]\n' })
+  })
+  await assert.rejects(uninstallUserApp(denied.adb, 'org.foo'), /DELETE_FAILED_DEVICE_POLICY_MANAGER/)
+
+  const quiet = fakeAdb(userPackage('org.foo'), () => 'Failure [not installed for 0]\n')
+  await assert.rejects(uninstallUserApp(quiet.adb, 'org.foo'), /not installed for 0/)
+})
+
+test('uninstallFromPhone uses the capture phone, emulator serial included, and never another lab phone', async () => {
+  const { adb, calls } = fakeAdb(userPackage('org.foo'), () => 'Success\n', 'emulator-5590')
+  assert.equal(await uninstallFromPhone('org.foo', undefined, { capture: adb }), 'org.foo uninstalled from emulator-5590.')
+  assert.equal(
+    await uninstallFromPhone('org.foo', 'emulator-5590', { capture: adb }),
+    'org.foo uninstalled from emulator-5590.',
+  )
+  assert.deepEqual(calls.exec, [
+    ['uninstall', 'org.foo'],
+    ['uninstall', 'org.foo'],
+  ])
+  await assert.rejects(
+    () => uninstallFromPhone('org.foo', '127.0.0.1:5556', { capture: adb, pinSerial: 'emulator-5590' }),
+    /only use its own device/,
+  )
+  assert.equal(calls.exec.length, 2)
+
+  const prev = process.env.SIDEGLASS_HIDE_DEVICES
+  process.env.SIDEGLASS_HIDE_DEVICES = 'hidden-phone'
+  try {
+    await assert.rejects(
+      () => uninstallFromPhone('org.foo', 'hidden-phone', { capture: adb }),
+      /not a device Sideglass can use/,
+    )
+  } finally {
+    if (prev === undefined) delete process.env.SIDEGLASS_HIDE_DEVICES
+    else process.env.SIDEGLASS_HIDE_DEVICES = prev
+  }
+  await assert.rejects(() => uninstallFromPhone('org.foo', undefined, { capture: null }), /Pass serial from list_devices/)
 })
 
 test('Play: Install is tapped, Buy and disabled buttons are not', async () => {

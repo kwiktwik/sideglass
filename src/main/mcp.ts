@@ -19,6 +19,7 @@ import type { ProtoSchema } from './schema'
 import type { Upstream, UpstreamState } from '../shared'
 import { geoCountry } from '../shared-geo'
 import { virtualPhoneUnsupported } from './emulator'
+import { uninstallFromPhone } from './store/apk'
 import { recordingName } from './recorder'
 import { loadSettings, saveSettings } from './settings'
 import type { Adb } from './adb'
@@ -161,7 +162,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       instructions:
         'Sideglass runs a rooted Android phone whose HTTP(S) traffic is captured. Typical loop: status → start_phone (if needed) → ' +
         'set_network_exit (if the app must see another country) → ' +
-        'install/launch an app → ui_tree or screenshot → tap/type → list_requests to see which API calls that caused → get_request for bodies. ' +
+        'install, launch or uninstall an app → ui_tree or screenshot → tap/type → list_requests to see which API calls that caused → get_request for bodies. ' +
         'Coordinates are screen pixels, as in screenshot and ui_tree. Use it only on apps you build or are allowed to test.',
     },
   )
@@ -283,6 +284,26 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
 
   server.registerTool('list_apps', { description: 'Apps installed on the phone (not system apps).' }, () =>
     guarded(async () => text(await session().packages())),
+  )
+
+  server.registerTool(
+    'uninstall_app',
+    {
+      description:
+        'Uninstall a user-installed app and its data. Omit serial to use the capture phone (the Sideglass emulator, or the connected phone this session is using). ' +
+        'Pass serial from list_devices to uninstall from another connected phone or emulator; it does not have to be the one capturing, and the capture phone does not have to be running. ' +
+        'Preinstalled system apps are refused. list_apps shows the apps on the capture phone.',
+      inputSchema: {
+        package: z.string().describe('Package name, such as com.example.app'),
+        serial: z.string().optional().describe('adb serial from list_devices. Omit for the capture phone.'),
+      },
+    },
+    ({ package: pkg, serial }) =>
+      guarded(async () => {
+        const current = controller.session
+        if (current) return text(await current.uninstallApp(pkg, serial))
+        return text(await uninstallFromPhone(pkg, serial, { capture: null, pinSerial: controller.pinSerial ?? undefined }))
+      }),
   )
 
   server.registerTool(
