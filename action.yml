@@ -1,0 +1,34 @@
+name: Sideglass regression check
+description: Judge a recorded flow run against its baseline in Sideglass Cloud and comment on the pull request.
+inputs:
+  snapshot:
+    description: Path to the snapshot.json a `pnpm ui-snapshot run` wrote (its screenshots sit beside it).
+    required: true
+  api-token:
+    description: A Sideglass Cloud workspace API token (keep it in a secret).
+    required: true
+  server:
+    description: The Sideglass Cloud address.
+    default: https://sideglass.kwiktwik.com
+  update-baseline:
+    description: Make this run the baseline after judging it ("true" on the main branch).
+    default: 'false'
+  github-token:
+    description: Token for the pull-request comment. Leave empty to skip the comment.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - shell: bash
+      env:
+        SIDEGLASS_API_TOKEN: ${{ inputs.api-token }}
+        SIDEGLASS_SERVER: ${{ inputs.server }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        flags=()
+        [ "${{ inputs.update-baseline }}" = "true" ] && flags+=(--update-baseline)
+        cd "${{ github.action_path }}"
+        npx --yes tsx@4 scripts/ci-check.mts --snapshot "$GITHUB_WORKSPACE/${{ inputs.snapshot }}" "${flags[@]}"

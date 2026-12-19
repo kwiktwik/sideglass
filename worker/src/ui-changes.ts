@@ -91,6 +91,11 @@ export function uiSnapshotKey(workspaceId: string, id: string): string {
   return `ui/${workspaceId}/snapshots/${id}.json`
 }
 
+/** The R2 key of the pointer to a flow's CI baseline (P4-26). It names a snapshot, so the pointer holds no app data. */
+export function ciBaselineKey(workspaceId: string, packageName: string, flowName: string): string {
+  return `ui/${workspaceId}/baselines/${encodeURIComponent(packageName)}/${encodeURIComponent(flowName)}`
+}
+
 /** The R2 key of a screenshot: one object per picture per workspace. */
 export function uiShotKey(workspaceId: string, sha256: string): string {
   return `ui/${workspaceId}/shots/${sha256}`

@@ -342,6 +342,22 @@ A flow is JSON; see `scripts/flows/fossify-notes.json`:
 
 `by` takes `id` (full or without the package prefix), `text`, `desc` or `textMatches` (a regular expression), plus `index` when several match; the tap goes to the middle of the element. An element that is not on screen is waited for up to `timeoutMs` (8 s by default), then the step fails and ends the run. `"env"` types an environment variable's value; it is scrubbed from the snapshot, the step list and the logs. Use it only on apps you build or are allowed to test.
 
+### CI regression check
+
+`pnpm ci-check --snapshot out/v2/snapshot.json` uploads a run and judges it against the baseline of its package and flow in Sideglass Cloud (token in `SIDEGLASS_API_TOKEN`, a workspace API token; `--server` or `SIDEGLASS_SERVER` for another address). It exits **1** when a call the baseline made is missing, when a call both runs saw has a different response shape (field names and types, never values), or when the flow stopped early; **0** otherwise; **2** when the check could not run (bad token, server down), so an outage is not read as a regression. A call only the new run makes is listed, not failed. The first run of a flow becomes its baseline. `--update-baseline` makes the run the baseline after judging it (do it on `main`), and `PUT /v1/workspaces/current/ci/baseline {snapshotId}` does the same from the dashboard's API; a run that stopped early is never a baseline, and the baseline is kept when the plan prunes older runs.
+
+On a pull request the verdict is posted as one comment (edited in place on the next run) with the differences and a link to the run. In GitHub Actions, after the job recorded `out/v2/snapshot.json`:
+
+```yaml
+- uses: kwiktwik/sideglass@main
+  with:
+    snapshot: out/v2/snapshot.json
+    api-token: ${{ secrets.SIDEGLASS_API_TOKEN }}
+    update-baseline: ${{ github.ref == 'refs/heads/main' }}
+```
+
+Shapes come from runs that recorded responses; a call without a shape is compared by its method, host and path only. Building the APK and running the flow on a cloud phone from the same job depends on the flow-replay runner (KWIK-1144) and is not part of this check yet.
+
 ## Lab server
 
 The same engine without Electron, for a shared machine: each phone is a browser tab where people
