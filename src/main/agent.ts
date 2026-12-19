@@ -244,7 +244,7 @@ static int prop_rewrite(const char *key, char *out, int outsz) {
   else if (same(key, "ro.boot.vbmeta.device_state")) v = "locked";
   else if (same(key, "ro.boot.verifiedbootstate")) v = "green";
   else if (same(key, "ro.boot.flash.locked")) v = "1";
-  else if (same(key, "ro.hardware")) v = "zuma";
+  else if (same(key, "ro.hardware")) v = "akita";
   else if (same(key, "ro.build.fingerprint")) v = "google/akita/akita:15/AP4A.250105.002/12739263:user/release-keys";
   else if (same(key, "ro.product.model")) v = "Pixel 8a";
   else if (same(key, "ro.product.brand")) v = "google";
@@ -490,7 +490,7 @@ int sg_scrub_ok(void) {
   if (out[0] != '0') return 0;
   if (prop_sanitize("ro.kernel.qemu", "1", out, PROP_OUT) != 0) return 0;
   if (prop_sanitize("ro.hardware", "ranchu", out, PROP_OUT) < 0) return 0;
-  if (same(out, "zuma") == 0) return 0;
+  if (same(out, "akita") == 0) return 0;
   return 1;
 }
 `
@@ -519,7 +519,7 @@ var BUILD_SPOOF = {
   MANUFACTURER: 'Google',
   PRODUCT: 'akita',
   DEVICE: 'akita',
-  HARDWARE: 'zuma',
+  HARDWARE: 'akita',
   ID: 'AP4A.250105.002',
   DISPLAY: 'AP4A.250105.002',
   TAGS: 'release-keys',
