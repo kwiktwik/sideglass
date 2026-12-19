@@ -27,11 +27,23 @@ test('reports a kernel without the filter table, and an IPv4-only block as parti
   assert.deepEqual(await blockQuic(v4), { state: 'partial', tool: 'iptables', reason: 'ip6tables failed' })
 })
 
+test('uses DROP when this iptables has no --reject-with', async () => {
+  const adb = fake((c) => {
+    if (c.includes(' -C ')) return 'rc=1'
+    if (c.includes('--reject-with')) return 'iptables v1.8.7 (legacy): unknown option "--reject-with"\nrc=2'
+    return 'rc=0'
+  })
+  assert.deepEqual(await blockQuic(adb), { state: 'blocked', tool: 'iptables+ip6tables' })
+  assert.ok(adb.seen.some((c) => c.startsWith('iptables -I OUTPUT -p udp --dport 443 -j DROP')))
+})
+
 test('removes the rules on stop', async () => {
   const adb = fake(() => '')
   await unblockQuic(adb)
-  assert.equal(adb.seen.length, 2)
+  assert.equal(adb.seen.length, 4)
   assert.ok(adb.seen.every((c) => c.includes(' -D OUTPUT ')))
+  assert.ok(adb.seen.some((c) => c.includes('--reject-with')))
+  assert.ok(adb.seen.some((c) => c.includes('-j DROP')))
 })
 
 test('a hooks event keeps the session fields the renderer shows', () => {

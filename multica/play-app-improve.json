@@ -1,0 +1,93 @@
+{
+  "id": "2378f75d-28cb-4e6f-8845-0adcb53dbae0",
+  "name": "Play app improve",
+  "description": "Starts after the same-app issue is Done. complaints.md is what to make better. Every original flow must still reach done_when.",
+  "project_ids": [
+    "753868cb-f48b-405f-b1c2-71f322ac0bdf"
+  ],
+  "steps": [
+    {
+      "status_key": "todo",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "improve_reviews",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app-improve skill. Do only the reviews step.\n\nThe same working app is already Done. The source issue is named in the description. Read its flows.md. Do not install another package and do not rebuild the app.\n\nWrite complaints.md. Each complaint names a flow in that flows.md. A price complaint does not remove a paywall. Loves are jobs that must keep reaching done_when. Paste the file on this issue.\n\nIf the reviews are mostly happy, or the only complaint is price, say so and move this issue to done. Do not change the app. Otherwise move this issue to improve_build.\n\nIf the screen is waiting on a person, follow the play-app skill. Post one comment with the screenshot and one [[ask:]] line, then stop. Do not guess the value and do not change status.",
+      "next_status_key": "improve_build",
+      "back_status_key": "blocked"
+    },
+    {
+      "status_key": "improve_gate",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "improve_build",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app-improve skill. Do only the build step.\n\nThe app already matches the source flows.md. Change only a flow complaints.md names. A product complaint may take fewer taps on that flow. A bug complaint keeps the data. A price complaint never removes the paywall. Every flow in the source flows.md must still reach done_when.\n\nDo not copy decompiled classes, resources, secrets, or SDK keys. Do not bypass Play Integrity, licensing, or signature checks.\n\nBuild the project and install it on the lab phone. Comment the path and which complaint each change answers. Move this issue to improve_check.\n\nIf the screen is waiting on a person, follow the play-app skill. Post one comment with the screenshot and one [[ask:]] line, then stop. Do not guess the value and do not change status.",
+      "next_status_key": "improve_check",
+      "back_status_key": "improve_gate"
+    },
+    {
+      "status_key": "improve_check",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app-improve skill. You are the checker. You did not build this change. Do not edit the app to hide a failure.\n\nRead complaints.md, the source flows.md, and app.round. Run every complaint and every source flow until done_when. Record a video per flow, 180 seconds. This lab has one phone.\n\nA complaint fails if the old problem remains. Fewer taps are required only when that complaint said the path was too long. A source flow fails if done_when is gone. A skipped flow is not a pass.\n\nRead app.round, default 0.\n\n- Every complaint is fixed and every source flow passed: move this issue to done.\n- A flow failed and the round is 4 or less: set app.round to the next number and move this issue to improve_build with the gaps.\n- The round is already 5 or becomes 5: comment the gaps and move this issue to improve_gate.\n\nThose are the only three status moves. Do not open a new issue.\n\nIf the screen is waiting on a person, follow the play-app skill. Post one comment with the screenshot and one [[ask:]] line, then stop. Do not guess the value and do not change status.",
+      "route_by_instructions": true
+    },
+    {
+      "status_key": "app_support",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app-improve skill. Do today's support pass only.\n\nRead new Play reviews, test feedback, and lab crashes for our package. Append new lines to complaints.md and paste the file on this issue. Draft replies for a person to send. Do not send them, do not post publicly, and do not change this issue's status.\n\nIf the screen is waiting on a person, follow the play-app skill. Post one comment with the screenshot and one [[ask:]] line, then stop. Do not guess the value and do not change status."
+    },
+    {
+      "status_key": "app_content",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app-improve skill. Do today's content pass only. You do not need the lab phone.\n\nRead complaints.md. Write today's hooks from one complaint, the way a person texts a friend. Keep our name and logo out of the first second. Update formats.md with the hook, the format, and any views or installs the issue already has.\n\nDo not post, spend money, or change this issue's status. Leave the copy on the issue for a person.\n\nIf the screen is waiting on a person, follow the play-app skill. Post one comment with the screenshot and one [[ask:]] line, then stop. Do not guess the value and do not change status."
+    },
+    {
+      "status_key": "app_store",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app-improve skill. Prepare the Play listing. Do not submit it.\n\nOne complaint from complaints.md, in a few words, per screenshot. Our name only. Their name and logo stay out of the title, the short description, and the full description.\n\nPost the titles, the short description, the full description, and the screenshot headlines on this issue. Ask a person to press submit. Do not spend money and do not change this issue's status.\n\nIf the screen is waiting on a person, follow the play-app skill. Post one comment with the screenshot and one [[ask:]] line, then stop. Do not guess the value and do not change status."
+    },
+    {
+      "status_key": "blocked",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "done",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "cancelled",
+      "handler": {
+        "type": "none"
+      }
+    }
+  ]
+}

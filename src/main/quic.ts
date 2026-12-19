@@ -12,27 +12,38 @@ export type QuicState =
   | { state: 'partial'; tool: string; reason: string }
   | { state: 'unavailable'; reason: string }
 
-const RULE = '-p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable'
-const RULE6 = '-p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable'
-const TOOLS: [string, string][] = [
-  ['iptables', RULE],
-  ['ip6tables', RULE6],
+const REJECT = '-p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable'
+const REJECT6 = '-p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable'
+/** Android's legacy iptables has no --reject-with. DROP is the rule that build accepts. */
+const DROP = '-p udp --dport 443 -j DROP'
+const TOOLS: [string, string, string][] = [
+  ['iptables', REJECT, DROP],
+  ['ip6tables', REJECT6, DROP],
 ]
 
 type Run = Pick<Adb, 'su'>
 
-/** Add the reject rule if it is not there yet. Idempotent, so a restart of Sideglass adds no duplicate. */
+async function rulePresent(adb: Run, tool: string, rule: string): Promise<boolean> {
+  const present = await adb.su(`${tool} -C OUTPUT ${rule} 2>&1; echo rc=$?`, 10_000).catch(() => 'rc=1')
+  return /rc=0\s*$/.test(present)
+}
+
+async function ruleAdd(adb: Run, tool: string, rule: string): Promise<string> {
+  return adb.su(`${tool} -I OUTPUT ${rule} 2>&1; echo rc=$?`, 10_000).catch((e: Error) => `${e.message}\nrc=1`)
+}
+
+/** Add the block if it is not there yet. REJECT first; DROP when this iptables has no --reject-with. */
 export async function blockQuic(adb: Run): Promise<QuicState> {
   const done: string[] = []
   let failure = ''
   let failure6 = ''
-  for (const [tool, rule] of TOOLS) {
-    const present = await adb.su(`${tool} -C OUTPUT ${rule} 2>&1; echo rc=$?`, 10_000).catch(() => 'rc=1')
-    if (/rc=0\s*$/.test(present)) {
+  for (const [tool, reject, drop] of TOOLS) {
+    if ((await rulePresent(adb, tool, reject)) || (await rulePresent(adb, tool, drop))) {
       done.push(tool)
       continue
     }
-    const added = await adb.su(`${tool} -I OUTPUT ${rule} 2>&1; echo rc=$?`, 10_000).catch((e: Error) => `${e.message}\nrc=1`)
+    const rejected = await ruleAdd(adb, tool, reject)
+    const added = /rc=0\s*$/.test(rejected) ? rejected : await ruleAdd(adb, tool, drop)
     if (/rc=0\s*$/.test(added)) done.push(tool)
     else {
       const why = added.replace(/rc=\d+\s*$/, '').trim().split('\n')[0] || `${tool} failed`
@@ -46,10 +57,12 @@ export async function blockQuic(adb: Run): Promise<QuicState> {
   return { state: 'unavailable', reason: failure }
 }
 
-/** Remove the rules we added, so the phone gets UDP 443 back. Safe when they were never added. */
+/** Remove either rule we may have added, so the phone gets UDP 443 back. Safe when they were never added. */
 export async function unblockQuic(adb: Run): Promise<void> {
-  for (const [tool, rule] of TOOLS) {
-    await adb.su(`while ${tool} -D OUTPUT ${rule} 2>/dev/null; do :; done`, 5_000).catch(() => undefined)
+  for (const [tool, reject, drop] of TOOLS) {
+    for (const rule of [reject, drop]) {
+      await adb.su(`while ${tool} -D OUTPUT ${rule} 2>/dev/null; do :; done`, 5_000).catch(() => undefined)
+    }
   }
 }
 

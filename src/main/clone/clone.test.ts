@@ -7,7 +7,7 @@ import { binaryManifest as axml } from '../test-apk'
 import { renameResourcePackage, renameResourceStrings } from './arsc'
 import { replaceSmaliStrings } from './code'
 import { crashLogMentionsPackage, explainCrash } from './explain'
-import { zipalignLacksPageFlag } from './index'
+import { buildToolSearchRoots, findBuildToolsIn, zipalignLacksPageFlag } from './index'
 
 const manifest = axml([
   'manifest',
@@ -412,6 +412,18 @@ test('zipalign falls back only when the page-size flag is unknown', () => {
   assert.equal(zipalignLacksPageFlag('ERROR: unknown flag -P'), true)
   assert.equal(zipalignLacksPageFlag('zipalign: illegal option -- P'), true)
   assert.equal(zipalignLacksPageFlag("Unable to open 'app.apk' as zip archive"), false)
+})
+
+test('build tools are found under ANDROID_HOME and a build-tools directory on PATH', () => {
+  const roots = buildToolSearchRoots('', { ANDROID_HOME: '/opt/android', PATH: '/opt/android/build-tools/35.0.0:/usr/bin' })
+  assert.deepEqual(roots, ['/opt/android'])
+  const tools = findBuildToolsIn(
+    '/opt/android',
+    (path) => path.endsWith('build-tools') || path.includes('35.0.0/'),
+    () => ['35.0.0'],
+  )
+  assert.equal(tools?.aapt2.endsWith('35.0.0/aapt2'), true)
+  assert.equal(tools?.zipalign.endsWith('35.0.0/zipalign'), true)
 })
 
 test('explainInstallError names the limitation behind adb install failures', async () => {

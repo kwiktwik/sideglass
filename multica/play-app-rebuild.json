@@ -1,0 +1,123 @@
+{
+  "id": "32bfa1ad-dc8d-4629-921a-31ce1044baf0",
+  "name": "Play app rebuild",
+  "description": "Same working app. app_install clones first and sets app.package and description. Every later step treats the package on the issue as our app without verifying it. flows.md is every end-to-end job. The complaint pass starts on Play app improve after Done.",
+  "project_ids": [
+    "0b8137d5-d5bd-4025-9218-8942c9562563"
+  ],
+  "steps": [
+    {
+      "status_key": "todo",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "app_intake",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "app_demand",
+      "handler": {
+        "type": "none"
+      },
+      "next_status_key": "app_install"
+    },
+    {
+      "status_key": "app_install",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill. Do only the App install step: install the store app, clone it, rewrite the issue description, and set the metadata. Say only whether the new package opened. Move this issue to app_reviews. If the store will not install the app, move this issue to blocked.",
+      "next_status_key": "app_reviews",
+      "back_status_key": "blocked"
+    },
+    {
+      "status_key": "app_reviews",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill. Do only the flows step. Paste flows.md on this issue. Move this issue to app_read only when flows.md lists every job you could open.",
+      "next_status_key": "app_read",
+      "back_status_key": "blocked"
+    },
+    {
+      "status_key": "app_read",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill and the sideglass skill. Do only the read step. Comment the behavior report: for each flow, the screens, the APIs those screens call, and the SDKs. If the files cannot be read, say why and move this issue to blocked. Otherwise move this issue to app_walk.",
+      "next_status_key": "app_walk",
+      "back_status_key": "blocked"
+    },
+    {
+      "status_key": "app_walk",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill and the sideglass skill. Do only the walk step. Write flows/<name>.json with the taps and the tap count. Post each video path, HAR path, and tap count on this issue. If a named flow cannot be captured for any other reason, say why and move this issue to app_read. When every flow is captured or explicitly skipped, move this issue to app_gate. Do not build.",
+      "next_status_key": "app_gate",
+      "back_status_key": "app_read"
+    },
+    {
+      "status_key": "app_gate",
+      "handler": {
+        "type": "none"
+      },
+      "next_status_key": "app_assemble"
+    },
+    {
+      "status_key": "app_assemble",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill and the sideglass skill. Do only the assemble step. Keep the mocks for app check and comment the rule list. If a capture is too thin to mock, move this issue to app_gate and say which flow. Otherwise move this issue to app_build.",
+      "next_status_key": "app_build",
+      "back_status_key": "app_gate"
+    },
+    {
+      "status_key": "app_build",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill. Do only the build step. Comment the path, the package id, and which flow each screen matches. Open a PR only if this issue names a repo. Otherwise leave the tree on the lab. Move this issue to app_check.",
+      "next_status_key": "app_check",
+      "back_status_key": "app_gate"
+    },
+    {
+      "status_key": "app_check",
+      "handler": {
+        "id": "10af7fb3-445d-478d-bebb-748f40b7ed4a",
+        "type": "squad"
+      },
+      "instructions": "Follow the play-app skill and the sideglass skill. You are the checker. You did not build this app. Do not edit it to hide a failure. Do not go easy on it. Read app.round, default 0.\n\n- Every flow passed: remove the proxy rules, say that you did, then open the improve issue and move this issue to done. The improve issue is the complaint pass. Create it with `multica issue create --title \"Improve: <app name>\" --project 753868cb-f48b-405f-b1c2-71f322ac0bdf --status improve_reviews --assignee-id 10af7fb3-445d-478d-bebb-748f40b7ed4a --description-stdin`. The description names this issue's identifier, the package id, and where flows.md is. Do not start the complaint work on this issue.\n- A flow failed and the round is 4 or less: set app.round to the next number, leave the mocks up, and move this issue to app_build with the gaps. Do not open an improve issue.\n- The round is already 5 or becomes 5: remove nothing you still need a person to see, comment the gaps, and move this issue to app_gate. Do not open an improve issue.\n\nThose are the only status moves. The improve issue is the only new issue this step opens, and only on a pass. Do not submit to Play. Do not write complaints.md.",
+      "route_by_instructions": true
+    },
+    {
+      "status_key": "blocked",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "done",
+      "handler": {
+        "type": "none"
+      }
+    },
+    {
+      "status_key": "cancelled",
+      "handler": {
+        "type": "none"
+      }
+    }
+  ]
+}
