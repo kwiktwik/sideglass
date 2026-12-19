@@ -15,6 +15,7 @@
  *                    sideglass-worker (Ed25519 public keys, comma-separated, or the worker's key list URL)
  *   SIDEGLASS_CLOUD_HOST  this host's id in tokens (its public origin). SIDEGLASS_CLOUD_API  the worker origin (heartbeats)
  *   SIDEGLASS_CLOUD_RECYCLE  command that rebuilds a phone's container from the clean image; `{slot}` is replaced
+ *   SIDEGLASS_FLOW_RUNNER_KEY  the worker's runner key: free cloud phones then play scheduled flows (flow-runner.ts)
  *   SIDEGLASS_FILES  folders (":"-separated) whose files MCP agents may name by path, such as a
  *                    build artifacts folder. Uploads (POST /d/<n>/upload) always work.
  */
@@ -34,7 +35,9 @@ import type { PhoneMode } from '../shared'
 import { verifyPhoneToken } from '../shared-phone-token'
 import { decodeMessage } from '../shared-wire'
 import { Audits } from './audits'
+import { callsFrom, playFlow, type PlayResult } from '../main/flow-run'
 import { CloudGate, keySource, type Authz } from './cloud'
+import { FlowRunner, type FlowJob } from './flow-runner'
 import { cookieToken, labPage, loginPage } from './pages'
 import { Client, FILE_ID, newId, safeName, Slot } from './slot'
 
@@ -141,6 +144,47 @@ if (cloudKeys) {
   // No phone can be bound until its slot has been rebuilt in this process (also after a crash or a restart).
   void cloud.start()
   setInterval(() => void cloud?.tick(), 15_000).unref()
+
+  // Scheduled flow replay (P4-13): free cloud phones play queued runs.
+  const runnerKey = process.env.SIDEGLASS_FLOW_RUNNER_KEY?.trim()
+  const api = process.env.SIDEGLASS_CLOUD_API?.trim()
+  if (runnerKey && api) {
+    const gate = cloud
+    const runner = new FlowRunner({
+      api,
+      key: runnerKey,
+      hostId,
+      log,
+      freeSlots: () => gate.freeSlots(),
+      bind: async (n, token) => (await gate.authorize(token, n, 'ui')).ok,
+      release: (n, reason) => gate.end(n, reason),
+      play: (n, job) => playOnSlot(n, job),
+    })
+    setInterval(() => void runner.tick(), 30_000).unref()
+  }
+}
+
+/** Starts the slot's phone, puts the flow's app on it and plays the flow, recording each step's calls from the capture. */
+async function playOnSlot(n: number, job: FlowJob): Promise<PlayResult> {
+  const slot = slots.get(n)
+  if (!slot) throw new Error(`There is no phone ${n}.`)
+  await slot.controller.start()
+  const session = slot.controller.session
+  const adb = session?.device
+  if (!session || !adb) throw new Error(`The cloud phone did not start: ${slot.controller.setupLog.at(-1) ?? 'no setup log'}`)
+  const pkg = job.flow.package
+  const installed = (await adb.shell(`pm list packages ${pkg}`)).split('\n').some((line) => line.trim() === `package:${pkg}`)
+  // Cloud phones have no Play Store (P4-04) and start from the clean image, so an app comes from F-Droid or not at all.
+  if (!installed) {
+    await session.installFromStore(pkg).catch((error: Error) => {
+      throw new Error(`${pkg} is not on the cloud phone and F-Droid could not install it: ${error.message}`)
+    })
+  }
+  return playFlow(adb, job.flow, {
+    flowText: JSON.stringify(job.flow),
+    secretValues: job.secrets,
+    callsBetween: (from, to) => callsFrom(session.proxy.exchanges.values(), pkg, from, to),
+  })
 }
 
 /** The built renderer (electron-vite puts it next to this file's folder). */

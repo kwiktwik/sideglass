@@ -191,6 +191,11 @@ export class CloudGate {
     await this.rebuild(slot)
   }
 
+  /** Slots a flow run may take: nobody holds them and they are rebuilt and clean. */
+  freeSlots(): number[] {
+    return this.options.slots.filter((slot) => !this.bound.has(slot) && !this.dirty.has(slot) && !this.resetting.has(slot))
+  }
+
   /** Slots that are not usable: being rebuilt, or whose rebuild failed. */
   outOfService(): number[] {
     return [...this.dirty]
