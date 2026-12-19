@@ -299,8 +299,7 @@ SDK is one decoder in `src/main/sdk-events.ts`; add one there to read another SD
 
 `get_request` with `decode: "proto"` shows a protobuf, gRPC or binary body as field numbers, or by
 type with `message_type` after `load_proto`. Binary bodies of other content types are kept for this
-up to 256 KB. `clone_app` and `export_code` need Java on the Sideglass computer; none of these
-need more than the phone's existing root.
+up to 256 KB. `clone_app` uses the same clone pipeline as the Clone app screen (including PairIP manifest-wrapper and archive-CRC patches where possible); `clone_app` and `export_code` need Java on the Sideglass computer. None of these need more than the phone's existing root.
 
 Taps from an agent go through the same path as the window, so the timeline links them to the
 requests that followed.

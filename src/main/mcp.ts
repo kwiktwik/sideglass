@@ -1025,8 +1025,9 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
     {
       description:
         'Install a copy of an installed app under a new package and launcher name, next to the original (two accounts side by side). ' +
-        'No root needed. Re-signing needs Java and the Android build tools on the Sideglass computer. Apps that check their own ' +
-        'signature or package name may refuse to run; the result then carries a warning. Takes a minute or more.',
+        'No root needed. Uses the same clone pipeline as the Clone app screen, including PairIP manifest-wrapper and archive-CRC ' +
+        'patches where possible. Re-signing needs Java and the Android build tools on the Sideglass computer. Apps that check ' +
+        'their own signature, licence or package name may still refuse to run; the result then carries a warning. Takes a minute or more.',
       inputSchema: {
         package: z.string(),
         new_package: z.string().describe('e.g. com.example.app.clone'),
