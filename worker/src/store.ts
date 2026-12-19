@@ -279,8 +279,8 @@ export interface Store {
     byShare(shareId: string): Promise<AgentRun | null>
     /** The run on this phone session, if an agent drove it. */
     bySession(sessionId: string): Promise<AgentRun | null>
-    /** Newest first. */
-    list(workspaceId: string, limit: number): Promise<AgentRun[]>
+    /** Newest first; every run without a limit. */
+    list(workspaceId: string, limit?: number): Promise<AgentRun[]>
     put(run: AgentRun): Promise<void>
     events: {
       list(runId: string): Promise<AgentRunEvent[]>
@@ -787,7 +787,7 @@ export function d1Store(binding: D1Database): Store {
       get: async (workspaceId, id) => first(await db.select().from(t.agentRuns).where(and(eq(t.agentRuns.workspaceId, workspaceId), eq(t.agentRuns.id, id)))) ?? null,
       byShare: async (shareId) => first(await db.select().from(t.agentRuns).where(eq(t.agentRuns.shareId, shareId))) ?? null,
       bySession: async (sessionId) => first(await db.select().from(t.agentRuns).where(eq(t.agentRuns.sessionId, sessionId))) ?? null,
-      list: (workspaceId, limit) => db.select().from(t.agentRuns).where(eq(t.agentRuns.workspaceId, workspaceId)).orderBy(desc(t.agentRuns.startedAt), desc(sql`rowid`)).limit(limit),
+      list: (workspaceId, limit) => db.select().from(t.agentRuns).where(eq(t.agentRuns.workspaceId, workspaceId)).orderBy(desc(t.agentRuns.startedAt), desc(sql`rowid`)).limit(limit ?? -1),
       put: (run) => upsert(t.agentRuns, run, t.agentRuns.id, eq(t.agentRuns.workspaceId, run.workspaceId)),
       events: {
         list: (runId) => db.select().from(t.agentRunEvents).where(eq(t.agentRunEvents.runId, runId)).orderBy(asc(t.agentRunEvents.seq)),

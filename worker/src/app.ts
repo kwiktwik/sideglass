@@ -290,7 +290,7 @@ app.post('/cloud/run-file', async (c) => {
 })
 
 // An agent run's public page, when the owner has shared it.
-const RUN_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'"
+const RUN_PAGE_CSP = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'"
 app.get('/r/:id', async (c) => {
   const run = await cloudOf(c).sharedAgentRun(c.req.param('id'))
   const response = html(runSharePage(run))

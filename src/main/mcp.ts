@@ -944,7 +944,7 @@ export function createMcpServer(controller: Controller, artifacts: ArtifactStore
       description:
         'Install APK files from the Sideglass machine. Several paths install together as one app (split APKs, adb install-multiple). ' +
         'Desktop: absolute paths. Lab: upload each file first (POST /d/<n>/upload?name=base.apk with the bearer token; it returns {id}) ' +
-        'and pass the ids, or paths under the lab upload or SIDEGLASS_FILES folders. Replaces an installed copy signed with another key.',
+        'and pass the ids, or paths under the lab upload or SIDEGLASS_FILES folders. Sideglass Cloud: ids only, from POST /mcp/<workspace id>/upload?name=base.apk with the API token. Replaces an installed copy signed with another key.',
       inputSchema: { paths: z.array(z.string()).min(1).max(40) },
     },
     ({ paths }) => guarded(async () => text(await session().installApk(artifacts.localFiles(paths)))),

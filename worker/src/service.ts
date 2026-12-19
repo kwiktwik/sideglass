@@ -649,7 +649,7 @@ export class CloudService {
   }
 
   async sharedAgentRunFile(shareId: string, fileId: string): Promise<Response> {
-    return this.runs.file(await this.runs.runByShare(shareId), fileId)
+    return this.runs.file(await this.runs.runByShare(shareId), fileId, true)
   }
 
   /** The lab hands in a run's capture or video as it ends the phone: authorised by the phone token alone. */
@@ -955,6 +955,17 @@ export class CloudService {
         analyses: analyses.map((analysis) => this.publicAnalysis(analysis, fingerprints)),
         // The rows only: the bodies and screenshots stay in R2.
         uiSnapshots: (await this.store.uiSnapshots.list(id)).map(publicUiSnapshot),
+        // Agent runs, apart from watch `runs`: the rows, calls and file details; the bytes stay in R2.
+        agentRuns: await Promise.all(
+          (await this.store.agentRuns.list(id)).map(async ({ id: runId, sessionId, startedAt, shareId }) => ({
+            id: runId,
+            sessionId,
+            startedAt,
+            shared: shareId !== null,
+            events: (await this.store.agentRuns.events.list(runId)).map(({ seq, at, tool, args, ok, summary, shotId }) => ({ seq, at, tool, args, ok, summary, shotId })),
+            files: (await this.store.agentRuns.files.list(runId)).map(({ id: fileId, kind, name, contentType, bytes, at }) => ({ id: fileId, kind, name, contentType, bytes, at })),
+          })),
+        ),
         alertChannels: (await this.store.channels.list(id)).map(({ id: channelId, kind, target, createdAt }) => ({ id: channelId, kind, target, createdAt })),
         alertRules: await this.store.rules.list(id),
         apiTokens: (await this.store.tokens.list(id)).map(({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt }) => ({ id: tokenId, name, prefix, createdAt, revokedAt, lastUsedAt })),

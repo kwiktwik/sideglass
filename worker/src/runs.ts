@@ -237,13 +237,17 @@ export class AgentRuns {
     return { ...detail, files: detail.files.map((file) => ({ ...file, url: `/r/${shareId}/files/${file.id}` })) }
   }
 
-  /** A stored file, for the workspace (`byRun` is the run id the caller named) or through a share link. */
-  async file(run: AgentRun | null, fileId: string): Promise<Response> {
+  /**
+   * A stored file, for the workspace (`byRun` is the run id the caller named) or through a share link (`shared`).
+   * A shared capture leaves out the timeline labels, which hold what the agent typed and the keys it pressed.
+   */
+  async file(run: AgentRun | null, fileId: string, shared = false): Promise<Response> {
     const file = run && (await this.store.agentRuns.files.get(run.id, fileId))
     const object = file && this.bucket ? await this.bucket.get(file.r2Key) : null
     if (!file || !object) throw new CloudError(404, 'file', 'No such file.')
     const inline = file.kind !== 'capture'
-    return new Response(object.body, {
+    const body = shared && file.kind === 'capture' ? sharedCapture(await new Response(object.body).text()) : object.body
+    return new Response(body, {
       headers: {
         'content-type': file.contentType,
         'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${file.name.replace(/"/g, '')}"`,
@@ -291,4 +295,22 @@ export class AgentRuns {
       files: files.map((file) => ({ id: file.id, kind: file.kind, name: file.name, contentType: file.contentType, bytes: file.bytes, at: file.at, url: `/v1/workspaces/current/runs/${run.id}/files/${file.id}` })),
     }
   }
+}
+
+/** A capture for a share link: the HAR without timeline labels. One that is not a HAR is not served at all. */
+function sharedCapture(text: string): string {
+  let har: { log?: { _sideglass?: { inputs?: unknown } } }
+  try {
+    har = JSON.parse(text)
+  } catch {
+    throw new CloudError(404, 'file', 'No such file.')
+  }
+  if (!har?.log || typeof har.log !== 'object') throw new CloudError(404, 'file', 'No such file.')
+  const inputs = har.log._sideglass?.inputs
+  if (har.log._sideglass) {
+    har.log._sideglass = {
+      inputs: Array.isArray(inputs) ? inputs.map((input: { id?: unknown; at?: unknown; device?: unknown; kind?: unknown }) => ({ id: input?.id, at: input?.at, device: input?.device, kind: input?.kind })) : [],
+    }
+  }
+  return JSON.stringify(har)
 }

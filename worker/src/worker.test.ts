@@ -4196,6 +4196,52 @@ test('a run is shared through a link that shows steps and files but not argument
   assert.equal((await handle(new Request(`https://cloud.test${fileUrl}`), cloud)).status, 404)
 })
 
+test('a shared capture leaves out what the agent typed; the owner keeps the full capture (P4-10)', async () => {
+  const { cloud, owner, mcp } = await agentSetup()
+  await mcp('type_text', { text: 'hunter2-secret' }, 1)
+  const [{ id }] = (await cloud.listAgentRuns(owner)).runs
+  const run = (await cloud.store.agentRuns.get(owner.workspace.id, id))!
+  const phone = (await cloud.store.phoneSessions.get(owner.workspace.id, run.sessionId))!
+  const tokens = await cloud.refreshPhone(owner, phone.id)
+  const har = {
+    log: {
+      version: '1.2',
+      _sideglass: { inputs: [{ id: 'i1', at: 1, device: 'capture', kind: 'text', label: 'Type “hunter2-secret”' }, { id: 'i2', at: 2, device: 'capture', kind: 'key', label: 'Key hunter2-key' }] },
+      entries: [{ request: { method: 'GET', url: 'https://example.com/' }, _sideglass: { inputId: 'i1' } }],
+    },
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify(har))
+  await cloud.phoneRunFile(`Bearer ${tokens.mcpToken}`, { host: tokens.host, phone: tokens.slot, kind: 'capture', name: 'capture.har' }, bytes)
+  const capture = (await cloud.getAgentRun(owner, id)).files.find((file) => file.kind === 'capture')!
+  assert.match(await (await cloud.agentRunFile(owner, id, capture.id)).text(), /hunter2-secret/)
+  const { shareUrl } = await cloud.shareAgentRun(owner, id, true)
+  const res = await handle(new Request(`${shareUrl}/files/${capture.id}`), cloud)
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  assert.ok(!text.includes('hunter2'))
+  const shared = JSON.parse(text)
+  assert.deepEqual(shared.log._sideglass.inputs, [{ id: 'i1', at: 1, device: 'capture', kind: 'text' }, { id: 'i2', at: 2, device: 'capture', kind: 'key' }])
+  assert.equal(shared.log.entries[0].request.url, 'https://example.com/')
+})
+
+test('the account export holds agent runs with their calls and file details (P4-10)', async () => {
+  const { cloud, owner, mcp } = await agentSetup()
+  await mcp('type_text', { text: 'typed-in-run' }, 1)
+  await mcp('screenshot', {}, 2)
+  const [{ id }] = (await cloud.listAgentRuns(owner)).runs
+  const exported = (await cloud.exportAccount(owner)) as { workspaces: { runs: unknown[]; agentRuns: { id: string; shared: boolean; events: { tool: string; args: string }[]; files: { kind: string; r2Key?: string }[] }[] }[] }
+  const [workspace] = exported.workspaces
+  assert.deepEqual(workspace.runs, [])
+  assert.equal(workspace.agentRuns.length, 1)
+  const [run] = workspace.agentRuns
+  assert.equal(run.id, id)
+  assert.equal(run.shared, false)
+  assert.deepEqual(run.events.map((event) => event.tool), ['type_text', 'screenshot'])
+  assert.match(run.events[0].args, /typed-in-run/)
+  assert.deepEqual(run.files.map((file) => file.kind), ['screenshot'])
+  assert.equal(run.files[0].r2Key, undefined)
+})
+
 test('an agent uploads a file through the workspace URL to its own phone (P4-09)', async () => {
   const { cloud, owner, api, calls } = await agentSetup()
   const res = await handle(new Request(`https://cloud.test/mcp/${owner.workspace.id}/upload?name=app.apk`, { method: 'POST', headers: { authorization: `Bearer ${api.token}`, 'content-type': 'application/octet-stream' }, body: new Uint8Array([1, 2, 3]) }), cloud)

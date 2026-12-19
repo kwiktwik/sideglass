@@ -18,7 +18,7 @@ export function Runs() {
       <ScreenHead title="Agent runs" lede="Each run is one cloud phone driven through your workspace's MCP address. It keeps the tool calls, screenshots, video and capture." />
       {address ? (
         <p className="panel panel--tight">
-          Point an MCP client at <code>{address}</code> with an API token from Account (<code>Authorization: Bearer sg_live_…</code>). The first call rents a phone; it ends after five idle minutes.
+          Point an MCP client at <code>{address}</code> with an API token from Account (<code>Authorization: Bearer sg_live_…</code>). The first call rents a phone; it ends after five idle minutes. To install an APK, POST the file to <code>{address}/upload?name=app.apk</code> with the same token and pass the <code>id</code> it returns to <code>install_apk</code>.
         </p>
       ) : null}
       <Region resource={runs} retry={reload} what="your agent runs" columns={COLUMNS}>
