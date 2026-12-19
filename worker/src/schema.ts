@@ -370,3 +370,43 @@ export const uiShots = sqliteTable('ui_shots', {
   contentType: text('content_type').notNull(),
   at: integer('at').notNull(),
 }, (t) => [primaryKey({ columns: [t.workspaceId, t.sha256] })])
+
+/**
+ * Saved flows (P4-11 to P4-15). `flow` is the flow file; a text step that is a secret holds only the secret's name.
+ * The secret values are one encrypted JSON object in `secretsCipher`, sealed with the workspace key, and are never
+ * returned by an endpoint: only the runner that claims a run gets them.
+ */
+export const flows = sqliteTable('flows', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  name: text('name').notNull(),
+  packageName: text('package_name').notNull(),
+  flow: json<unknown>('flow').notNull(),
+  secretsCipher: text('secrets_cipher'),
+  /** Minutes between scheduled runs on a cloud phone, or null for a flow that only runs on demand. */
+  everyMinutes: integer('every_minutes'),
+  nextRunAt: integer('next_run_at'),
+  paused: bool('paused').notNull(),
+  /** Minutes the last run took, to project what a schedule will use. */
+  lastRunMinutes: integer('last_run_minutes'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, (t) => [index('flows_workspace').on(t.workspaceId, t.name), index('flows_due').on(t.nextRunAt)])
+
+/** One run of a flow on a cloud phone. Billed by the minute against the plan's phone minutes. */
+export const flowRuns = sqliteTable('flow_runs', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  flowId: text('flow_id').notNull(),
+  status: text('status').$type<'queued' | 'running' | 'passed' | 'failed'>().notNull(),
+  queuedAt: integer('queued_at').notNull(),
+  startedAt: integer('started_at'),
+  endedAt: integer('ended_at'),
+  minutes: integer('minutes').notNull(),
+  snapshotId: text('snapshot_id'),
+  failedStep: integer('failed_step'),
+  error: text('error'),
+  /** Hash of the screenshot taken where the run failed, in the workspace's shots. */
+  failShot: text('fail_shot'),
+  scheduled: bool('scheduled').notNull(),
+}, (t) => [index('flow_runs_flow').on(t.workspaceId, t.flowId, t.queuedAt), index('flow_runs_month').on(t.workspaceId, t.queuedAt)])

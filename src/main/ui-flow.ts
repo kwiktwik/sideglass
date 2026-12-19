@@ -19,13 +19,22 @@ export interface FlowBy {
 export type FlowStep =
   | { do: 'launch' }
   | { do: 'waitFor'; by: FlowBy; timeoutMs?: number }
-  | { do: 'tap'; by: FlowBy; timeoutMs?: number }
+  | { do: 'tap'; by: FlowBy; at?: FlowPoint; timeoutMs?: number }
+  | { do: 'tap'; at: FlowPoint }
   | { do: 'text'; value: string }
   | { do: 'text'; env: string }
+  /** Typed at run time from the workspace's stored secret [secret] (P4-15). The flow file never holds the value. */
+  | { do: 'text'; secret: string }
   | { do: 'key'; value: string }
   | { do: 'swipe'; dir: 'up' | 'down' | 'left' | 'right' }
   | { do: 'wait'; ms: number }
   | { do: 'capture' }
+
+/** A point on the screen, in pixels of the phone the flow was recorded on. */
+export interface FlowPoint {
+  x: number
+  y: number
+}
 
 export interface Flow {
   name: string
@@ -80,6 +89,15 @@ function parseBy(v: unknown, where: string): FlowBy {
   return by
 }
 
+export const SECRET_NAME = /^[A-Za-z0-9_-]{1,40}$/
+
+function parsePoint(v: unknown, where: string): FlowPoint {
+  if (!isObject(v) || typeof v.x !== 'number' || typeof v.y !== 'number' || !Number.isFinite(v.x) || !Number.isFinite(v.y) || v.x < 0 || v.y < 0 || v.x > 20_000 || v.y > 20_000) {
+    throw new Error(`${where}: "at" must be {x, y} in pixels`)
+  }
+  return { x: Math.round(v.x), y: Math.round(v.y) }
+}
+
 function timeout(v: unknown, where: string): number | undefined {
   if (v === undefined) return undefined
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 300_000) throw new Error(`${where}: timeoutMs must be a number from 0 to 300000`)
@@ -106,18 +124,26 @@ export function parseFlow(json: string): Flow {
       case 'launch':
       case 'capture':
         return { do: s.do }
-      case 'waitFor':
-      case 'tap': {
+      case 'tap':
+      case 'waitFor': {
+        if (s.do === 'tap' && s.by === undefined && s.at !== undefined) return { do: 'tap', at: parsePoint(s.at, where) }
         const t = timeout(s.timeoutMs, where)
-        return { do: s.do, by: parseBy(s.by, where), ...(t === undefined ? {} : { timeoutMs: t }) }
+        const by = parseBy(s.by, where)
+        const extra = t === undefined ? {} : { timeoutMs: t }
+        if (s.do === 'waitFor') return { do: 'waitFor', by, ...extra }
+        return { do: 'tap', by, ...(s.at === undefined ? {} : { at: parsePoint(s.at, where) }), ...extra }
       }
       case 'text':
+        if (typeof s.secret === 'string' && s.value === undefined && s.env === undefined) {
+          if (!SECRET_NAME.test(s.secret)) throw new Error(`${where}: "secret" must be a name of 1 to 40 letters, digits, dashes or underscores`)
+          return { do: 'text', secret: s.secret }
+        }
         if (typeof s.env === 'string' && s.value === undefined) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(s.env)) throw new Error(`${where}: "env" must be an environment variable name`)
           return { do: 'text', env: s.env }
         }
         if (typeof s.value === 'string' && s.env === undefined) return { do: 'text', value: s.value }
-        throw new Error(`${where}: "text" needs either "value" or "env", not both`)
+        throw new Error(`${where}: "text" needs one of "value", "env" or "secret"`)
       case 'key':
         if (typeof s.value !== 'string' || !(s.value.toUpperCase() in KEYS)) throw new Error(`${where}: "key" value must be one of ${Object.keys(KEYS).join(', ')}`)
         return { do: 'key', value: s.value.toUpperCase() }
@@ -138,10 +164,11 @@ export function parseFlow(json: string): Flow {
 export function stepLabel(step: FlowStep): string {
   switch (step.do) {
     case 'tap':
+      return 'by' in step ? `tap ${describeBy(step.by)}` : `tap at ${step.at.x},${step.at.y}`
     case 'waitFor':
       return `${step.do} ${describeBy(step.by)}`
     case 'text':
-      return 'env' in step ? `text $${step.env}` : 'text'
+      return 'env' in step ? `text $${step.env}` : 'secret' in step ? `text secret:${step.secret}` : 'text'
     case 'key':
       return `key ${step.value}`
     case 'swipe':

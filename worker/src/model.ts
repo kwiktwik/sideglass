@@ -395,3 +395,37 @@ export interface UiSnapshotRow {
   r2Key: string
   shots: string[]
 }
+
+/** A saved flow (P4-11). `secretsCipher` is the sealed secrets; it never leaves the service. */
+export interface FlowRow {
+  id: string
+  workspaceId: string
+  name: string
+  packageName: string
+  flow: unknown
+  secretsCipher: string | null
+  everyMinutes: number | null
+  nextRunAt: number | null
+  paused: boolean
+  lastRunMinutes: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type FlowRunStatus = 'queued' | 'running' | 'passed' | 'failed'
+
+export interface FlowRunRow {
+  id: string
+  workspaceId: string
+  flowId: string
+  status: FlowRunStatus
+  queuedAt: number
+  startedAt: number | null
+  endedAt: number | null
+  minutes: number
+  snapshotId: string | null
+  failedStep: number | null
+  error: string | null
+  failShot: string | null
+  scheduled: boolean
+}
