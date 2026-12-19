@@ -321,6 +321,8 @@ export interface ManifestEdit {
   label?: string
   /** The default string value of a resource, for authorities and names given as @string references. */
   resolve?: (id: number) => string | null
+  /** Replace the PairIP application wrapper with this real application class, skipping the wrapper. */
+  applicationClass?: string
 }
 
 export interface PatchResult {
@@ -410,7 +412,14 @@ export function patchManifest(input: Buffer, edit: ManifestEdit): PatchResult {
     for (const attr of el.attrs) {
       const value = attr.value ?? (attr.ref !== null && attr.name !== 'label' ? (edit.resolve?.(attr.ref) ?? null) : null)
       if (el === manifest && attr === pkgAttr) set(attr, newPkg)
-      else if (el === manifest && attr.name === 'sharedUserId' && value) apply(attr, own(value))
+      else if (
+        el.name === 'application' &&
+        attr.name === 'name' &&
+        value === 'com.pairip.application.Application' &&
+        edit.applicationClass
+      ) {
+        set(attr, edit.applicationClass)
+      } else if (el === manifest && attr.name === 'sharedUserId' && value) apply(attr, own(value))
       else if (COMPONENTS.has(el.name) && CLASS_ATTRS.has(attr.name) && value) set(attr, absolute(value))
       else if (el.name === 'provider' && attr.name === 'authorities' && value) {
         const renamed = value.split(';').map((part) => own(part)).join(';')

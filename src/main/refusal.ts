@@ -21,7 +21,7 @@ const PATTERNS: Array<[RefusalKind, RegExp]> = [
   ['crash', /FATAL EXCEPTION|SIGSEGV|SIGABRT|SIGBUS|beginning of crash/i],
   [
     'integrity',
-    /UNEVALUATED|integrity check failed|integrity verification failed|device integrity (?:is )?(?:missing|empty|failed)|verdict (?:is )?(?:missing|empty|failed)|no device integrity|not certified/i,
+    /UNEVALUATED|integrity check failed|integrity verification failed|device integrity (?:is )?(?:missing|empty|failed)|verdict (?:is )?(?:missing|empty|failed)|no device integrity|not certified|(?:license|signature) (?:check|verification) (?:failed|error)|invalid licen[cs]e|licen[cs]e invalid|integrity token (?:invalid|failed|rejected)|(?:pairip|libpairipcore|VMRunner)[^\n]{0,80}(?:failed|refused|blocked|invalid|detected)|(?:failed|refused|blocked|invalid|detected)[^\n]{0,80}(?:pairip|libpairipcore)/i,
   ],
   [
     'root',

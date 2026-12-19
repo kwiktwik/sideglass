@@ -81,11 +81,27 @@ export function readEntry(zip: Buffer, name: string): Buffer | null {
 /** v1 signature files. The new signer writes its own. */
 const isSignature = (name: string) => /^META-INF\/([^/]+\.(SF|RSA|DSA|EC)|MANIFEST\.MF)$/i.test(name)
 
+/** Every entry's original CRC from the central directory, keyed by entry name. */
+export function entryCrcs(zip: Buffer): Map<string, number> {
+  const out = new Map<string, number>()
+  // First match wins, matching the original-value lookup PairIP clones rely on.
+  for (const entry of entries(zip)) if (!out.has(entry.name)) out.set(entry.name, entry.crc)
+  return out
+}
+
+export interface RepackOptions {
+  /**
+   * CRCs to write into headers for entries with these names, even when their contents were
+   * replaced. PairIP checks archive CRCs against the original APK, so clones keep them.
+   */
+  crcOverrides?: Map<string, number>
+}
+
 /**
  * A copy of the APK with [replace]d entries and without its old signature. A replaced entry keeps
  * its compression: Android requires resources.arsc to stay stored (uncompressed).
  */
-export function repack(zip: Buffer, replace: Map<string, Buffer>): Buffer {
+export function repack(zip: Buffer, replace: Map<string, Buffer>, options?: RepackOptions): Buffer {
   const locals: Buffer[] = []
   const centrals: Buffer[] = []
   let offset = 0
@@ -100,6 +116,8 @@ export function repack(zip: Buffer, replace: Map<string, Buffer>): Buffer {
       entry.size = contents.length
       entry.compressedSize = entry.data.length
     }
+    const forcedCrc = options?.crcOverrides?.get(original.name)
+    if (forcedCrc !== undefined) entry.crc = forcedCrc
     // Sizes go in the local header, so no data descriptor follows the data.
     entry.flags &= ~0x8
     const name = Buffer.from(entry.name, 'utf8')

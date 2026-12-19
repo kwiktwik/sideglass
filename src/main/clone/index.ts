@@ -8,11 +8,18 @@ import { X509CertificateGenerator } from '@peculiar/x509'
 import type { Adb } from '../adb'
 import type { Sdk } from '../sdk'
 import { installApks, isPackageName, pullApp } from '../store/apk'
+import {
+  detectApkProtections,
+  findPairipWrapperSuperclass,
+  mergeProtections,
+  noProtections,
+  protectionLabels,
+} from '../pairip'
 import { patchManifest } from './axml'
 import { renameResourcePackage, renameResourceStrings } from './arsc'
 import { checkClone, explainInstallError } from './explain'
 import { renameInCode } from './code'
-import { readEntry, repack } from './zip'
+import { entryCrcs, readEntry, repack } from './zip'
 
 const run = promisify(execFile)
 const BUILD_TOOLS = 'build-tools;35.0.0'
@@ -193,6 +200,29 @@ export async function cloneApp(adb: Adb, sdk: Sdk, dataDir: string, options: Clo
   const label = options.label?.trim() || `${(await appLabel(tools, base)) ?? pkg} (clone)`
   const strings = await resourceStrings(tools, base)
 
+  const ordered = [base, ...pulled.filter((p) => p !== base)]
+  // Inspect every APK first: PairIP's wrapper, licence classes and Play Integrity can sit in
+  // the base or a split, and the wrapper's real application class lives in the dex.
+  let protections = noProtections()
+  let wrapperSuperclass: string | null = null
+  for (const apk of ordered) {
+    try {
+      const zip = readFileSync(apk)
+      const found = detectApkProtections(zip)
+      protections = mergeProtections(protections, found)
+      if (!wrapperSuperclass && found.pairipWrapper) wrapperSuperclass = findPairipWrapperSuperclass(zip)
+    } catch (error) {
+      log(`Could not inspect ${basename(apk)} for app protections: ${(error as Error).message}`)
+    }
+  }
+  const detected = protectionLabels(protections)
+  if (detected.length) log(`${pkg}: detected ${detected.join(', ')}.`)
+  if (protections.pairipWrapper) {
+    if (wrapperSuperclass) log(`PairIP wrapper: the clone manifest will use ${wrapperSuperclass} directly.`)
+    else log('PairIP wrapper found, but its real application class could not be read from the dex; the wrapper is kept.')
+  }
+  if (protections.pairip) log('PairIP: keeping original entry CRCs in the clone so its archive checks see the originals.')
+
   const out = join(work, newPkg)
   rmSync(out, { recursive: true, force: true })
   mkdirSync(out, { recursive: true })
@@ -201,13 +231,19 @@ export async function cloneApp(adb: Adb, sdk: Sdk, dataDir: string, options: Clo
   // them as whole string literals, so a short name cannot change part of a longer one.
   const renames = new Map<string, string>()
   // The base APK declares the providers, so it goes first; splits with code then use its names.
-  for (const apk of [base, ...pulled.filter((p) => p !== base)]) {
+  for (const apk of ordered) {
     const name = basename(apk)
     log(`Rewriting ${name}…`)
     const zip = readFileSync(apk)
     const manifest = readEntry(zip, 'AndroidManifest.xml')
     if (!manifest) throw new Error(`${name} has no AndroidManifest.xml`)
-    const patched = patchManifest(manifest, { pkg: newPkg, label: apk === base ? label : undefined, resolve: (id) => strings.get(id) ?? null })
+    if (protections.pairipWrapper && !wrapperSuperclass) wrapperSuperclass = findPairipWrapperSuperclass(zip)
+    const patched = patchManifest(manifest, {
+      pkg: newPkg,
+      label: apk === base ? label : undefined,
+      resolve: (id) => strings.get(id) ?? null,
+      applicationClass: protections.pairipWrapper ? (wrapperSuperclass ?? undefined) : undefined,
+    })
     if (patched.oldPkg !== pkg) throw new Error(`${name} belongs to ${patched.oldPkg}, not ${pkg}`)
     for (const [from, to] of patched.renames) renames.set(from, to)
     const replace = new Map([['AndroidManifest.xml', patched.manifest]])
@@ -236,7 +272,8 @@ export async function cloneApp(adb: Adb, sdk: Sdk, dataDir: string, options: Clo
     const unsigned = join(out, `unsigned-${name}`)
     const aligned = join(out, `aligned-${name}`)
     const final = join(out, name)
-    writeFileSync(unsigned, repack(zip, replace))
+    const crcOverrides = protections.pairip ? entryCrcs(zip) : undefined
+    writeFileSync(unsigned, repack(zip, replace, crcOverrides ? { crcOverrides } : undefined))
     await alignApk(tools, unsigned, aligned)
     await run(tools.apksigner, ['sign', '--key', key.key, '--cert', key.cert, '--out', final, aligned], { timeout: 300_000 }).catch(
       (error: Error & { stderr?: string }) => {

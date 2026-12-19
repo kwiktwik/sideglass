@@ -55,6 +55,34 @@ test('the hooks agent does not touch Java until the host calls prepare', () => {
   assert.equal(AGENT_SOURCE.includes('\nhookNative()\n'), false)
 })
 
+test('the agent carries clean-room PairIP Java hooks without requiring VMRunner', () => {
+  for (const marker of [
+    'com.pairip.SignatureCheck',
+    'verifyIntegrity',
+    'verifySignatureMatches',
+    'com.pairip.licensecheck.LicenseClient',
+    'initializeLicenseCheck',
+    'performLocalInstallerCheck',
+    'FULL_CHECK_OK',
+    'com.pairip.licensecheck3.LicenseClientV3',
+    'processResponse',
+    'com.pairip.licensecheck.LicenseActivity',
+    'showPaywallAndCloseApp',
+    'logAndShowErrorDialog',
+    'com.pairip.licensecheck.LicenseResponseHelper',
+    'validateResponse',
+    'verifySignature',
+    'getRepeatedCheckMetadata',
+    'com.pairip.licensecheck.ResponseValidator',
+    'com.pairip.licensecheck3.ResponseValidator',
+    'installPairipHooks()',
+  ]) {
+    assert.ok(AGENT_SOURCE.includes(marker), marker)
+  }
+  assert.equal(/Java\.use\(['"]com\.pairip\.VMRunner/.test(AGENT_SOURCE), false)
+  assert.doesNotThrow(() => new Function('rpc', AGENT_SOURCE))
+})
+
 test('proc maps are filtered in native code and read() stays unhooked', () => {
   assert.match(AGENT_SOURCE, /new CModule\(MAPS_FILTER_C/)
   assert.match(AGENT_SOURCE, /memfd_create/)
@@ -73,4 +101,39 @@ test('proc maps are filtered in native code and read() stays unhooked', () => {
   const prepareBody = AGENT_SOURCE.slice(prepareAt, AGENT_SOURCE.indexOf('started: function'))
   assert.ok(prepareBody.indexOf('installMapsFilter') !== -1)
   assert.ok(prepareBody.indexOf('installMapsFilter') < prepareBody.indexOf('queueJava(function'))
+})
+
+test('native PairIP property, path, directory and tracer checks are masked in the CModule', () => {
+  for (const marker of [
+    '__system_property_get',
+    '__system_property_read_callback',
+    '__system_property_read',
+    'TracerPid:',
+    'sg_prop_cb',
+    'gum_invocation_context_replace_nth_argument',
+    'lsposed',
+    'shamiko',
+    'riru',
+    'sgsys',
+    '/data/adb',
+    'access',
+    'faccessat',
+    'stat',
+    'lstat',
+    'fstatat',
+    'opendir',
+    'readdir',
+  ]) {
+    assert.ok(AGENT_SOURCE.includes(marker), marker)
+  }
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('__system_property_get'\), ptr\(3\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('__system_property_read_callback'\), ptr\(4\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('__system_property_read'\), ptr\(9\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('access'\), ptr\(5\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('faccessat'\), ptr\(6\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('stat'\), ptr\(5\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('lstat'\), ptr\(5\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('fstatat'\), ptr\(6\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('opendir'\), ptr\(8\)\)/)
+  assert.match(AGENT_SOURCE, /arm\(globalExport\('readdir'\), ptr\(7\)\)/)
 })

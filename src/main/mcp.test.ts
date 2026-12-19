@@ -270,6 +270,32 @@ test('set_network_exit is an error when the saved exit does not come up', async 
   assert.match(result.text, /Saved, but the exit is error: Connection refused/)
 })
 
+test('clone_app creates the clone through the same session pipeline', async () => {
+  let options: unknown
+  const controller = withSession({
+    cloneApp: async (given: unknown) => {
+      options = given
+      return {
+        pkg: 'com.example.clone',
+        label: 'Example (clone)',
+        install: 'Success',
+        warning: 'The clone closed by itself right after starting.',
+      }
+    },
+  })
+  const { call } = await connect(controller)
+  const result = await call('clone_app', { package: 'com.example', new_package: 'com.example.clone' })
+  assert.equal(result.isError, false)
+  assert.deepEqual(options, {
+    pkg: 'com.example',
+    newPkg: 'com.example.clone',
+    label: undefined,
+    open: false,
+  })
+  assert.match(result.text, /com\.example\.clone/)
+  assert.match(result.text, /warning/)
+})
+
 test('every tool call is reported to the listener, and a throwing listener changes nothing', async () => {
   const calls: [string, unknown][] = []
   const controller = withSession({ setHooksEnabled: (on: boolean) => `hooks ${on}` })

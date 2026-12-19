@@ -26,6 +26,12 @@ test('a real root or frida detection is reported', () => {
   assert.equal(classifyRefusal([line('frida-server was detected')], 'com.example', 10)?.kind, 'frida')
 })
 
+test('PairIP and licence check failures are integrity refusals, success tokens are not', () => {
+  assert.equal(classifyRefusal([line('PairIP signature check failed')], 'com.example', 10)?.kind, 'integrity')
+  assert.equal(classifyRefusal([line('License verification failed')], 'com.example', 10)?.kind, 'integrity')
+  assert.equal(classifyRefusal([line('PairIP license check passed')], 'com.example', 10), null)
+})
+
 test('log lines from another pid are ignored', () => {
   assert.equal(classifyRefusal([line('FATAL EXCEPTION: main', 99)], 'com.example', 10), null)
 })

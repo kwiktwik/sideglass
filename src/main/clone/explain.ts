@@ -17,14 +17,33 @@ export function explainInstallError(message: string, newPkg: string): string {
 }
 
 /** A crash cause, turned into the limitation behind it. */
-function explainCrash(cause: string): string {
+export function explainCrash(cause: string): string {
   const rules: [RegExp, string][] = [
-    [/signature|signing|tamper|SigningInfo|getPackageInfo.*GET_SIGNATURES/i, 'The app checks its own signature. A clone is signed with a different key, so it refuses to run.'],
-    [/pairip|LicenseClient|LicenseChecker|com\.android\.vending\.licensing|licen[cs]e/i, 'The app checks its Google Play licence, which is tied to the original package name.'],
-    [/integrity|SafetyNet|attestation/i, 'The app uses Play Integrity or SafetyNet, which reports the clone as modified.'],
-    [/should start with your package name|authority|ContentProvider/i, 'The app’s code expects its original package name for a content provider, and that name could not be changed in the code.'],
+    [
+      /pairip|libpairipcore|VMRunner|SignatureCheck|LicenseClient|LicenseContentProvider|LicenseResponseHelper|LicenseActivity|ResponseValidator|LicenseClientV3|com\.pairip/i,
+      'The app uses PairIP (Google Play’s integrity wrapper). It checks the app’s signature, licence, install source and archive entries, which change in a clone.',
+    ],
+    [
+      /integrity|SafetyNet|attestation|IntegrityToken|play\.core\.integrity/i,
+      'The app uses Play Integrity or SafetyNet, which reports the clone as modified or not installed by Play.',
+    ],
+    [
+      /com\.android\.vending|LicenseChecker|CHECK_LICENSE|licen[cs]e/i,
+      'The app checks its Google Play licence, which is tied to the original package name and signature.',
+    ],
+    [
+      /signature|signing|tamper|SigningInfo|getPackageInfo.*GET_SIGNATURES|GET_SIGNING/i,
+      'The app checks its own signature. A clone is signed with a different key, so it refuses to run.',
+    ],
+    [
+      /should start with your package name|authority|ContentProvider/i,
+      'The app’s code expects its original package name for a content provider, and that name could not be changed in the code.',
+    ],
     [/google_app_id|FirebaseApp|Firebase/i, 'Firebase is set up for the original package name only.'],
-    [/UnsatisfiedLinkError/i, 'The app’s native code could not load in the clone (it may check the package name or install path).'],
+    [
+      /UnsatisfiedLinkError/i,
+      'The app’s native code could not load in the clone (it may check the package name or install path).',
+    ],
   ]
   const hit = rules.find(([pattern]) => pattern.test(cause))
   return hit ? hit[1] : 'The app crashed on start. It probably checks something only the original has (its package name, signature or install source).'
@@ -63,7 +82,9 @@ export async function checkClone(adb: Adb, pkg: string, open = true): Promise<st
     }
   }
   const alive = (await adb.shell(`pidof ${pkg}`).catch(() => '')).trim()
-  if (!alive) return 'The clone closed by itself right after starting. The app probably checks that it is the original (its signature or package name) and quits.'
+  if (!alive) {
+    return 'The clone closed by itself right after starting. It probably checks that it is the original (its signature, package name, Play licence, PairIP or Play Integrity) and quits.'
+  }
   if (!open) await adb.shell(`am force-stop ${pkg}`).catch(() => undefined)
   return null
 }

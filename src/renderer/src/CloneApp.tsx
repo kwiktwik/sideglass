@@ -81,7 +81,11 @@ export function CloneApp({
             is installed
           </label>
           <ul className="muted small">
-            <li>Apps that check their own signature, Google sign-in, Play licensing or Play Integrity may refuse to run as a clone.</li>
+            <li>
+              Apps that check their own signature, Google sign-in, Play licensing (including PairIP) or Play
+              Integrity may still refuse to run as a clone. Sideglass patches PairIP’s manifest wrapper and archive
+              checksums where it can.
+            </li>
             <li>Cloning again with the same package name updates the earlier clone.</li>
           </ul>
           {problem && (
