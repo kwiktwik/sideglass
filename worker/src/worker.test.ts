@@ -2846,6 +2846,7 @@ const ROUTES: Record<string, Isolation> = {
   // The lab's heartbeat: the signed phone token is the credential (see the phone heartbeat test).
   'POST /cloud/heartbeat': 'public',
   // Flow replay on a lab: the runner key, then the run's phone token (see the flow runner tests).
+  'POST /cloud/flows': 'public',
   'POST /cloud/flow-runs/claim': 'public',
   'POST /cloud/flow-runs/:id/snapshot': 'public',
   'PUT /cloud/flow-runs/:id/shots/:sha256': 'public',
@@ -4229,4 +4230,15 @@ test('a run that broke is compared with the last run that passed, and never beco
   const again = await cloud.uploadUiSnapshot(who, uiBody({ ...good, versionName: '4.14.0', capturedAt: good.capturedAt + 2 * day }))
   assert.match(broken.url, new RegExp(`from=${base.id}`))
   assert.match(again.url, new RegExp(`from=${base.id}`))
+})
+
+test('a flow saved on a cloud phone goes to the workspace that holds the phone, only while it is open (P4-11)', async () => {
+  const { cloud, who } = await runnerSetup('pro')
+  const phone = await cloud.openPhone(who)
+  const saved = await cloud.createFlowFromPhone(`Bearer ${phone.uiToken}`, { name: 'Checkout', flow: FLOW, secrets: { password: 'hunter2-very-secret' } })
+  assert.deepEqual((await cloud.listFlows(who)).flows.map((f) => [f.id, f.name, f.secrets]), [[saved.id, 'Checkout', ['password']]])
+  assert.equal(dump(cloud).includes('hunter2'), false)
+  await assert.rejects(() => cloud.createFlowFromPhone('Bearer forged', { flow: FLOW }), /Phone token refused/)
+  await cloud.closePhone(who, phone.id)
+  await assert.rejects(() => cloud.createFlowFromPhone(`Bearer ${phone.uiToken}`, { flow: FLOW }), /session has ended/)
 })

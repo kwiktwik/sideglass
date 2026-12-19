@@ -141,6 +141,7 @@ if (cloudKeys) {
       await new Promise<void>((done, fail) => execFile(cmd, args, { timeout: 180_000 }, (error) => (error ? fail(error) : done())))
     },
   })
+  for (const [n, slot] of slots) slot.saveFlow = (body) => cloud!.saveFlow(n, body)
   // No phone can be bound until its slot has been rebuilt in this process (also after a crash or a restart).
   void cloud.start()
   setInterval(() => void cloud?.tick(), 15_000).unref()

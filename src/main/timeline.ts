@@ -28,12 +28,14 @@ export function inputForRequest(
 /** Inputs recorded while the user drives the phone, so requests can be grouped under them. */
 export class Timeline {
   readonly inputs: PhoneInput[] = []
+  /** The full text of each typed input (the label keeps 80 characters), for saving a flow. Never sent to a window. */
+  readonly typed = new Map<string, string>()
   private nextId = 0
 
   add(input: Omit<PhoneInput, 'id' | 'at'> & { at?: number }): PhoneInput {
     const row: PhoneInput = { ...input, id: `${Date.now().toString(36)}-${this.nextId++}`, at: input.at ?? Date.now() }
     this.inputs.push(row)
-    if (this.inputs.length > 2000) this.inputs.shift()
+    if (this.inputs.length > 2000) this.typed.delete(this.inputs.shift()!.id)
     return row
   }
 
@@ -50,5 +52,6 @@ export class Timeline {
 
   clear(): void {
     this.inputs.length = 0
+    this.typed.clear()
   }
 }

@@ -351,6 +351,14 @@ export async function createShareLink(file: string, cipher: TokenCipher, title: 
   return data.url
 }
 
+/** Saves a flow to the workspace (P4-11). The secret values are sealed there and never come back. */
+export async function saveCloudFlow(file: string, cipher: TokenCipher, body: { name: string; flow: unknown; secrets: Record<string, string> }, fetcher: typeof fetch = fetch): Promise<{ id: string; name: string }> {
+  const loaded = await loadAccount(file, cipher)
+  if (!loaded) throw new Error('Sign in to Sideglass Cloud to save flows.')
+  const origin = loaded.stored.origin || cloudOrigin()
+  return cloudJson(origin, '/v1/workspaces/current/flows', loaded.token, { method: 'POST', body: JSON.stringify(body) }, fetcher)
+}
+
 export async function pushAnalysis(file: string, cipher: TokenCipher, body: unknown, fetcher: typeof fetch = fetch): Promise<{ id: string }> {
   const loaded = await loadAccount(file, cipher)
   if (!loaded) throw new Error('Sign in to Sideglass Cloud to keep this analysis.')

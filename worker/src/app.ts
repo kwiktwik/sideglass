@@ -279,6 +279,7 @@ app.all('/v1/admin/*', () => {
 app.get('/.well-known/sideglass-phone-keys.json', async (c) => json(await cloudOf(c).phoneKeys()))
 app.post('/cloud/heartbeat', async (c) => json(await cloudOf(c).phoneHeartbeat(c.req.header('authorization') ?? null, await body(c, bodies.object))))
 // Flow replay (P4-13): a lab claims a run with the runner key, then uploads and finishes it with the run's phone token.
+app.post('/cloud/flows', async (c) => json(await cloudOf(c).createFlowFromPhone(c.req.header('authorization') ?? null, await body(c, bodies.object)), 201))
 app.post('/cloud/flow-runs/claim', async (c) => json(await cloudOf(c).claimFlowRun(c.req.header('authorization') ?? null, await body(c, bodies.object))))
 app.post('/cloud/flow-runs/:id/snapshot', async (c) =>
   json(await cloudOf(c).uploadFlowRunSnapshot(c.req.header('authorization') ?? null, c.req.param('id'), await rawBody(c, UI_SNAPSHOT_MAX_BYTES, 'A UI snapshot can be at most 5 MB.')), 201),

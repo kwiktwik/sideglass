@@ -36,6 +36,8 @@ export interface TimelineOptions {
   package: string
   /** The nodes on screen when input [input] happened, when known; lets a tap aim at an element instead of a point. */
   screenAt?: (input: PhoneInput) => readonly UiNode[] | undefined
+  /** The full text a text input typed, when known: its label keeps only 80 characters. */
+  typedText?: (input: PhoneInput) => string | undefined
 }
 
 /** Steps for the inputs of one session, oldest first. Phone-play inputs and inputs the runner cannot repeat are left out. */
@@ -59,8 +61,9 @@ export function timelineToFlow(inputs: readonly PhoneInput[], options: TimelineO
     } else if (input.kind === 'key') {
       const key = KEY_NAMES[label.toLowerCase()]
       if (key) steps.push({ do: 'key', value: key })
-    } else if (input.kind === 'text' && (m = /^Type “([\s\S]*)”$/.exec(label))) {
-      steps.push({ do: 'text', value: m[1] })
+    } else if (input.kind === 'text') {
+      const value = options.typedText?.(input) ?? /^Type “([\s\S]*)”$/.exec(label)?.[1]
+      if (value !== undefined) steps.push({ do: 'text', value })
     }
   }
   return { name: options.name, package: options.package, steps }

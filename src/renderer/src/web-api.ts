@@ -93,6 +93,8 @@ const CHANNELS: Record<string, string> = {
   profileInstalled: 'profile:installed',
   exportProfile: 'profile:export',
   shareCalls: 'calls:share',
+  flowDraft: 'flow:draft',
+  saveFlow: 'flow:save',
   analyseApp: 'cloud:analyse',
   recordingState: 'record:state',
   startRecording: 'record:start',

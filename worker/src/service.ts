@@ -692,6 +692,17 @@ export class CloudService {
     return claimed ?? { run: null }
   }
 
+  /** A flow saved on a cloud phone (P4-11): the phone's token says which workspace it goes to, while the phone is open. */
+  async createFlowFromPhone(authorization: string | null, input: Record<string, unknown>) {
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
+    const { session } = await this.phones.sessionOf(token)
+    if (session.endedAt !== null) throw new CloudError(401, 'token', 'That phone session has ended.')
+    const workspace = await this.store.workspaces.byId(session.workspaceId)
+    const user = workspace ? await this.store.users.byId(workspace.ownerId) : null
+    if (!workspace || !user) throw new CloudError(404, 'workspace', 'No such workspace.')
+    return this.createFlow({ user, workspace, kind: 'token' }, input)
+  }
+
   /** The run a phone token plays, with its workspace and the workspace owner as the principal its uploads are made as. */
   private async flowRunOf(authorization: string | null, runId: string) {
     const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''

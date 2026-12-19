@@ -104,6 +104,8 @@ contextBridge.exposeInMainWorld('api', {
   profileApk: invoke('profile:apk'),
   exportProfile: invoke('profile:export'),
   shareCalls: invoke('calls:share'),
+  flowDraft: invoke('flow:draft'),
+  saveFlow: invoke('flow:save'),
   analyseApp: invoke('cloud:analyse'),
   recordingState: invoke('record:state'),
   startRecording: invoke('record:start'),
