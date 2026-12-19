@@ -48,8 +48,17 @@ function packageFingerprint(dump: string): string {
     .join('\n')
 }
 
+/**
+ * Bumped when the scan reads more than before, so an entry from an older scan is not reused.
+ * 2: every APK from `pm path`, not only base.apk.
+ */
+const INSPECTION_SCAN = 2
+
 function cacheKey(pkg: string, fingerprint: string): string {
-  return createHash('sha256').update(`${pkg}\n${fingerprint}`).digest('hex').slice(0, 24)
+  return createHash('sha256')
+    .update(`${pkg}\n${fingerprint}\nscan=${INSPECTION_SCAN}`)
+    .digest('hex')
+    .slice(0, 24)
 }
 
 /**

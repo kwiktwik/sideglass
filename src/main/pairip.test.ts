@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32 } from 'node:zlib'
@@ -365,6 +366,56 @@ test('installedProtections does not cache a read that missed a split', async () 
     const recovered = await installedProtections(adb, 'com.example', join(dir, 'data'))
     assert.equal(recovered.pairipNative, true)
     assert.equal(pulls, 4)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('installedProtections ignores an entry cached by the base-only scan', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sg-pairip-old-'))
+  try {
+    const base = join(dir, 'base.apk')
+    const split = join(dir, 'split.apk')
+    writeFileSync(
+      base,
+      makeZip({
+        'classes.dex': fakeDex([{ descriptor: 'Lcom/pairip/licensecheck/LicenseClient;' }]),
+      }),
+    )
+    writeFileSync(split, makeZip({ 'lib/arm64-v8a/libpairipcore.so': Buffer.from('ELF') }))
+
+    const dump = '  versionCode=3\n  versionName=1.3\n  lastUpdateTime=2026-01-03\n  codePath=/data/app/x\n'
+    // The file the base-only scan wrote for this same app version, keyed without a scan generation.
+    const fingerprint = 'versionCode=3\nversionName=1.3\nlastUpdateTime=2026-01-03\ncodePath=/data/app/x'
+    const oldKey = createHash('sha256').update(`com.example\n${fingerprint}`).digest('hex').slice(0, 24)
+    const inspections = join(dir, 'data', 'inspections')
+    mkdirSync(inspections, { recursive: true })
+    writeFileSync(
+      join(inspections, `${oldKey}.json`),
+      JSON.stringify({ pkg: 'com.example', protections: { ...noProtections(), pairipLicense: true, pairipNative: false } }),
+    )
+
+    let pulls = 0
+    const adb = {
+      shell: async (command: string) => {
+        if (command.startsWith('dumpsys package')) return dump
+        if (command.startsWith('pm path')) {
+          return 'package:/data/app/x/base.apk\npackage:/data/app/x/split_config.arm64_v8a.apk\n'
+        }
+        return ''
+      },
+      exec: async (args: string[]) => {
+        if (args[0] !== 'pull') return ''
+        pulls++
+        copyFileSync(String(args[1]).endsWith('/split_config.arm64_v8a.apk') ? split : base, args[2])
+        return ''
+      },
+    } as unknown as Adb
+
+    const fresh = await installedProtections(adb, 'com.example', join(dir, 'data'))
+    assert.equal(fresh.pairipLicense, true)
+    assert.equal(fresh.pairipNative, true)
+    assert.equal(pulls, 2)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

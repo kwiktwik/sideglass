@@ -141,3 +141,26 @@ test('native PairIP property, path, directory and tracer checks are masked in th
   assert.equal(AGENT_SOURCE.includes('AP4A.250105.002'), false)
   assert.match(AGENT_SOURCE, /ro\.build\.version\.sdk\\", \\"33\\"/)
 })
+
+test('the Java SystemProperties hook masks the same identity values as the native read', () => {
+  const piece = (start: string, end: string) => {
+    const from = AGENT_SOURCE.indexOf(start)
+    assert.ok(from >= 0, start)
+    return AGENT_SOURCE.slice(from, AGENT_SOURCE.indexOf(end, from) + end.length)
+  }
+  const code = [
+    piece('var EMU_VALUE =', '\n'),
+    piece('var PROP_REWRITES = {', '\n}\n'),
+    piece('var IDENTITY_KEY =', '\n'),
+    piece('function sanitizeProp(key, value) {', '\n}\n'),
+    'return sanitizeProp',
+  ].join('\n')
+  const sanitizeProp = new Function(code)() as (key: string, value: string) => string
+
+  assert.equal(sanitizeProp('ro.build.fingerprint', 'google/sdk_gphone64_arm64/emu64a:13/TE1A/1:user/release-keys'), '')
+  assert.equal(sanitizeProp('ro.build.fingerprint', 'google/akita/akita:14/AP2A/1:user/release-keys'), 'google/akita/akita:14/AP2A/1:user/release-keys')
+  assert.equal(sanitizeProp('ro.product.model', 'sdk_gphone64_arm64'), 'Pixel 8a')
+  assert.equal(sanitizeProp('ro.build.version.release', '13'), '13')
+  assert.equal(sanitizeProp('ro.kernel.qemu', '1'), '')
+  assert.equal(sanitizeProp('persist.sys.emulator_note', 'emulator'), 'emulator')
+})

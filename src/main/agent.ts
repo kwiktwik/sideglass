@@ -533,7 +533,18 @@ var PROP_REWRITES = {
   'ro.boot.vbmeta.device_state': 'locked',
   'ro.boot.verifiedbootstate': 'green',
   'ro.boot.flash.locked': '1',
+  'ro.hardware': 'akita',
+  'ro.product.model': 'Pixel 8a',
+  'ro.product.brand': 'google',
+  'ro.product.manufacturer': 'Google',
+  'ro.product.name': 'akita',
+  'ro.product.device': 'akita',
+  'ro.build.flavor': 'akita-user',
+  'ro.build.product': 'akita',
 }
+
+// Same prefixes as identity_key in the CModule.
+var IDENTITY_KEY = /^ro\.(build|product|boot|vendor\.build|system\.build|odm\.build|system_ext\.build|bootimage)\./
 
 // Kept in step with the native HIDE_WORDS / path_hidden list in the CModule so the Java
 // File.exists layer hides the same paths (/data/adb, riru, sgsys, daemonsu) the native layer does.
@@ -550,6 +561,9 @@ function sanitizeProp(key, value) {
   var k = String(key)
   if (/qemu|goldfish|ranchu|vbox|genymotion|gmo/i.test(k)) return ''
   if (PROP_REWRITES[k] !== undefined) return PROP_REWRITES[k]
+  // Same as prop_sanitize: an emulator identity value is cleared, so SystemProperties.get
+  // agrees with Build and __system_property_get.
+  if (IDENTITY_KEY.test(k) && value && EMU_VALUE.test(String(value))) return ''
   return value
 }
 
