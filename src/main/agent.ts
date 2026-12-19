@@ -244,9 +244,9 @@ static int prop_rewrite(const char *key, char *out, int outsz) {
   else if (same(key, "ro.boot.vbmeta.device_state")) v = "locked";
   else if (same(key, "ro.boot.verifiedbootstate")) v = "green";
   else if (same(key, "ro.boot.flash.locked")) v = "1";
-  else if (same(key, "ro.hardware")) v = "tensor_g3";
+  else if (same(key, "ro.hardware")) v = "zuma";
   else if (same(key, "ro.build.fingerprint")) v = "google/akita/akita:15/AP4A.250105.002/12739263:user/release-keys";
-  else if (same(key, "ro.product.model")) v = "Pixel 8";
+  else if (same(key, "ro.product.model")) v = "Pixel 8a";
   else if (same(key, "ro.product.brand")) v = "google";
   else if (same(key, "ro.product.manufacturer")) v = "Google";
   else if (same(key, "ro.product.name")) v = "akita";
@@ -255,6 +255,7 @@ static int prop_rewrite(const char *key, char *out, int outsz) {
   else if (same(key, "ro.build.version.incremental")) v = "12739263";
   else if (same(key, "ro.build.version.release")) v = "15";
   else if (same(key, "ro.build.version.sdk")) v = "35";
+  else if (same(key, "ro.build.version.security_patch")) v = "2025-01-05";
   else if (same(key, "ro.build.flavor")) v = "akita-user";
   else if (same(key, "ro.build.product")) v = "akita";
   else if (same(key, "ro.build.description")) v = "akita-user 15 AP4A.250105.002 12739263 release-keys";
@@ -489,7 +490,7 @@ int sg_scrub_ok(void) {
   if (out[0] != '0') return 0;
   if (prop_sanitize("ro.kernel.qemu", "1", out, PROP_OUT) != 0) return 0;
   if (prop_sanitize("ro.hardware", "ranchu", out, PROP_OUT) < 0) return 0;
-  if (same(out, "tensor_g3") == 0) return 0;
+  if (same(out, "zuma") == 0) return 0;
   return 1;
 }
 `
@@ -508,16 +509,28 @@ function pin(cb) { pinned.push(cb); return cb }
 
 /* --- what a normal phone looks like --- */
 
+// One real device — Pixel 8a (akita), Android 15 AP4A.250105.002 — kept identical to prop_rewrite
+// in the CModule so the Java Build fields and __system_property_get agree. VERSION is spoofed
+// separately below because those fields live on android.os.Build$VERSION, not android.os.Build.
 var BUILD_SPOOF = {
   FINGERPRINT: 'google/akita/akita:15/AP4A.250105.002/12739263:user/release-keys',
-  MODEL: 'Pixel 8',
+  MODEL: 'Pixel 8a',
   BRAND: 'google',
   MANUFACTURER: 'Google',
   PRODUCT: 'akita',
   DEVICE: 'akita',
-  HARDWARE: 'tensor_g3',
+  HARDWARE: 'zuma',
+  ID: 'AP4A.250105.002',
+  DISPLAY: 'AP4A.250105.002',
   TAGS: 'release-keys',
   TYPE: 'user',
+}
+
+var VERSION_SPOOF = {
+  RELEASE: '15',
+  SDK_INT: 35,
+  INCREMENTAL: '12739263',
+  SECURITY_PATCH: '2025-01-05',
 }
 
 var PROP_REWRITES = {
@@ -530,7 +543,9 @@ var PROP_REWRITES = {
   'ro.boot.flash.locked': '1',
 }
 
-var HIDE_PATH = /\/su\b|supersu|superuser|magisk|busybox|frida|xposed|edxposed|lsposed|zygisk|shamiko/i
+// Kept in step with the native HIDE_WORDS / path_hidden list in the CModule so the Java
+// File.exists layer hides the same paths (/data/adb, riru, sgsys, daemonsu) the native layer does.
+var HIDE_PATH = /\/su\b|\/data\/adb|supersu|superuser|daemonsu|magisk|busybox|frida|xposed|edxposed|lsposed|zygisk|shamiko|riru|sgsys/i
 
 var HIDE_PKGS = [
   'com.topjohnwu.magisk', 'eu.chainfire.supersu', 'com.koushikdutta.superuser',
@@ -992,6 +1007,13 @@ function installJavaHooks(hint, attempt) {
   sgTry('Build spoof', function () {
       var Build = Java.use('android.os.Build')
       for (var field in BUILD_SPOOF) Build[field].value = BUILD_SPOOF[field]
+    })
+
+    sgTry('Build.VERSION spoof', function () {
+      var V = Java.use('android.os.Build$VERSION')
+      for (var field in VERSION_SPOOF) {
+        try { V[field].value = VERSION_SPOOF[field] } catch (e) { sgLog('debug', 'VERSION.' + field + ' skipped (' + e + ')') }
+      }
     })
 
     sgTry('SystemProperties sanitize', function () {

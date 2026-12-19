@@ -629,11 +629,12 @@ export class Session extends EventEmitter {
     const adb = this.requireAdb()
     const notes: string[] = []
     // dumpsys lists permissions/components, not dex or bundled libraries: inspect the cached
-    // base APK too so PairIP wrappers and Play Integrity are seen. Falls back to the dump.
+    // base APK too so PairIP wrappers and Play Integrity are seen. This needs no root — `pm path`
+    // plus `adb pull` of base.apk works on an unrooted phone — and falls back to the dump on failure.
     const dump = await adb.shell(`dumpsys package ${pkg}`).catch(() => '')
-    const protections = this.rooted
-      ? await installedProtections(adb, pkg, this.dataDir, dump).catch(() => detectProtectionsFromDump(dump))
-      : detectProtectionsFromDump(dump)
+    const protections = await installedProtections(adb, pkg, this.dataDir, dump).catch(() =>
+      detectProtectionsFromDump(dump),
+    )
     let playAccount: boolean | undefined
     // A real phone has Google Play already; only the virtual phone needs it put in.
     if (this.mode === 'virtual' && needsPlayStore(protections)) {
