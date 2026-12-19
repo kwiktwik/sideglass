@@ -319,6 +319,42 @@ test('MCP tools count as mcp plus their matching feature', () => {
   assert.deepEqual(featuresForMcpTool('set_network_exit', { kind: 'ssh', target: 'me@box' }), ['mcp', 'network_exit'])
   assert.deepEqual(featuresForMcpTool('launch_app', { package: 'com.example', unpin: true }), ['mcp', 'unpin'])
   assert.deepEqual(featuresForMcpTool('install_app', { source: 'play', target: 'x' }), ['mcp', 'play_install'])
+  assert.deepEqual(featuresForMcpTool('uninstall_app', { package: 'com.example.app', serial: 'R5CT' }), ['mcp'])
+})
+
+test('uninstall_app uses the capture phone, and without one asks for a serial or refuses another lab phone', async () => {
+  let got: unknown[] = []
+  const running = await connect(
+    withSession({
+      uninstallApp: async (pkg: string, serial?: string) => {
+        got = [pkg, serial]
+        return `${pkg} uninstalled from ${serial ?? 'capture'}`
+      },
+    }),
+  )
+  const ok = await running.call('uninstall_app', { package: 'com.example.app' })
+  assert.equal(ok.isError, false)
+  assert.equal(ok.text, 'com.example.app uninstalled from capture')
+  assert.equal((await running.call('uninstall_app', { package: 'com.example.app', serial: 'R5CT' })).text, 'com.example.app uninstalled from R5CT')
+  assert.deepEqual(got, ['com.example.app', 'R5CT'])
+
+  const idle = await connect({
+    session: null,
+    requireSession: () => {
+      throw new Error('Session not started')
+    },
+    settings: () => ({}),
+    note: () => null,
+    upstream: { state: { state: 'off' } },
+    pinSerial: '127.0.0.1:5555',
+  })
+  const missing = await idle.call('uninstall_app', { package: 'com.example.app' })
+  assert.equal(missing.isError, true)
+  assert.match(missing.text, /start_phone/)
+  const other = await idle.call('uninstall_app', { package: 'com.example.app', serial: '127.0.0.1:5556' })
+  assert.equal(other.isError, true)
+  assert.match(other.text, /only use its own device/)
+  assert.match((await idle.call('uninstall_app', { package: 'not a package' })).text, /Invalid package name/)
 })
 
 test('analytics_events and remote_config decode the session calls', async () => {

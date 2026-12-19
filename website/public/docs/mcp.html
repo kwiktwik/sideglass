@@ -59,7 +59,7 @@
   <tr><th>Group</th><th>Tools</th></tr>
   <tr><td>Phone</td><td><code>status</code>, <code>start_phone</code>, <code>stop_phone</code>, <code>screenshot</code>, <code>ui_tree</code>, <code>tap</code> (a point, or an element by text or id), <code>swipe</code>, <code>type_text</code>, <code>press_key</code></td></tr>
   <tr><td>Network exit</td><td><code>network_exit</code>, <code>set_network_exit</code>, <code>check_network_exit</code></td></tr>
-  <tr><td>Apps</td><td><code>list_apps</code>, <code>install_app</code> (Play link or F-Droid), <code>install_apk</code>, <code>install_from_device</code>, <code>search_fdroid</code>, <code>launch_app</code> (with <code>unpin</code>), <code>set_hooks</code>, <code>clone_app</code></td></tr>
+  <tr><td>Apps</td><td><code>list_apps</code>, <code>install_app</code> (Play link or F-Droid), <code>install_apk</code>, <code>install_from_device</code>, <code>uninstall_app</code> (capture phone, or <code>serial</code> from <code>list_devices</code>), <code>search_fdroid</code>, <code>launch_app</code> (with <code>unpin</code>), <code>set_hooks</code>, <code>clone_app</code></td></tr>
   <tr><td>Capture</td><td><code>list_requests</code> (use <code>since</code> to see what one action caused), <code>get_request</code> (<code>decode: "proto"</code>), <code>replay_request</code>, <code>rules</code> (block or mock), <code>timeline</code>, <code>notifications</code>, <code>refused_tls</code>, <code>logcat</code>, <code>clear_capture</code>, <code>load_proto</code></td></tr>
   <tr><td>History</td><td><code>list_sessions</code>, <code>search_history</code>, <code>load_session</code></td></tr>
   <tr><td>Record</td><td><code>start_recording</code>, <code>stop_recording</code>, <code>export_har</code></td></tr>
@@ -67,6 +67,7 @@
   <tr><td>Watch</td><td><code>watch_request</code> (needs a signed-in Sideglass Cloud account)</td></tr>
 </table>
 <p>Files an agent hands over (<code>install_apk</code>, <code>load_proto</code>) are absolute paths on this computer.</p>
+<p><code>uninstall_app</code> removes a user-installed app and its data from the capture phone (the emulator or a connected phone). Pass <code>serial</code> from <code>list_devices</code> to remove it from a different connected phone; that phone does not have to be the one capturing. Preinstalled system apps are left in place.</p>
 
 <h2 id="example">Try it</h2>
 <p>Ask your agent: “Open Chrome on the Sideglass phone, search for weather in Paris, and tell me which APIs the results page called.”</p>

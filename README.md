@@ -269,7 +269,7 @@ An agent can then drive the phone and read what it sent:
 |---|---|
 | Phone | `status`, `start_phone`, `block_quic`, `stop_phone`, `screenshot`, `ui_tree`, `tap` (a point or an element by text or id), `swipe`, `type_text`, `press_key` |
 | Network exit | `network_exit`, `set_network_exit` (`off`, `ssh`, `socks` or `http`; fails closed like the Settings form), `check_network_exit` (exit IP and country) |
-| Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
+| Apps | `list_apps`, `install_app` (Play link or F-Droid), `install_apk` (files, split APKs together), `install_from_device` (copy from another adb device), `uninstall_app` (capture phone, or `serial` from `list_devices`), `search_fdroid`, `launch_app` (with `unpin`), `set_hooks`, `clone_app` |
 | Capture | `list_requests` (filter, and `since` to see what one action caused), `get_request` (`decode: "proto"`), `replay_request`, `ws_frames` (WebSocket messages), `rules` (block or mock), `timeline`, `notifications`, `refused_tls`, `logcat`, `clear_capture`, `load_proto` |
 | Screens | `screen_map` (the screens visited, the taps between them, and per screen its screenshot, UI tree and calls; `capture` looks now, `export` writes JSON). The Screens tab draws the graph and exports PNG or JSON. Same activity and layout, text ignored, is the same screen. Screens are read after each tap, swipe or key, so a screen reached with no input shows up at the next input or on `capture` |
 | Analytics | `analytics_events` (events Firebase / GA4, AppsFlyer, Adjust and Amplitude sent, with properties and user properties; filter by `sdk`, `package`, `name`), `remote_config` (Firebase Remote Config and Amplitude Experiment: latest value per key, experiment, rollout and flag variants, and each fetch). Both read a saved `session` too |
@@ -301,7 +301,10 @@ SDK is one decoder in `src/main/sdk-events.ts`; add one there to read another SD
 
 `get_request` with `decode: "proto"` shows a protobuf, gRPC or binary body as field numbers, or by
 type with `message_type` after `load_proto`. Binary bodies of other content types are kept for this
-up to 256 KB. `clone_app` uses the same clone pipeline as the Clone app screen (including PairIP manifest-wrapper and archive-CRC patches where possible); `clone_app` and `export_code` need Java on the Sideglass computer. None of these need more than the phone's existing root.
+up to 256 KB. `uninstall_app` removes a user-installed app and its data from the capture phone
+(the emulator or a connected phone). Pass `serial` from `list_devices` to remove it from a different
+connected phone instead; that phone does not have to be capturing. Preinstalled system apps are
+refused. `clone_app` uses the same clone pipeline as the Clone app screen (including PairIP manifest-wrapper and archive-CRC patches where possible); `clone_app` and `export_code` need Java on the Sideglass computer. None of these need more than the phone's existing root.
 
 Taps from an agent go through the same path as the window, so the timeline links them to the
 requests that followed.
