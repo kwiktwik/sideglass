@@ -11,11 +11,13 @@ CREATE TABLE `flow_runs` (
 	`failed_step` integer,
 	`error` text,
 	`fail_shot` text,
-	`scheduled` integer NOT NULL
+	`scheduled` integer NOT NULL,
+	`session_id` text
 );
 --> statement-breakpoint
 CREATE INDEX `flow_runs_flow` ON `flow_runs` (`workspace_id`,`flow_id`,`queued_at`);--> statement-breakpoint
 CREATE INDEX `flow_runs_month` ON `flow_runs` (`workspace_id`,`queued_at`);--> statement-breakpoint
+CREATE INDEX `flow_runs_status` ON `flow_runs` (`status`,`queued_at`);--> statement-breakpoint
 CREATE TABLE `flows` (
 	`id` text PRIMARY KEY NOT NULL,
 	`workspace_id` text NOT NULL,

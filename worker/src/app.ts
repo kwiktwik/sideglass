@@ -278,6 +278,16 @@ app.all('/v1/admin/*', () => {
 // The lab calls these with a phone token, not a session, so they sit outside /v1.
 app.get('/.well-known/sideglass-phone-keys.json', async (c) => json(await cloudOf(c).phoneKeys()))
 app.post('/cloud/heartbeat', async (c) => json(await cloudOf(c).phoneHeartbeat(c.req.header('authorization') ?? null, await body(c, bodies.object))))
+// Flow replay (P4-13): a lab claims a run with the runner key, then uploads and finishes it with the run's phone token.
+app.post('/cloud/flow-runs/claim', async (c) => json(await cloudOf(c).claimFlowRun(c.req.header('authorization') ?? null, await body(c, bodies.object))))
+app.post('/cloud/flow-runs/:id/snapshot', async (c) =>
+  json(await cloudOf(c).uploadFlowRunSnapshot(c.req.header('authorization') ?? null, c.req.param('id'), await rawBody(c, UI_SNAPSHOT_MAX_BYTES, 'A UI snapshot can be at most 5 MB.')), 201),
+)
+app.put('/cloud/flow-runs/:id/shots/:sha256', async (c) =>
+  json(await cloudOf(c).putFlowRunShot(c.req.header('authorization') ?? null, c.req.param('id'), c.req.param('sha256'), await rawBody(c, UI_SHOT_MAX_BYTES, 'A screenshot can be at most 1 MB.'))),
+)
+app.post('/cloud/flow-runs/:id/token', async (c) => json(await cloudOf(c).refreshFlowRunToken(c.req.header('authorization') ?? null, c.req.param('id'))))
+app.post('/cloud/flow-runs/:id/finish', async (c) => json(await cloudOf(c).finishFlowRun(c.req.header('authorization') ?? null, c.req.param('id'), await body(c, bodies.object))))
 
 // --- everything under /v1, /dashboard and /account needs a signed-in principal ---
 
@@ -426,8 +436,6 @@ app.get(`${ws}/watches`, async (c) => json({ watches: await cloudOf(c).listWatch
 // Flow replay (P4-11 to P4-15). Secrets go in on create and update and come out only on a runner's claim.
 app.get(`${ws}/flows`, async (c) => json(await cloudOf(c).listFlows(who(c))))
 app.post(`${ws}/flows`, async (c) => json(await cloudOf(c).createFlow(who(c), await body(c, bodies.object)), 201))
-app.post(`${ws}/flows/runs/claim`, async (c) => json(await cloudOf(c).claimFlowRun(who(c))))
-app.post(`${ws}/flows/runs/:id/finish`, async (c) => json(await cloudOf(c).finishFlowRun(who(c), c.req.param('id'), await body(c, bodies.object))))
 app.get(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).getFlow(who(c), c.req.param('id'))))
 app.put(`${ws}/flows/:id`, async (c) => json(await cloudOf(c).updateFlow(who(c), c.req.param('id'), await body(c, bodies.object))))
 app.put(`${ws}/flows/:id/schedule`, async (c) => json(await cloudOf(c).scheduleFlow(who(c), c.req.param('id'), await body(c, bodies.object))))

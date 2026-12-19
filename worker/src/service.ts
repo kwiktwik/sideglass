@@ -156,6 +156,8 @@ export interface CloudDeps {
   bucket?: ExportBucket
   /** Ed25519 JWK (d and x) that signs cloud phone tokens. The Worker secret SIDEGLASS_PHONE_SIGNING_KEY. */
   phoneKey?: string
+  /** Shared with the labs that play scheduled flows: SIDEGLASS_FLOW_RUNNER_KEY on both. Unset: scheduled runs wait. */
+  flowRunnerKey?: string
   /** Lab hosts that run cloud phones. Without them no phone can be opened. */
   phoneHosts?: PhoneHost[]
 }
@@ -199,6 +201,8 @@ export class CloudService {
   readonly bucket: ExportBucket | null
   readonly phones: Phones
   readonly flows: Flows
+  /** The labs' shared key for claiming flow runs (SIDEGLASS_FLOW_RUNNER_KEY). Empty: no lab may claim. */
+  private readonly flowRunnerKey: string
 
   constructor(deps: CloudDeps) {
     if (!deps.masterKey) throw new Error('SIDEGLASS_CLOUD_MASTER_KEY is not set.')
@@ -208,7 +212,8 @@ export class CloudService {
     this.deletionQueue = deps.deletionQueue ?? null
     this.bucket = deps.bucket ?? null
     this.flows = new Flows(this.store, () => this.now(), deps.masterKey)
-    this.phones = new Phones(this.store, () => this.now(), deps.phoneKey, deps.phoneHosts ?? [], (workspaceId) => this.flows.usedMinutes(workspaceId))
+    this.phones = new Phones(this.store, () => this.now(), deps.phoneKey, deps.phoneHosts ?? [])
+    this.flowRunnerKey = deps.flowRunnerKey ?? ''
     this.mailer = deps.mailer ?? null
     this.auth = deps.auth ?? null
     this.billing = deps.billing ?? null
@@ -613,7 +618,10 @@ export class CloudService {
   }
 
   private tickFlows(): Promise<void> {
-    return this.flows.tick((workspaceId) => this.flowAllowance(workspaceId))
+    return this.flows.tick(
+      (workspaceId) => this.flowAllowance(workspaceId),
+      (workspaceId, sessionId) => this.phones.close(workspaceId, sessionId, 'flow run timed out'),
+    )
   }
 
   async listFlows(principal: Principal) {
@@ -666,18 +674,60 @@ export class CloudService {
     return { runs: (await this.flows.runs(principal.workspace.id, flowId)).map(publicRun) }
   }
 
-  /** The runner takes the next queued run. The secrets in the reply are the only place they leave the service. */
-  async claimFlowRun(principal: Principal) {
-    this.assertOwner(principal)
-    this.assertLive(principal.workspace)
-    const allowance = await this.phoneAllowance(principal.workspace)
-    const left = allowance.minutes - (await this.phones.usedMinutes(principal.workspace.id))
-    return (await this.flows.claim(principal.workspace, left)) ?? { run: null }
+  /**
+   * A lab runner with free cloud phones takes the next queued run (P4-13). It proves itself with the shared runner key
+   * and may only name its own slots. The reply holds the flow's secrets (the only place they leave the service) and a
+   * phone session on one of those slots, whose token is the run's credential from here on.
+   */
+  async claimFlowRun(authorization: string | null, input: Record<string, unknown>) {
+    const key = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
+    if (!this.flowRunnerKey || !key || !safeEqual(key, this.flowRunnerKey)) throw new CloudError(401, 'runner', 'Unknown flow runner.')
+    const host = typeof input.host === 'string' ? input.host : ''
+    const slots = Array.isArray(input.slots) ? input.slots.filter((n): n is number => Number.isInteger(n)) : []
+    if (!this.phones.ownsSlots(host, slots)) throw new CloudError(403, 'runner', 'Those are not cloud phones of this lab.')
+    const claimed = await this.flows.claim({
+      allowanceOf: (workspaceId) => this.flowAllowance(workspaceId),
+      openPhone: async (workspace) => this.phones.open(workspace, await this.phoneAllowance(workspace), { host, slots }),
+    })
+    return claimed ?? { run: null }
   }
 
-  async finishFlowRun(principal: Principal, id: string, input: Record<string, unknown>) {
-    this.assertOwner(principal)
-    return publicRun(await this.flows.finish(principal.workspace, id, input))
+  /** The run a phone token plays, with its workspace and the workspace owner as the principal its uploads are made as. */
+  private async flowRunOf(authorization: string | null, runId: string) {
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
+    const { session } = await this.phones.sessionOf(token)
+    const workspace = await this.store.workspaces.byId(session.workspaceId)
+    const user = workspace ? await this.store.users.byId(workspace.ownerId) : null
+    if (!workspace || !user) throw new CloudError(404, 'run', 'There is no such run on this phone.')
+    const run = await this.flows.runOfSession(workspace.id, runId, session.id)
+    return { run, session, principal: { user, workspace, kind: 'token' } as Principal }
+  }
+
+  /** The run's snapshot, uploaded by the lab with the run's phone token; compared with the last complete run (P4-14). */
+  async uploadFlowRunSnapshot(authorization: string | null, runId: string, raw: Uint8Array) {
+    const { run, principal } = await this.flowRunOf(authorization, runId)
+    const uploaded = await this.uploadUiSnapshot(principal, raw)
+    await this.store.flowRuns.put({ ...run, snapshotId: uploaded.id })
+    return uploaded
+  }
+
+  async putFlowRunShot(authorization: string | null, runId: string, sha: string, bytes: Uint8Array) {
+    const { run, principal } = await this.flowRunOf(authorization, runId)
+    if (!run.snapshotId) throw new CloudError(409, 'snapshot', 'Upload the run\'s snapshot first.')
+    return this.putUiShot(principal, run.snapshotId, sha, bytes)
+  }
+
+  /** New phone tokens for a run still playing: a token lasts 15 minutes and the lab stops a phone whose token ran out. */
+  async refreshFlowRunToken(authorization: string | null, runId: string) {
+    const { session, principal } = await this.flowRunOf(authorization, runId)
+    return this.phones.refresh(principal.workspace, session.id, await this.phoneAllowance(principal.workspace))
+  }
+
+  /** The lab's result. The phone session ends here, so billing stops with the run, and its minutes are the run's. */
+  async finishFlowRun(authorization: string | null, runId: string, input: Record<string, unknown>) {
+    const { run, session, principal } = await this.flowRunOf(authorization, runId)
+    const { minutes } = await this.phones.close(session.workspaceId, session.id, 'flow run finished')
+    return publicRun(await this.flows.finish(principal.workspace, run, input, minutes))
   }
 
   phoneKeys() {

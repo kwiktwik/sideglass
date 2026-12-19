@@ -428,4 +428,6 @@ export interface FlowRunRow {
   error: string | null
   failShot: string | null
   scheduled: boolean
+  /** The phone session a lab runner opened for the run. Billing is that session's minutes, not the run's. */
+  sessionId: string | null
 }

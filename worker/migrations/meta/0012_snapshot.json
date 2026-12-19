@@ -1048,6 +1048,13 @@
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
+        },
+        "session_id": {
+          "name": "session_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
         }
       },
       "indexes": {
@@ -1064,6 +1071,14 @@
           "name": "flow_runs_month",
           "columns": [
             "workspace_id",
+            "queued_at"
+          ],
+          "isUnique": false
+        },
+        "flow_runs_status": {
+          "name": "flow_runs_status",
+          "columns": [
+            "status",
             "queued_at"
           ],
           "isUnique": false

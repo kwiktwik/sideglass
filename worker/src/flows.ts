@@ -2,14 +2,15 @@ import { SECRET_NAME, parseFlow, type Flow } from '../../src/main/ui-flow'
 import { decryptText, encryptText, randomId } from './crypto'
 import { CloudError } from './errors'
 import type { FlowRow, FlowRunRow, Workspace } from './model'
-import { monthStart } from './phones'
+import type { PhoneTokens } from './phones'
 import type { Store } from './store'
 
 /**
  * Saved flows and scheduled replay on cloud phones (P4-11 to P4-15). A flow is the file the desktop runner plays
  * (src/main/ui-flow.ts). Local replay is the desktop's own and costs nothing; everything here is the paid part: a
- * schedule queues a run on a cloud phone, the run is billed by the minute against the plan's phone minutes, and the
- * runner that claims it receives the flow's secrets and nobody else ever does.
+ * schedule queues a run, a lab runner (src/server/flow-runner.ts) claims it with a cloud phone session, plays it and
+ * uploads the snapshot. The run is billed as that session's phone minutes, and the runner that claims it receives the
+ * flow's secrets and nobody else ever does.
  */
 
 export const MIN_EVERY_MINUTES = 60
@@ -199,16 +200,6 @@ export class Flows {
     await this.store.flows.remove(workspace.id, id)
   }
 
-  /** Phone minutes this month's flow runs have used: finished runs as billed, a running one up to now. */
-  async usedMinutes(workspaceId: string): Promise<number> {
-    const runs = await this.store.flowRuns.listSince(workspaceId, monthStart(this.now()))
-    return runs.reduce((sum, run) => sum + (run.status === 'running' && run.startedAt !== null ? this.elapsedMinutes(run.startedAt) : run.minutes), 0)
-  }
-
-  private elapsedMinutes(startedAt: number): number {
-    return Math.max(1, Math.ceil((this.now() - startedAt) / 60_000))
-  }
-
   /** Queues a run now. The caller has already checked the plan and the minutes left. */
   async queue(workspace: Workspace, id: string, scheduled: boolean): Promise<FlowRunRow> {
     const row = await this.must(workspace.id, id)
@@ -226,16 +217,21 @@ export class Flows {
       error: null,
       failShot: null,
       scheduled,
+      sessionId: null,
     }
     await this.store.flowRuns.put(run)
     return run
   }
 
   /**
-   * Every minute: queue a run for each due flow and set its next time, fail runs a dead runner left open. [left]
+   * Every minute: queue a run for each due flow and set its next time, fail runs a dead runner left open. [allowanceOf]
    * says whether a workspace has phone minutes left and may run at all; one that has not gets a failed run on record.
+   * [closePhone] ends the phone session a dead run held, so its minutes stop.
    */
-  async tick(allowanceOf: (workspaceId: string) => Promise<{ allowed: boolean; reason: string } | null>): Promise<void> {
+  async tick(
+    allowanceOf: (workspaceId: string) => Promise<{ allowed: boolean; reason: string } | null>,
+    closePhone: (workspaceId: string, sessionId: string) => Promise<unknown>,
+  ): Promise<void> {
     const now = this.now()
     for (const row of await this.store.flows.due(now)) {
       const every = (row.everyMinutes ?? MIN_EVERY_MINUTES) * 60_000
@@ -251,52 +247,93 @@ export class Flows {
     }
     for (const run of await this.store.flowRuns.running()) {
       if (run.startedAt !== null && now - run.startedAt > RUN_TIMEOUT_MS) {
-        await this.store.flowRuns.put({ ...run, status: 'failed', endedAt: now, minutes: this.elapsedMinutes(run.startedAt), error: 'The runner stopped answering.' })
+        const failed: FlowRunRow = { ...run, status: 'failed', endedAt: now, minutes: this.elapsedMinutes(run.startedAt), error: 'The runner stopped answering.' }
+        if (!(await this.store.flowRuns.move(failed, 'running'))) continue
+        if (run.sessionId) await closePhone(run.workspaceId, run.sessionId).catch(() => undefined)
       }
     }
   }
 
-  /** The runner takes the oldest queued run of this workspace, with the flow and its secrets, and the run is billed from now. */
-  async claim(workspace: Workspace, minutesLeft: number): Promise<{ run: ReturnType<typeof publicRun>; flow: Flow; secrets: Record<string, string> } | null> {
-    if (minutesLeft <= 0) throw new CloudError(402, 'minutes', 'No phone minutes left this month.')
-    const queued = (await this.store.flowRuns.list(workspace.id, undefined, 200)).filter((run) => run.status === 'queued').reverse()
-    for (const run of queued) {
-      const row = await this.store.flows.get(workspace.id, run.flowId)
-      if (!row) {
-        await this.store.flowRuns.put({ ...run, status: 'failed', endedAt: this.now(), error: 'The flow was deleted.' })
+  private elapsedMinutes(startedAt: number): number {
+    return Math.max(1, Math.ceil((this.now() - startedAt) / 60_000))
+  }
+
+  /**
+   * A lab runner with a free cloud phone takes the oldest queued run it may start, with the flow, its secrets and a
+   * phone session on that lab. The run is billed as that session's phone minutes, like any other phone (P4-13).
+   * Taking a run is conditional on it still being queued, so two runners never play the same run.
+   */
+  async claim(deps: {
+    allowanceOf: (workspaceId: string) => Promise<{ allowed: boolean; reason: string } | null>
+    openPhone: (workspace: Workspace) => Promise<PhoneTokens>
+  }): Promise<{ run: ReturnType<typeof publicRun>; flow: Flow; secrets: Record<string, string>; phone: PhoneTokens } | null> {
+    for (const run of await this.store.flowRuns.queued(50)) {
+      const now = this.now()
+      const workspace = await this.store.workspaces.byId(run.workspaceId)
+      const row = workspace ? await this.store.flows.get(run.workspaceId, run.flowId) : null
+      if (!workspace || !row) {
+        await this.store.flowRuns.move({ ...run, status: 'failed', endedAt: now, error: 'The flow was deleted.' }, 'queued')
         continue
       }
-      const started: FlowRunRow = { ...run, status: 'running', startedAt: this.now() }
-      await this.store.flowRuns.put(started)
-      return { run: publicRun(started), flow: row.flow as Flow, secrets: await this.openSecrets(workspace, row) }
+      const verdict = await deps.allowanceOf(run.workspaceId)
+      if (!verdict?.allowed) {
+        await this.store.flowRuns.move({ ...run, status: 'failed', endedAt: now, error: verdict?.reason ?? 'The workspace cannot run cloud phones.' }, 'queued')
+        continue
+      }
+      const started: FlowRunRow = { ...run, status: 'running', startedAt: now }
+      if (!(await this.store.flowRuns.move(started, 'queued'))) continue
+      let phone: PhoneTokens
+      try {
+        phone = await deps.openPhone(workspace)
+      } catch (error) {
+        const status = error instanceof CloudError ? error.status : 500
+        // The workspace has every phone it may run in use (409), or this lab's phones went (503): the run waits.
+        if (status === 409 || status === 503) {
+          await this.store.flowRuns.move(run, 'running')
+          if (status === 503) return null
+          continue
+        }
+        await this.store.flowRuns.move({ ...started, status: 'failed', endedAt: this.now(), error: (error as Error).message.slice(0, 500) }, 'running')
+        continue
+      }
+      const playing: FlowRunRow = { ...started, sessionId: phone.id }
+      await this.store.flowRuns.put(playing)
+      return { run: publicRun(playing), flow: row.flow as Flow, secrets: await this.openSecrets(workspace, row), phone }
     }
     return null
   }
 
-  /** The runner's result. Nothing a person sees afterwards can hold a secret: the message is scrubbed with this flow's values. */
+  /** The running run a phone session plays, or a 404 for any other. */
+  async runOfSession(workspaceId: string, runId: string, sessionId: string): Promise<FlowRunRow> {
+    const run = await this.store.flowRuns.get(workspaceId, runId)
+    if (!run || run.sessionId !== sessionId) throw new CloudError(404, 'run', 'There is no such run on this phone.')
+    if (run.status !== 'running' || run.startedAt === null) throw new CloudError(409, 'run', 'This run is not running.')
+    return run
+  }
+
+  /**
+   * The runner's result. Nothing a person sees afterwards can hold a secret: the message is scrubbed with this flow's
+   * values. [minutes] is what the run's phone session was billed, shown on the run and used to project schedules.
+   */
   async finish(
     workspace: Workspace,
-    runId: string,
-    input: { passed?: unknown; snapshotId?: unknown; failedStep?: unknown; error?: unknown; failShot?: unknown },
+    run: FlowRunRow,
+    input: { passed?: unknown; failedStep?: unknown; error?: unknown; failShot?: unknown },
+    minutes: number,
   ): Promise<FlowRunRow> {
-    const run = await this.store.flowRuns.get(workspace.id, runId)
-    if (!run) throw new CloudError(404, 'run', 'There is no such run in this workspace.')
-    if (run.status !== 'running' || run.startedAt === null) throw new CloudError(409, 'run', 'This run is not running.')
     const row = await this.store.flows.get(workspace.id, run.flowId)
     const values = row ? Object.values(await this.openSecrets(workspace, row)) : []
-    const minutes = this.elapsedMinutes(run.startedAt)
     const passed = input.passed === true
     const done: FlowRunRow = {
       ...run,
       status: passed ? 'passed' : 'failed',
       endedAt: this.now(),
       minutes,
-      snapshotId: typeof input.snapshotId === 'string' ? input.snapshotId.slice(0, 80) : null,
       failedStep: !passed && Number.isInteger(input.failedStep) ? (input.failedStep as number) : null,
       error: !passed ? scrubText(typeof input.error === 'string' ? input.error : 'The run failed.', values).slice(0, 500) : null,
       failShot: !passed && typeof input.failShot === 'string' && /^[0-9a-f]{64}$/.test(input.failShot) ? input.failShot : null,
     }
-    await this.store.flowRuns.put(done)
+    if (!(await this.store.flowRuns.move(done, 'running'))) throw new CloudError(409, 'run', 'This run is not running.')
     if (row && passed) await this.store.flows.put({ ...row, lastRunMinutes: minutes })
     return done
   }

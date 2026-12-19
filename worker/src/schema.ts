@@ -409,4 +409,6 @@ export const flowRuns = sqliteTable('flow_runs', {
   /** Hash of the screenshot taken where the run failed, in the workspace's shots. */
   failShot: text('fail_shot'),
   scheduled: bool('scheduled').notNull(),
-}, (t) => [index('flow_runs_flow').on(t.workspaceId, t.flowId, t.queuedAt), index('flow_runs_month').on(t.workspaceId, t.queuedAt)])
+  /** The cloud phone session the run played on: its minutes are the run's bill, counted once with every other phone minute. */
+  sessionId: text('session_id'),
+}, (t) => [index('flow_runs_flow').on(t.workspaceId, t.flowId, t.queuedAt), index('flow_runs_month').on(t.workspaceId, t.queuedAt), index('flow_runs_status').on(t.status, t.queuedAt)])

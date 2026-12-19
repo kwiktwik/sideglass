@@ -194,6 +194,10 @@ export interface Store {
     listSince(workspaceId: string, since: number): Promise<FlowRunRow[]>
     /** Claimed and not finished. Everyone's. */
     running(): Promise<FlowRunRow[]>
+    /** Waiting for a runner, oldest first. Everyone's. */
+    queued(limit: number): Promise<FlowRunRow[]>
+    /** Writes [next] only while the stored run still has status [from]: two runners cannot both take one run. */
+    move(next: FlowRunRow, from: FlowRunRow['status']): Promise<boolean>
     put(run: FlowRunRow): Promise<void>
   }
   uiSnapshots: {
@@ -646,6 +650,12 @@ export function d1Store(binding: D1Database): Store {
         db.select().from(t.flowRuns).where(and(eq(t.flowRuns.workspaceId, workspaceId), flowId === undefined ? undefined : eq(t.flowRuns.flowId, flowId))).orderBy(desc(t.flowRuns.queuedAt), desc(sql`rowid`)).limit(limit),
       listSince: (workspaceId, since) => db.select().from(t.flowRuns).where(and(eq(t.flowRuns.workspaceId, workspaceId), gte(t.flowRuns.queuedAt, since))),
       running: () => db.select().from(t.flowRuns).where(eq(t.flowRuns.status, 'running')),
+      queued: (limit) => db.select().from(t.flowRuns).where(eq(t.flowRuns.status, 'queued')).orderBy(asc(t.flowRuns.queuedAt), asc(sql`rowid`)).limit(limit),
+      move: async (next, from) => {
+        const { id, workspaceId, ...rest } = next
+        const changed = await db.update(t.flowRuns).set(rest).where(and(eq(t.flowRuns.id, id), eq(t.flowRuns.workspaceId, workspaceId), eq(t.flowRuns.status, from))).returning({ id: t.flowRuns.id })
+        return changed.length === 1
+      },
       put: (run) => upsert(t.flowRuns, run, t.flowRuns.id, eq(t.flowRuns.workspaceId, run.workspaceId)),
     },
 
