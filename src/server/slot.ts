@@ -144,6 +144,9 @@ export class Slot implements Host {
     void c.upstream.apply(undefined)
   }
 
+  /** Set by the server on cloud phones: saves a flow with this phone's token (P4-11). */
+  saveFlow?: Host['saveFlow']
+
   /** Run a call from one browser. */
   async invoke(client: Client, channel: string, args: unknown[]): Promise<unknown> {
     const { controller } = this

@@ -2825,7 +2825,7 @@ test('without thecurio-auth there is no sign-in, and no GitHub anywhere', async 
  * - signed-in: the caller's own account or the workspace of its session or token
  * - by-id: names an object by id; run below as workspace B with workspace A's ids
  */
-type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app' | 'rule' | 'uiSnapshot'; form?: true }
+type Isolation = 'public' | 'admin' | 'system' | 'signed-in' | { byId: 'watch' | 'token' | 'channel' | 'app' | 'rule' | 'uiSnapshot' | 'flow'; form?: true }
 const ROUTES: Record<string, Isolation> = {
   'GET /': 'public',
   'GET /login': 'public',
@@ -2845,6 +2845,13 @@ const ROUTES: Record<string, Isolation> = {
   'GET /.well-known/sideglass-phone-keys.json': 'public',
   // The lab's heartbeat: the signed phone token is the credential (see the phone heartbeat test).
   'POST /cloud/heartbeat': 'public',
+  // Flow replay on a lab: the runner key, then the run's phone token (see the flow runner tests).
+  'POST /cloud/flows': 'public',
+  'POST /cloud/flow-runs/claim': 'public',
+  'POST /cloud/flow-runs/:id/snapshot': 'public',
+  'PUT /cloud/flow-runs/:id/shots/:sha256': 'public',
+  'POST /cloud/flow-runs/:id/token': 'public',
+  'POST /cloud/flow-runs/:id/finish': 'public',
   'GET /legal/privacy': 'public',
   'GET /legal/acceptable-use': 'public',
   'GET /s/:id': 'public',
@@ -2940,6 +2947,14 @@ const ROUTES: Record<string, Isolation> = {
   'POST /v1/workspaces/current/channels/:id/test': { byId: 'channel' },
   'POST /v1/workspaces/current/channels/:id/secret': { byId: 'channel' },
   // UI snapshots (KWIK-1295). The list filters inside the caller's workspace; compare looks both ids up there (B on A's ids below).
+  'GET /v1/workspaces/current/flows': 'signed-in',
+  'POST /v1/workspaces/current/flows': 'signed-in',
+  'GET /v1/workspaces/current/flows/:id': { byId: 'flow' },
+  'PUT /v1/workspaces/current/flows/:id': { byId: 'flow' },
+  'PUT /v1/workspaces/current/flows/:id/schedule': { byId: 'flow' },
+  'POST /v1/workspaces/current/flows/:id/runs': { byId: 'flow' },
+  'GET /v1/workspaces/current/flows/:id/runs': { byId: 'flow' },
+  'DELETE /v1/workspaces/current/flows/:id': { byId: 'flow' },
   'POST /v1/workspaces/current/ui-snapshots': 'signed-in',
   // CI check (P4-25): the baseline is per workspace, package and flow; the check looks the run id up in the caller's workspace.
   'GET /v1/workspaces/current/ci/baseline': 'signed-in',
@@ -2993,8 +3008,10 @@ test('X-01: every route is listed, needs its credential, and workspace B cannot 
     app: (await cloud.addApp(whoA, 'com.demo.app')).id,
     rule: '',
     uiSnapshot: '',
+    flow: '',
   }
   ids.rule = (await cloud.putRule(whoA, { subject: 'watch', subjectId: ids.watch, minSeverity: 'high' })).id
+  ids.flow = (await cloud.createFlow(whoA, { flow: FLOW })).id
   const shotA = png('alice-home')
   ids.uiSnapshot = (await cloud.uploadUiSnapshot(whoA, uiBody(uiSnap('1.0.0', { packageName: 'com.demo.app', screens: [uiScreen('home', { shot: shotA })] })))).id
   await cloud.putUiShot(whoA, ids.uiSnapshot, sha(shotA), shotA)
@@ -4073,4 +4090,215 @@ test('UI snapshots follow the workspace: the export has the rows, account deleti
   assert.ok(![...bucket.objects.keys()].some((key) => key.startsWith(`ui/${who.workspace.id}/`)))
   assert.equal(rows(cloud, 'ui_snapshots').length, 0)
   assert.equal(rows(cloud, 'ui_shots').length, 0)
+})
+
+// --- flow replay (P4-11 to P4-15) ---
+
+const FLOW = {
+  name: 'Sign in',
+  package: 'com.demo.shop',
+  steps: [{ do: 'launch' }, { do: 'tap', by: { text: 'Log in' } }, { do: 'text', secret: 'password' }, { do: 'capture' }],
+}
+
+test('a saved flow keeps its secrets sealed: never in a reply, a row or the export (P4-11, P4-15)', async () => {
+  const { cloud, who } = await phoneSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW, secrets: { password: 'hunter2-very-secret' } })
+  assert.deepEqual(made.secrets, ['password'])
+  assert.equal(JSON.stringify(made).includes('hunter2'), false)
+  assert.equal(JSON.stringify(await cloud.getFlow(who, made.id)).includes('hunter2'), false)
+  assert.equal(JSON.stringify(await cloud.listFlows(who)).includes('hunter2'), false)
+  assert.equal(dump(cloud).includes('hunter2'), false)
+  assert.ok(rows(cloud, 'flows')[0].secrets_cipher)
+  // A flow with typed text is refused only when it is malformed; one that names a secret is kept as is.
+  await assert.rejects(() => cloud.createFlow(who, { flow: { ...FLOW, steps: [] } }), /non-empty/)
+  // Removing the secret step drops the stored value with it.
+  const edited = await cloud.updateFlow(who, made.id, { flow: { ...FLOW, steps: FLOW.steps.filter((s) => s.do !== 'text') } })
+  assert.deepEqual(edited.secrets, [])
+  assert.equal(rows(cloud, 'flows')[0].secrets_cipher, null)
+  // Another workspace cannot read it.
+  const other = await phoneSetup('pro')
+  await assert.rejects(() => other.cloud.getFlow(other.who, made.id), /no such flow/)
+})
+
+test('scheduled replay is paid and limited by plan minutes (P4-13)', async () => {
+  const free = await phoneSetup('free')
+  const freeFlow = await free.cloud.createFlow(free.who, { flow: FLOW })
+  await assert.rejects(() => free.cloud.scheduleFlow(free.who, freeFlow.id, { every: 'daily' }), /Upgrade to Pro/)
+
+  const { cloud, who } = await phoneSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  await assert.rejects(() => cloud.scheduleFlow(who, made.id, { every: 30 }), /hourly to weekly/)
+  await assert.rejects(() => cloud.scheduleFlow(who, made.id, { every: 'weekly-ish' }), /hourly to weekly/)
+  // Hourly is 720 runs of about 5 minutes a month: over Pro's 300.
+  await assert.rejects(() => cloud.scheduleFlow(who, made.id, { every: 'hourly' }), (error: Error & { status?: number }) => error.status === 402 && /3600 phone minutes/.test(error.message))
+  const daily = await cloud.scheduleFlow(who, made.id, { every: 'daily' })
+  assert.equal(daily.everyMinutes, 1440)
+  assert.ok(daily.nextRunAt)
+  assert.equal((await cloud.scheduleFlow(who, made.id, { every: 'weekly' })).everyMinutes, 10080)
+  assert.equal((await cloud.scheduleFlow(who, made.id, { every: null })).nextRunAt, null)
+})
+
+const RUNNER_KEY = 'runner-key-test'
+const LAB = 'https://lab1.test'
+
+async function runnerSetup(plan: 'pro' | 'team' | 'free' = 'pro') {
+  const key = await newPhoneKey()
+  const clock = { t: Date.parse('2026-06-01T12:00:00Z'), now() { return this.t } }
+  // The Play listing, so a test can track the flow's app.
+  const fetchImpl = async (url: string | URL | Request) => (String(url).includes('play.google.com') ? new Response(listing('4.12.0'), { status: 200 }) : new Response('{}', { status: 200 }))
+  const env = setup(fetchImpl as typeof fetch, 100, undefined, { phoneKey: key.privateKey, phoneHosts: PHONE_HOSTS, flowRunnerKey: RUNNER_KEY, clock, bucket: new MemoryBucket(clock) })
+  const session = await signUp(env.cloud, env.mailer, `runner-${plan}@example.com`)
+  const who = await env.cloud.principalFromToken(session.token)
+  if (plan !== 'free') {
+    const bought = { id: `evt_${plan}`, occurredAt: env.clock.t, type: 'checkout.completed', workspaceId: who.workspace.id, plan, customerId: 'cus' }
+    await env.cloud.ingestWebhook(JSON.stringify(bought), await env.billing.sign(JSON.stringify(bought)))
+  }
+  return { ...env, clock, who }
+}
+
+type Claimed = { run: { id: string }; flow: { steps: unknown[] }; secrets: Record<string, string>; phone: { id: string; uiToken: string; slot: number; host: string } }
+const claim = (cloud: CloudService, slots = [1, 2], key = RUNNER_KEY) => cloud.claimFlowRun(`Bearer ${key}`, { host: LAB, slots })
+
+test('a due flow queues one run, a lab claims it on its own phone with the secrets, and it is billed once as phone minutes (P4-13, P4-15)', async () => {
+  const { cloud, clock, who } = await runnerSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW, secrets: { password: 'hunter2-very-secret' } })
+  await cloud.scheduleFlow(who, made.id, { every: 'daily' })
+  await cloud.cron('* * * * *')
+  assert.equal((await cloud.flowRuns(who, made.id)).runs.length, 0)
+
+  clock.t += 25 * 3600_000
+  await cloud.cron('* * * * *')
+  clock.t += 61_000
+  await cloud.cron('* * * * *')
+  const queued = (await cloud.flowRuns(who, made.id)).runs
+  assert.deepEqual(queued.map((run) => [run.status, run.scheduled]), [['queued', true]])
+
+  // Only a lab with the runner key, and only for its own slots.
+  await assert.rejects(() => claim(cloud, [1], 'wrong'), /Unknown flow runner/)
+  await assert.rejects(() => claim(cloud, [9]), /not cloud phones of this lab/)
+  await assert.rejects(() => cloud.claimFlowRun(`Bearer ${RUNNER_KEY}`, { host: 'https://other.test', slots: [1] }), /not cloud phones/)
+
+  const claimed = (await claim(cloud, [2])) as Claimed
+  assert.deepEqual(claimed.secrets, { password: 'hunter2-very-secret' })
+  assert.equal(claimed.phone.slot, 2)
+  assert.equal(claimed.phone.host, LAB)
+  assert.equal((await claim(cloud) as { run: unknown }).run, null)
+  const bearer = `Bearer ${claimed.phone.uiToken}`
+
+  // The lab beats like any phone; the minutes are the session's, counted once.
+  clock.t += 3 * 60_000 + 10_000
+  await cloud.phoneHeartbeat(bearer, { host: LAB, phone: 2, state: 'running' })
+  const done = await cloud.finishFlowRun(bearer, claimed.run.id, { passed: false, failedStep: 1, error: 'Typed hunter2-very-secret but no field', failShot: 'a'.repeat(64) })
+  assert.equal(done.status, 'failed')
+  assert.equal(done.minutes, 4)
+  assert.equal(done.error, 'Typed *** but no field')
+  assert.equal(done.failedStep, 1)
+  assert.equal(done.failShot, 'a'.repeat(64))
+  assert.equal(dump(cloud).includes('hunter2'), false)
+  assert.equal((await cloud.entitlements(who)).usage.phoneMinutes, 4)
+  // The session ended with the run, so a later beat bills nothing more.
+  clock.t += 10 * 60_000
+  await cloud.phoneHeartbeat(bearer, { host: LAB, phone: 2, state: 'running' })
+  assert.equal((await cloud.entitlements(who)).usage.phoneMinutes, 4)
+  await assert.rejects(() => cloud.finishFlowRun(bearer, claimed.run.id, { passed: true }), /not running/)
+})
+
+test('a run is taken once, even by two runners at the same time', async () => {
+  const { cloud, who } = await runnerSetup('team')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  await cloud.runFlow(who, made.id)
+  const [a, b] = await Promise.all([claim(cloud, [1]), claim(cloud, [2])])
+  const got = [a, b].filter((c) => (c as { run: unknown }).run !== null)
+  assert.equal(got.length, 1)
+  assert.equal(rows(cloud, 'phone_sessions').length, 1)
+})
+
+test('a phone token only reaches its own run: another run or workspace is refused (P4-13)', async () => {
+  const { cloud, who } = await runnerSetup('team')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  await cloud.runFlow(who, made.id)
+  await cloud.runFlow(who, (await cloud.createFlow(who, { flow: { ...FLOW, name: 'Other' } })).id)
+  const first = (await claim(cloud, [1])) as Claimed
+  const second = (await claim(cloud, [2])) as Claimed
+  await assert.rejects(() => cloud.finishFlowRun(`Bearer ${first.phone.uiToken}`, second.run.id, { passed: true }), /no such run on this phone/)
+  await assert.rejects(() => cloud.finishFlowRun('Bearer nope', first.run.id, { passed: true }), /Phone token refused/)
+  await assert.rejects(() => cloud.uploadFlowRunSnapshot(`Bearer ${second.phone.uiToken}`, first.run.id, new TextEncoder().encode('{}')), /no such run on this phone/)
+})
+
+test('a scheduled run with no minutes left is recorded as failed, not started (P4-13)', async () => {
+  const { cloud, clock, who } = await runnerSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  await cloud.scheduleFlow(who, made.id, { every: 'weekly' })
+  // Use up the plan's 300 minutes with one long run.
+  await cloud.runFlow(who, made.id)
+  const first = (await claim(cloud)) as Claimed
+  // A long run keeps its 15-minute phone token fresh, as the lab runner does, until the minutes run out.
+  let token = first.phone.uiToken
+  for (let i = 0; i < 30; i++) {
+    clock.t += 10 * 60_000
+    await cloud.phoneHeartbeat(`Bearer ${token}`, { host: LAB, phone: first.phone.slot, state: 'running' })
+    if (i < 29) token = (await cloud.refreshFlowRunToken(`Bearer ${token}`, first.run.id)).uiToken
+  }
+  await assert.rejects(() => cloud.refreshFlowRunToken(`Bearer ${token}`, first.run.id), /No phone minutes left|ended/)
+  await cloud.finishFlowRun(`Bearer ${token}`, first.run.id, { passed: true })
+  clock.t += 8 * 86_400_000 - 300 * 60_000
+  await cloud.cron('* * * * *')
+  const runs = (await cloud.flowRuns(who, made.id)).runs
+  assert.deepEqual(runs.map((run) => [run.status, run.scheduled, run.error]), [['failed', true, 'No phone minutes left this month.'], ['passed', false, null]])
+})
+
+test('a runner that stops answering has its run failed and its phone closed, so it stops billing', async () => {
+  const { cloud, clock, who } = await runnerSetup('pro')
+  const made = await cloud.createFlow(who, { flow: FLOW })
+  await cloud.runFlow(who, made.id)
+  const claimed = (await claim(cloud)) as Claimed
+  clock.t += 31 * 60_000
+  await cloud.cron('* * * * *')
+  const [run] = (await cloud.flowRuns(who, made.id)).runs
+  assert.equal(run.status, 'failed')
+  assert.equal(run.minutes, 31)
+  assert.ok(rows(cloud, 'phone_sessions').every((s) => s.ended_at !== null))
+  assert.equal(rows(cloud, 'phone_sessions')[0].id, claimed.phone.id)
+})
+
+test('a scheduled run uploads its snapshot and screenshots with the phone token, compared with the last complete run (P4-14)', async () => {
+  const { cloud, who } = await runnerSetup('pro')
+  const day = 86_400_000
+  const [good] = shopRuns()
+  await cloud.addApp(who, good.packageName)
+  const base = await cloud.uploadUiSnapshot(who, uiBody(good))
+  const made = await cloud.createFlow(who, { flow: { ...FLOW, package: good.packageName, name: good.flow.name } })
+  await cloud.runFlow(who, made.id)
+  const claimed = (await claim(cloud)) as Claimed
+  const bearer = `Bearer ${claimed.phone.uiToken}`
+  const shot = png('run-home')
+  const next = { ...good, versionName: '4.14.0', capturedAt: good.capturedAt + day, screens: good.screens.map((s, i) => (i === 0 ? { ...s, shotSha256: sha(shot) } : s)) }
+  const uploaded = await cloud.uploadFlowRunSnapshot(bearer, claimed.run.id, uiBody(next))
+  assert.match(uploaded.url, new RegExp(`from=${base.id}`))
+  assert.ok(uploaded.missingShots.includes(sha(shot)))
+  await cloud.putFlowRunShot(bearer, claimed.run.id, sha(shot), shot)
+  const done = await cloud.finishFlowRun(bearer, claimed.run.id, { passed: true })
+  assert.equal(done.snapshotId, uploaded.id)
+})
+
+test('a run that broke is compared with the last run that passed, and never becomes the baseline (P4-14)', async () => {
+  const { cloud, who } = await uiSetup()
+  const day = 86_400_000
+  const [good] = shopRuns()
+  const base = await cloud.uploadUiSnapshot(who, uiBody({ ...good, capturedAt: good.capturedAt }))
+  const broken = await cloud.uploadUiSnapshot(who, uiBody({ ...good, versionName: '4.13.0', complete: false, steps: [{ index: 0, do: 'launch', ok: false, error: 'x' }], capturedAt: good.capturedAt + day }))
+  const again = await cloud.uploadUiSnapshot(who, uiBody({ ...good, versionName: '4.14.0', capturedAt: good.capturedAt + 2 * day }))
+  assert.match(broken.url, new RegExp(`from=${base.id}`))
+  assert.match(again.url, new RegExp(`from=${base.id}`))
+})
+
+test('a flow saved on a cloud phone goes to the workspace that holds the phone, only while it is open (P4-11)', async () => {
+  const { cloud, who } = await runnerSetup('pro')
+  const phone = await cloud.openPhone(who)
+  const saved = await cloud.createFlowFromPhone(`Bearer ${phone.uiToken}`, { name: 'Checkout', flow: FLOW, secrets: { password: 'hunter2-very-secret' } })
+  assert.deepEqual((await cloud.listFlows(who)).flows.map((f) => [f.id, f.name, f.secrets]), [[saved.id, 'Checkout', ['password']]])
+  assert.equal(dump(cloud).includes('hunter2'), false)
+  await assert.rejects(() => cloud.createFlowFromPhone('Bearer forged', { flow: FLOW }), /Phone token refused/)
+  await cloud.closePhone(who, phone.id)
+  await assert.rejects(() => cloud.createFlowFromPhone(`Bearer ${phone.uiToken}`, { flow: FLOW }), /session has ended/)
 })

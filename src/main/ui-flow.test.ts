@@ -52,7 +52,7 @@ test('parseFlow names the bad step', () => {
   assert.throws(() => parseFlow(flow([{ do: 'tap', by: {} }])), /Step 1: "by" needs one of/)
   assert.throws(() => parseFlow(flow([{ do: 'tap', by: { textMatches: '(' } }])), /valid regular expression/)
   assert.throws(() => parseFlow(flow([{ do: 'tap', by: { text: 'x', colour: 'red' } }])), /unknown "by" key "colour"/)
-  assert.throws(() => parseFlow(flow([{ do: 'text', value: 'a', env: 'B' }])), /either "value" or "env"/)
+  assert.throws(() => parseFlow(flow([{ do: 'text', value: 'a', env: 'B' }])), /one of "value", "env" or "secret"/)
   assert.throws(() => parseFlow(flow([{ do: 'key', value: 'POWER' }])), /one of BACK/)
   assert.throws(() => parseFlow(flow([{ do: 'swipe', dir: 'sideways' }])), /dir must be/)
   assert.throws(() => parseFlow(flow([])), /non-empty/)
@@ -153,4 +153,13 @@ test('reads the foreground activity, version and device from adb output', () => 
   assert.deepEqual(parseVersion('    versionCode=13 minSdk=26 targetSdk=35\n    versionName=1.7.0\n'), { versionName: '1.7.0', versionCode: 13 })
   const device = parseDevice('[ro.product.model]: [Pixel 7]\n[ro.build.version.sdk]: [33]\n[persist.sys.locale]: [en-US]\n', { width: 720, height: 1280 }, 'Physical density: 320\nOverride density: 280')
   assert.deepEqual(device, { model: 'Pixel 7', sdk: 33, width: 720, height: 1280, density: 280, locale: 'en-US' })
+})
+
+test('a flow may type a stored secret and tap a point', () => {
+  const flow = parseFlow(JSON.stringify({ name: 'n', package: 'org.example.app', steps: [{ do: 'text', secret: 'password' }, { do: 'tap', at: { x: 10.4, y: 20 } }] }))
+  assert.deepEqual(flow.steps, [{ do: 'text', secret: 'password' }, { do: 'tap', at: { x: 10, y: 20 } }])
+  assert.equal(stepLabel(flow.steps[0]), 'text secret:password')
+  assert.equal(stepLabel(flow.steps[1]), 'tap at 10,20')
+  assert.throws(() => parseFlow(JSON.stringify({ name: 'n', package: 'org.example.app', steps: [{ do: 'text', secret: 'a b' }] })), /"secret" must be a name/)
+  assert.throws(() => parseFlow(JSON.stringify({ name: 'n', package: 'org.example.app', steps: [{ do: 'tap', at: { x: -1, y: 0 } }] })), /"at" must be/)
 })

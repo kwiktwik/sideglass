@@ -307,6 +307,10 @@ export interface Api {
   exportProfile(profile: AppProfile): Promise<{ path: string } | null>
   /** A cloud share link for these calls. The server refuses it when the plan does not include one. */
   shareCalls(title: string, calls: { method: string; host: string; path: string }[]): Promise<{ url: string }>
+  /** The Timeline of this phone as a flow for [pkg], to edit before saving (P4-11). Typed text is kept in full. */
+  flowDraft(pkg: string): Promise<import('./main/ui-flow').Flow>
+  /** Save a flow to the workspace, with the values of the secrets it types (sealed there, never shown again). */
+  saveFlow(input: { name: string; flow: import('./main/ui-flow').Flow; secrets: Record<string, string> }): Promise<{ id: string; name: string }>
   /** Extract an installed app and send the facts to Sideglass Cloud. confirmed must be true. */
   analyseApp(pkg: string, confirmed: boolean): Promise<{ id: string }>
   /** Whether the phone's screen is being recorded. Null before the phone is up. */

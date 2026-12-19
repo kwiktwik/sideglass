@@ -46,7 +46,7 @@ export function uiChanges(before: Pick<UiSnapshot, 'complete'>, after: Pick<UiSn
     add('ui-flow-broken', lines.length ? lines : [`The flow broke in the new version${step ? ` at step ${step.index} (${step.do})` : ''}.`])
   }
   if (diff.screens.added.length || diff.screens.removed.length) add('ui-screens', pick((line) => /^\d+ screens? (added|removed): /.test(line)))
-  add('ui-layout', pick((line) => line.includes(' changed layout: ') || line.includes(' now calls ') || line.includes(' no longer calls ')))
+  add('ui-layout', pick((line) => line.includes(' changed layout: ') || line.includes(' now calls ') || line.includes(' no longer calls ') || line.includes(' changed response shape.')))
   if (diff.edges.added.length || diff.edges.removed.length) {
     add('ui-navigation', [...pick((line) => line.startsWith('Navigation changed: ')), ...diff.edges.added.map((edge) => move('added', edge)), ...diff.edges.removed.map((edge) => move('removed', edge))])
   }

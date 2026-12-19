@@ -1,13 +1,15 @@
 import { useState } from 'react'
 import type { ExchangeSummary, NotificationEntry, PhoneInput } from '../../shared'
+import { FlowSave } from './FlowSave'
 import { wakeLabel } from './Notifications'
 import { Icon } from './icons'
 
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour12: false })
 
 /** Inputs on the phone, each opened to the requests that started within two seconds, with notifications between them. */
-export function Timeline({ inputs, requests, notifications = [] }: { inputs: PhoneInput[]; requests: ExchangeSummary[]; notifications?: NotificationEntry[] }) {
+export function Timeline({ inputs, requests, notifications = [], focusApp = null }: { inputs: PhoneInput[]; requests: ExchangeSummary[]; notifications?: NotificationEntry[]; focusApp?: string | null }) {
   const [open, setOpen] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
   type Row = { at: number; input?: PhoneInput; note?: NotificationEntry }
   const ordered: Row[] = [
     ...inputs.map((input): Row => ({ at: input.at, input })),
@@ -15,6 +17,17 @@ export function Timeline({ inputs, requests, notifications = [] }: { inputs: Pho
   ].sort((a, b) => b.at - a.at)
   return (
     <div className="timeline">
+      {saving && focusApp ? (
+        <FlowSave pkg={focusApp} onClose={() => setSaving(false)} />
+      ) : (
+        inputs.some((i) => i.device === 'capture') && (
+          <div className="tl-actions">
+            <button disabled={!focusApp} title={focusApp ? `Replay these steps on ${focusApp} later, on this or a cloud phone` : 'Open the app the flow is for first'} onClick={() => setSaving(true)}>
+              Save as flow
+            </button>
+          </div>
+        )
+      )}
       {ordered.length === 0 && <div className="empty">Tap the phone. What you do, and the requests that follow, show up here.</div>}
       {ordered.map(({ input, note }) => {
         if (note) {

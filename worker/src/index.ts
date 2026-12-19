@@ -32,6 +32,8 @@ export interface Env {
   SIDEGLASS_PHONE_SIGNING_KEY?: string
   /** JSON `[{"id":"https://lab1.example","slots":[1,2,3,4]}]`: lab hosts and their cloud phone slots. */
   SIDEGLASS_PHONE_HOSTS?: string
+  /** Shared with the labs that play scheduled flows (P4-13). */
+  SIDEGLASS_FLOW_RUNNER_KEY?: string
   RESEND_API_KEY?: string
   SIDEGLASS_CLOUD_MAIL_FROM?: string
   BILLING_WEBHOOK_SECRET?: string
@@ -75,6 +77,7 @@ export function cloudFromEnv(env: Env, origin: string, options: { alarms?: boole
     auth: env.AUTH ? authClient(env.AUTH) : undefined,
     phoneKey: env.SIDEGLASS_PHONE_SIGNING_KEY,
     phoneHosts: parsePhoneHosts(env.SIDEGLASS_PHONE_HOSTS),
+    flowRunnerKey: env.SIDEGLASS_FLOW_RUNNER_KEY,
   })
 }
 

@@ -191,6 +191,28 @@ export class CloudGate {
     await this.rebuild(slot)
   }
 
+  /**
+   * Save a flow from a customer's cloud phone to their workspace (P4-11). The phone's own token is the credential, so
+   * a flow can only go to the workspace that holds the phone.
+   */
+  async saveFlow(slot: number, body: unknown): Promise<{ id: string; name: string }> {
+    const state = this.bound.get(slot)
+    if (!state || !this.options.api) throw new Error('Saving flows needs a Sideglass Cloud phone.')
+    const res = await this.doFetch(`${this.options.api.replace(/\/+$/, '')}/cloud/flows`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${state.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const reply = (await res.json().catch(() => ({}))) as { id?: string; name?: string; error?: { message?: string } | string }
+    if (!res.ok || !reply.id) throw new Error(typeof reply.error === 'string' ? reply.error : (reply.error?.message ?? `The flow was not saved (${res.status}).`))
+    return { id: reply.id, name: reply.name ?? '' }
+  }
+
+  /** Slots a flow run may take: nobody holds them and they are rebuilt and clean. */
+  freeSlots(): number[] {
+    return this.options.slots.filter((slot) => !this.bound.has(slot) && !this.dirty.has(slot) && !this.resetting.has(slot))
+  }
+
   /** Slots that are not usable: being rebuilt, or whose rebuild failed. */
   outOfService(): number[] {
     return [...this.dirty]

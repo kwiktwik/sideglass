@@ -82,6 +82,22 @@ export class Phones {
     private readonly hosts: PhoneHost[],
   ) {}
 
+  /** True when [host] is a configured lab and every slot in [slots] is one of its cloud phones. */
+  ownsSlots(host: string, slots: number[]): boolean {
+    const known = this.hosts.find((h) => h.id === host)
+    return !!known && slots.length > 0 && slots.every((slot) => known.slots.includes(slot))
+  }
+
+  /** The session a phone token belongs to. A flow run's lab calls with it, so it only reaches that run's workspace. */
+  async sessionOf(token: string): Promise<{ claims: PhoneClaims; session: PhoneSession }> {
+    const signing = await this.signing()
+    const check = await verifyPhoneToken([signing.publicX], token, this.now())
+    if (!check.ok) throw new CloudError(401, 'token', `Phone token refused: ${check.reason}.`)
+    const session = await this.store.phoneSessions.byId(check.claims.jti)
+    if (!session || session.workspaceId !== check.claims.ws) throw new CloudError(401, 'token', 'Unknown phone session.')
+    return { claims: check.claims, session }
+  }
+
   private signing() {
     if (!this.secret || !this.hosts.length) throw new CloudError(503, 'phones', 'Cloud phones are not set up yet.')
     return (this.key ??= importPhoneKey(this.secret))
@@ -95,6 +111,7 @@ export class Phones {
 
   async usedMinutes(workspaceId: string): Promise<number> {
     const sessions = await this.store.phoneSessions.listSince(workspaceId, monthStart(this.now()))
+    // Flow runs play on phone sessions too, so this is every phone minute, each counted once (P4-13).
     return sessions.reduce((sum, session) => sum + billedMinutes(session), 0)
   }
 
@@ -103,7 +120,8 @@ export class Phones {
     return this.store.phoneSessions.open(workspaceId)
   }
 
-  async open(workspace: Workspace, allowance: Allowance): Promise<PhoneTokens> {
+  /** [at]: a lab runner asking for a phone on one of its own free slots (flow replay), instead of any free one. */
+  async open(workspace: Workspace, allowance: Allowance, at?: { host: string; slots: number[] }): Promise<PhoneTokens> {
     const signing = await this.signing()
     if (allowance.phones < 1) throw new CloudError(402, 'plan', 'Your plan has no cloud phones. Upgrade to Pro or Team.')
     if (!allowance.running) throw new CloudError(403, 'phones', 'Cloud phones are stopped for this workspace.')
@@ -122,7 +140,10 @@ export class Phones {
       if ((await this.mine(workspace.id)).length >= allowance.phones) throw new CloudError(409, 'phones', `Your plan runs ${allowance.phones} phone${allowance.phones === 1 ? '' : 's'} at a time. Close one first.`)
       // A slot stays taken until the lab says the phone was rebuilt, or the lab's token lease on it has run out.
       const taken = new Set((await this.store.phoneSessions.held(this.now())).map((s) => `${s.host}#${s.slot}`))
-      const slot = this.hosts.flatMap((host) => host.slots.map((n) => ({ host: host.id, slot: n }))).find((s) => !taken.has(`${s.host}#${s.slot}`))
+      const slot = this.hosts
+        .flatMap((host) => host.slots.map((n) => ({ host: host.id, slot: n })))
+        .filter((s) => !at || (s.host === at.host && at.slots.includes(s.slot)))
+        .find((s) => !taken.has(`${s.host}#${s.slot}`))
       if (!slot) throw new CloudError(503, 'capacity', 'Every cloud phone is busy. Try again in a few minutes.')
       const now = this.now()
       const session: PhoneSession = { id: randomId('ph'), workspaceId: workspace.id, host: slot.host, slot: slot.slot, openedAt: now, lastBeatAt: now, endedAt: null, endReason: null, leaseUntil: now + PHONE_TOKEN_TTL_MS, releasedAt: null }

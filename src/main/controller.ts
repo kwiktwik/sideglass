@@ -31,6 +31,7 @@ import {
   openPortal,
   pollDeviceSignIn,
   pushAnalysis,
+  saveCloudFlow,
   loadAccount,
   readAccount,
   readCapacity,
@@ -46,6 +47,9 @@ import { diffVersions, versionDiffJson, versionDiffMarkdown, versionDiffName, ty
 import { VersionStore } from './versions'
 import { enforcePlanLimits } from '../../worker/src/billing-flag'
 import { templatePath } from './url-template'
+import { timelineToFlow } from './flows'
+import { isPackageName } from './store/package-name'
+import { parseFlow, type Flow } from './ui-flow'
 
 export interface OpenFileOptions {
   title: string
@@ -117,6 +121,11 @@ export interface Host {
   readonly tokenCipher: TokenCipher
   /** Open a URL in the user's browser. The desktop uses the OS; the lab tells the page. */
   openExternal?(url: string): void
+  /**
+   * Save a flow to the workspace (P4-11). A cloud phone's lab sends it with the phone's own token; without this the
+   * desktop's signed-in account is used.
+   */
+  saveFlow?(input: { name: string; flow: Flow; secrets: Record<string, string> }): Promise<{ id: string; name: string }>
   /** Opt-in analytics. The desktop app has it; the lab server does not. */
   readonly analytics?: Pick<Analytics, 'track' | 'trackOnce' | 'hasSent'>
 }
@@ -410,6 +419,8 @@ export class Controller {
       },
       'screen:text': (device: Device, value: string) => {
         const id = this.note(device, 'text', `Type “${String(value).slice(0, 80)}”`)
+        // The label is cut short; a flow saved from this Timeline types the whole text.
+        if (id && this.session) this.session.timeline.typed.set(id, String(value).slice(0, 10_000))
         void this.screenOf(device)?.text(value)
         return id
       },
@@ -698,6 +709,22 @@ export class Controller {
         const url = await createShareLink(this.accountFile, host.tokenCipher, name, rows)
         host.openExternal?.(url)
         return { url }
+      },
+      'flow:draft': (pkg: unknown) => {
+        if (typeof pkg !== 'string' || !isPackageName(pkg)) throw new Error('Open the app the flow is for first.')
+        const timeline = req().timeline
+        return timelineToFlow(timeline.inputs, { name: pkg, package: pkg, typedText: (input) => timeline.typed.get(input.id) })
+      },
+      'flow:save': async (input: unknown) => {
+        const given = (input ?? {}) as { name?: unknown; flow?: unknown; secrets?: unknown }
+        const flow = parseFlow(JSON.stringify(given.flow ?? null))
+        const name = typeof given.name === 'string' && given.name.trim() ? given.name.trim().slice(0, 80) : flow.name
+        const secrets: Record<string, string> = {}
+        if (given.secrets && typeof given.secrets === 'object') {
+          for (const [key, value] of Object.entries(given.secrets)) if (typeof value === 'string') secrets[key] = value
+        }
+        const body = { name, flow: { ...flow, name }, secrets }
+        return host.saveFlow ? host.saveFlow(body) : saveCloudFlow(this.accountFile, host.tokenCipher, body)
       },
       'cloud:analyse': async (pkg: unknown, confirmed: unknown) => {
         if (confirmed !== true) throw new Error('Confirm you have the right to analyse this file.')
