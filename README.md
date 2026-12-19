@@ -133,13 +133,17 @@ left; the phone is on the right, and you click and drag on it to use it.
   with the source app. A 12 MB APK takes under a second.
 - **Storage:** databases and shared preferences of the launched app, on a rooted phone or a
   debuggable app.
-- **Launch hooks** (the **Hooks** switch on the virtual phone, on by default): Sideglass watches
+- **Launch hooks** (the **Hooks** switch on a rooted phone, on by default): Sideglass watches
   zygote, so an app gets the [Frida](https://frida.re) agent whether it is opened from the list or by
   tapping its icon. The agent trusts the Sideglass CA, drops certificate pinning (Java TLS and native
-  BoringSSL), hides common root, emulator and injection checks, and rewrites Play Integrity or SafetyNet
-  verdicts the app reads locally. The Frida client runs under system Node, because Electron cannot load
+  BoringSSL), hides common root, emulator and injection checks, skips PairIP's Java signature and
+  licence checks, masks common native `libpairipcore.so` checks (system properties, process maps and
+  status, root/Frida paths and directory entries), and rewrites Play Integrity or SafetyNet verdicts
+  the app reads locally. The Frida client runs under system Node, because Electron cannot load
   Frida's native module. If the hooks cannot start, the app still launches normally. An app that was
-  already open before hooks armed has to be closed once so its next start is hooked.
+  already open before hooks armed has to be closed once so its next start is hooked. Direct-syscall
+  or deeper native integrity checks, and attestation tokens verified by the app's own server, can
+  still refuse.
 - **Refused to run:** when an app blocks itself anyway (root, emulator, integrity or a crash), the phone
   panel names the reason. A verdict the app's own server checks with Google cannot be changed from here.
 - **Clone app:** pick an installed app, give it a new package name and name, and Sideglass installs
@@ -148,11 +152,15 @@ left; the phone is on the right, and you click and drag on it to use it.
   Names the code also has written in (such as a provider that checks its authority starts with the
   package name) are renamed in the dex files too, with [apktool](https://apktool.org) (Apache-2.0,
   downloaded on first use; needs Java). The copy is signed with a Sideglass key, made once, using the
-  SDK build-tools (`zipalign`, `apksigner`, downloaded if missing). Apps that check their own
-  signature, Google sign-in, Play licensing or Play Integrity may refuse to run as a clone. Push
-  notifications (FCM) need the new package added to the app's Firebase project.
+  SDK build-tools (`zipalign`, `apksigner`, downloaded if missing). For PairIP apps, the wrapper is
+  replaced by the real application class and replaced archive entries keep their original CRCs from
+  the central directory, so PairIP's manifest and archive checks see the original values. Apps that check
+  their own signature, Google sign-in, Play licensing or Play Integrity may still refuse to run as
+  a clone. Push notifications (FCM) need the new package added to the app's Firebase project.
 - **Apps that check their Google Play licence** (PairIP, LVL): the capture phone is a Play Store
-  image, so they run there. Sign in to Google Play once with the account that has the app.
+  image, so they run there. Sign in to Google Play once with the account that has the app. Sideglass
+  inspects the installed base APK for PairIP (wrapper, licence classes, `libpairipcore.so`), Play
+  Integrity and LVL markers and notes what a launch still needs.
 - **Logs:** logcat, filtered to the launched app.
 - **Test SMS:** send an SMS from any sender to the phone.
 - **Export HAR** for Chrome DevTools, Charles, Insomnia and the like.
@@ -399,9 +407,10 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
 | Network exit | Optional SSH SOCKS tunnel (`ssh -D`) or an HTTP/SOCKS proxy. The capture proxy asks for it on each HTTP(S) and WebSocket connection |
 | Trust | A generated CA, mounted over `/system/etc/security/cacerts` and `/apex/com.android.conscrypt/cacerts` on a tmpfs; nothing on the system image changes |
 | App tagging | Each request's socket is matched to its app through `/proc/net` on the phone |
-| Launch hooks and unpinning | [Frida](https://frida.re) 17.26.2 (wxWindows Library Licence). `frida-server` is downloaded on first use and pushed to the phone (non-standard port). The host library runs under system Node (`scripts/hooks-host.mjs`), because Electron's Node ABI is different. The agent (`src/main/agent.ts`), which also does the unpinning, is original; the HTTP Toolkit script is AGPL and is not included |
+| Launch hooks and unpinning | [Frida](https://frida.re) 17.26.2 (wxWindows Library Licence). `frida-server` is downloaded on first use and pushed to the phone (non-standard port). The host library runs under system Node (`scripts/hooks-host.mjs`), because Electron's Node ABI is different. The agent (`src/main/agent.ts`), which also does the unpinning and clean-room PairIP hooks, is original; the HTTP Toolkit script is AGPL and is not included |
+| PairIP checks | Detection in `src/main/pairip.ts`; clean-room Java hooks and native libc masking in `src/main/agent.ts`. Behavior informed by APKiD #495/#496 (GPL-licensed rules, not copied) and the reference tools `bypass_libpairipcore`, `pairipfix` and `Solaree/pairipcore`, which declare no licence and whose code is not used. `osm0sis/PlayIntegrityFork` (GPL-3.0) was evaluated and not used: it injects into GMS/vending rather than fixing app-process `libpairipcore.so` checks |
 | Screen | [scrcpy](https://github.com/Genymobile/scrcpy) server (Apache-2.0, downloaded on first use) via [Tango](https://tangoadb.dev/scrcpy/) (MIT): H.264, decoded with WebCodecs. Screenshots if the stream cannot start |
-| Clone app | Binary manifest and resource table rewritten in place; [apktool](https://apktool.org) only when the dex has the names too; SDK `zipalign` and `apksigner` |
+| Clone app | Binary manifest and resource table rewritten in place; PairIP wrapper swap and original CRC preservation; [apktool](https://apktool.org) only when the dex has the names too; SDK `zipalign` and `apksigner` |
 | Decompiler | [jadx](https://github.com/skylot/jadx) 1.5.6 (Apache-2.0), downloaded on first use and checked against its release digest; run with the same Java as Clone app |
 | Native code | [REA](https://github.com/morluto/rea) (`rea-agents`, MIT) if installed, started as `rea mcp` and called over MCP stdio (`src/main/rea.ts`, `src/main/native-code.ts`). Native files are copied out of the kept APKs on first open; REA's results are cached in `code/<package>/rea/` |
 | History | `node:sqlite` |
@@ -419,7 +428,10 @@ Cloudflare Access in front for your team, and give agents and Audit phones an Ac
   [`docs/manual-tests.md`](docs/manual-tests.md).
 - Play Integrity verdicts that an app's server checks with Google cannot be changed, and a
   determined root, Frida or pinning check can still win. The phone panel names the refusal.
-- USB phones have no root: no hooks, no unpinning, no per-app tagging, HTTPS bodies only for
+- PairIP hooks cover observed Java checks and common native libc checks (properties, `/proc/self/maps`
+  and `status`, artifact paths and directory entries). Direct syscalls, deeper native integrity or
+  archive self-checks, and some Frida-server/tracer checks can still refuse; hooks need root.
+- USB phones without root get no hooks, no unpinning, no per-app tagging, HTTPS bodies only for
   apps that trust user certificates, and apps that ignore the system proxy are not seen.
 - The capture proxy needs port 8890. If something else holds it, setup stops and says so.
 - **Network exit** applies only to HTTP(S) and WebSocket traffic the capture proxy sees. Other TCP

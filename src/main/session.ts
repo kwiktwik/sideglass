@@ -31,7 +31,8 @@ import { Decompiler, type CodeIndex, type CodeSearch, type CodeSearchOptions } f
 import type { NativeView, ReaStatus } from './rea'
 import { installApks, isPackageName, pullApp } from './store/apk'
 import { cloneApp, type CloneOptions, type CloneResult } from './clone'
-import { hasPlayStore, needsPlayLicense } from './playstore'
+import { hasPlayStore, installedProtections } from './playstore'
+import { detectProtectionsFromDump, launchProtectionNotes, needsPlayStore } from './pairip'
 import {
   cachedRamdiskPath,
   disableBluetoothStack,
@@ -626,14 +627,31 @@ export class Session extends EventEmitter {
   async launch(pkg: string, options?: LaunchOptions): Promise<LaunchResult> {
     if (!isPackageName(pkg)) throw new Error(`Invalid package name: ${pkg}`)
     const adb = this.requireAdb()
-    let message: string | undefined
+    const notes: string[] = []
+    // dumpsys lists permissions/components, not dex or bundled libraries: inspect the cached
+    // base APK too so PairIP wrappers and Play Integrity are seen. Falls back to the dump.
+    const dump = await adb.shell(`dumpsys package ${pkg}`).catch(() => '')
+    const protections = this.rooted
+      ? await installedProtections(adb, pkg, this.dataDir, dump).catch(() => detectProtectionsFromDump(dump))
+      : detectProtectionsFromDump(dump)
+    let playAccount: boolean | undefined
     // A real phone has Google Play already; only the virtual phone needs it put in.
-    if (this.mode === 'virtual' && needsPlayLicense(await adb.shell(`dumpsys package ${pkg}`).catch(() => ''))) {
+    if (this.mode === 'virtual' && needsPlayStore(protections)) {
       await this.ensurePlayStore()
-      const account = /Account \{name=[^,]+, type=com\.google\}/.test(await adb.shell('dumpsys account').catch(() => ''))
-      if (!account) {
-        message = `${pkg} checks its Google Play licence: sign in to Google Play on this phone with the account that has the app.`
-      }
+      playAccount = /Account \{name=[^,]+, type=com\.google\}/.test(await adb.shell('dumpsys account').catch(() => ''))
+    }
+    const resultMessage = (hooked: boolean, hooksEnabled: boolean): string | undefined => {
+      const all = [
+        ...notes,
+        ...launchProtectionNotes(protections, {
+          hooked,
+          hooksEnabled,
+          hooksAvailable: this.rooted,
+          playAccount,
+          pkg,
+        }),
+      ]
+      return all.length ? all.join(' ') : undefined
     }
     // `monkey` aborts when any other process crashes, which the emulator's Bluetooth stack does after a reboot.
     const resolved = await adb.shell(
@@ -668,19 +686,24 @@ export class Session extends EventEmitter {
           if (!hookedPid) {
             const note = `${pkg} started, but its hooks did not load.`
             this.emit('hooks-log', note)
-            message = message ? `${message} ${note}` : note
+            notes.push(note)
           }
-          return { device: 'capture', pid, hooked: Boolean(hookedPid), message }
+          return {
+            device: 'capture',
+            pid,
+            hooked: Boolean(hookedPid),
+            message: resultMessage(Boolean(hookedPid), this.hooksEnabled),
+          }
         }
         const pid = await hooks.launch(pkg)
         this.watch(pkg, pid)
-        return { device: 'capture', pid, hooked: true, message }
+        return { device: 'capture', pid, hooked: true, message: resultMessage(true, this.hooksEnabled) }
       } catch (error) {
         // Unpinning was asked for: a normal start would just show the same refused TLS again.
         if (unpin) throw new Error(`${pkg} could not start with certificate unpinning: ${(error as Error).message}`)
         const fallback = `Hooks unavailable (${(error as Error).message}); launching normally`
         this.emit('hooks-log', fallback)
-        message = message ? `${message} ${fallback}` : fallback
+        notes.push(fallback)
       }
     }
     await adb.shell(`am force-stop ${pkg}`)
@@ -688,7 +711,12 @@ export class Session extends EventEmitter {
     await new Promise((r) => setTimeout(r, 1500))
     const pid = await this.pidOf(pkg)
     if (pid) this.watch(pkg, pid)
-    return { device: 'capture', pid, hooked: false, message }
+    return {
+      device: 'capture',
+      pid,
+      hooked: false,
+      message: resultMessage(false, this.rooted && this.hooksEnabled),
+    }
   }
 
   /** Watch logcat from a launched app so the UI can say why it refused to run. */

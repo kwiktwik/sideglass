@@ -1,11 +1,12 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
+import { crc32 } from 'node:zlib'
 import { manifestValues, patchManifest, poolStrings, stringPoolChunk } from './axml'
-import { readEntry, repack } from './zip'
+import { entryCrcs, readEntry, repack } from './zip'
 import { binaryManifest as axml } from '../test-apk'
 import { renameResourcePackage, renameResourceStrings } from './arsc'
 import { replaceSmaliStrings } from './code'
-import { crashLogMentionsPackage } from './explain'
+import { crashLogMentionsPackage, explainCrash } from './explain'
 import { zipalignLacksPageFlag } from './index'
 
 const manifest = axml([
@@ -82,6 +83,114 @@ test('patchManifest resolves a raw @string reference instead of renaming that te
   assert.equal(out.renames.has('@string/perm'), false)
   assert.equal(out.renames.has('@string/auth'), false)
   assert.equal(out.renames.get('com.facebook.app.P1'), 'com.fresh.com.facebook.app.P1')
+})
+
+test('patchManifest swaps the PairIP application wrapper for the real application class', () => {
+  const pairipManifest = axml([
+    'manifest',
+    { package: 'com.old' },
+    [['application', { name: 'com.pairip.application.Application', label: 'Old' }, []]],
+  ])
+  const untouched = patchManifest(pairipManifest, { pkg: 'com.fresh' })
+  assert.equal(
+    manifestValues(untouched.manifest).find((e) => e.element === 'application')?.attrs.name,
+    'com.pairip.application.Application',
+  )
+  const swapped = patchManifest(pairipManifest, { pkg: 'com.fresh', applicationClass: 'com.real.MyApp' })
+  const application = manifestValues(swapped.manifest).find((e) => e.element === 'application')
+  assert.equal(application?.attrs.name, 'com.real.MyApp')
+  assert.equal(application?.attrs.label, 'Old')
+})
+
+function storedZip(files: Record<string, Buffer>): Buffer {
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  for (const [name, body] of Object.entries(files)) {
+    const nameBuffer = Buffer.from(name)
+    const crc = crc32(body)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(body.length, 18)
+    local.writeUInt32LE(body.length, 22)
+    local.writeUInt16LE(nameBuffer.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(body.length, 20)
+    central.writeUInt32LE(body.length, 24)
+    central.writeUInt16LE(nameBuffer.length, 28)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, nameBuffer, body)
+    centrals.push(central, nameBuffer)
+    offset += 30 + nameBuffer.length + body.length
+  }
+  const directory = Buffer.concat(centrals)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  const count = Object.keys(files).length
+  end.writeUInt16LE(count, 8)
+  end.writeUInt16LE(count, 10)
+  end.writeUInt32LE(directory.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, end])
+}
+
+test('entryCrcs and repack keep original header CRCs for PairIP clones', () => {
+  const zip = storedZip({
+    'AndroidManifest.xml': Buffer.from('old manifest'),
+    'classes.dex': Buffer.from('old dex'),
+    'resources.arsc': Buffer.from('old arsc'),
+  })
+  const crcs = entryCrcs(zip)
+  assert.equal(crcs.get('AndroidManifest.xml'), crc32(Buffer.from('old manifest')))
+  assert.equal(crcs.get('classes.dex'), crc32(Buffer.from('old dex')))
+
+  const newManifest = Buffer.from('new manifest that is longer')
+  const newDex = Buffer.from('new dex')
+  const out = repack(
+    zip,
+    new Map([
+      ['AndroidManifest.xml', newManifest],
+      ['classes.dex', newDex],
+    ]),
+    { crcOverrides: crcs },
+  )
+  assert.deepEqual(readEntry(out, 'AndroidManifest.xml'), newManifest)
+  assert.deepEqual(readEntry(out, 'classes.dex'), newDex)
+
+  const eocd = out.length - 22
+  assert.equal(out.readUInt32LE(eocd), 0x06054b50)
+  const count = out.readUInt16LE(eocd + 10)
+  let at = out.readUInt32LE(eocd + 16)
+  const headers = new Map<string, { central: number; local: number }>()
+  for (let i = 0; i < count; i++) {
+    assert.equal(out.readUInt32LE(at), 0x02014b50)
+    const nameLength = out.readUInt16LE(at + 28)
+    const extraLength = out.readUInt16LE(at + 30)
+    const commentLength = out.readUInt16LE(at + 32)
+    const name = out.toString('utf8', at + 46, at + 46 + nameLength)
+    const local = out.readUInt32LE(at + 42)
+    headers.set(name, { central: out.readUInt32LE(at + 16), local: out.readUInt32LE(local + 14) })
+    at += 46 + nameLength + extraLength + commentLength
+  }
+  for (const name of ['AndroidManifest.xml', 'classes.dex', 'resources.arsc']) {
+    assert.equal(headers.get(name)?.central, crcs.get(name), name)
+    assert.equal(headers.get(name)?.local, crcs.get(name), name)
+  }
+})
+
+test('explainCrash maps PairIP, Play Integrity and licence failures', () => {
+  assert.match(explainCrash('java.lang.SecurityException: PairIP signature check failed'), /PairIP/)
+  assert.match(explainCrash('com.pairip.licensecheck.LicenseClient'), /PairIP/)
+  assert.match(explainCrash('com.google.android.play.core.integrity.IntegrityTokenResponse'), /Play Integrity/)
+  assert.match(explainCrash('SafetyNet attestation failed'), /Play Integrity/)
+  assert.match(explainCrash('com.android.vending.licensing.LicenseChecker'), /Google Play licence/)
+  assert.match(explainCrash('Package signatures do not match'), /signature/)
 })
 
 test('repack replaces one entry, keeps the rest, and drops the old signature', () => {
